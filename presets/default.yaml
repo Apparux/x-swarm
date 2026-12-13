@@ -1,0 +1,22 @@
+name: default-cross-vendor
+members:
+  - member_id: coordinator
+    role: coordinator
+    driver: agy
+    effort: medium
+    mode: readonly
+  - member_id: worker-a
+    role: worker
+    driver: claude
+    effort: low
+    mode: write
+  - member_id: worker-b
+    role: worker
+    driver: codex
+    effort: low
+    mode: write
+  - member_id: verifier
+    role: verifier
+    driver: agy
+    effort: medium
+    mode: readonly

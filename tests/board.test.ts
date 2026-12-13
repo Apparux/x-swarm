@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { constants } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import { assertClean, git, initRepo } from '../scripts/smoke-test.ts';
+import { getDriver } from '../src/drivers/index.ts';
+import { DriverError, type AgentRunRequest } from '../src/drivers/types.ts';
+import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
+import { callTool } from '../src/mcp/tools.ts';
+import { loadPreset } from '../src/orchestrator/preset.ts';
+import {
+  cleanupSwarmWorktrees, dispatchBlindRound, dispatchMember, initSwarm, resumeWithUserFeedback, SwarmHaltedError,
+} from '../src/orchestrator/runner.ts';
+
+const a = 'worker-a', b = 'worker-b', leader = 'coordinator';
+async function setup(t: TestContext) {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-board-'));
+  const path = join(root, '.x-swarm/board.db');
+  const db = openBoardDb(path);
+  t.after(async () => {
+    db.close();
+    try { await assertClean(root); } finally { rmSync(root, { recursive: true }); }
+  });
+  await initRepo(root);
+  const swarmId = await initSwarm(db, root, 'test');
+  const call = (callerId: string, name: string, args: object = {}) => callTool({ db, swarmId, callerId }, name, args);
+  const read = async (id: string, args = {}) => {
+    const result = await call(id, 'board_read', args);
+    assert.ok('events' in result);
+    return result.events;
+  };
+  return { db, path, root, swarmId, call, read };
+}
+
+test('reopen WAL, constraints, preset and bound caller identity', async t => {
+  const { path, root, call, read } = await setup(t);
+  const other = openBoardDb(path);
+  try {
+    for (const [key, expected] of Object.entries({ journal_mode: 'wal', busy_timeout: 5000, foreign_keys: 1, synchronous: 1 })) {
+      assert.equal(Object.values(other.prepare(`PRAGMA ${key}`).get()!)[0], expected);
+    }
+    assert.equal(other.prepare('SELECT count(*) n FROM members').get()!.n, 4);
+  } finally { other.close(); }
+  const preset = loadPreset();
+  for (const members of [preset.members.slice(1), [...preset.members, preset.members[0]],
+    [...preset.members, { ...preset.members[0], member_id: '../a' }],
+    [preset.members[0], { ...preset.members[3], mode: 'write' }]]) {
+    const file = join(root, '.x-swarm/invalid.yaml');
+    writeFileSync(file, JSON.stringify({ ...preset, members }));
+    assert.throws(() => loadPreset(file));
+  }
+  await assert.rejects(call('ghost', 'board_read'), { code: 'UNKNOWN_MEMBER' });
+  await call(a, 'board_post', { content: 'one', caller_id: leader, sender_id: leader, metadata: { n: 1 } });
+  await call(b, 'board_post', { content: 'two', stage: 'second' });
+  const [first] = await read(a, { limit: 1 });
+  assert.equal(first.sender_id, a);
+  assert.deepEqual(JSON.parse(String(first.payload_json)), { content: 'one', metadata: { n: 1 } });
+  assert.equal((await read(a, { after_id: first.id, stage: 'second' }))[0].sender_id, b);
+  await assert.rejects(call(a, 'board_read', { limit: 201 }));
+});
+
+test('blind drafts stay hidden in SQL through duplicate, incomplete and unauthorized reveals', async t => {
+  const { db, call, read } = await setup(t);
+  const submit = (id: string) => call(id, 'blind_submit', { blind_group: 'g', content: id });
+  const reveal = { blind_group: 'g', expected_members: [a, b] };
+  await submit(a);
+  await assert.rejects(submit(a), { code: 'BLIND_DUPLICATE' });
+  db.setAuthorizer((action, table, column) =>
+    action === constants.SQLITE_READ && table === 'board_events' && column === 'payload_json'
+      ? constants.SQLITE_DENY : constants.SQLITE_OK);
+  try {
+    await assert.rejects(call(leader, 'blind_reveal', reveal), {
+      code: 'BLIND_INCOMPLETE', details: { blind_group: 'g', missing_members: [b] },
+    });
+  } finally { db.setAuthorizer(null); }
+  assert.equal(db.prepare('SELECT blind_locked FROM board_events').get()!.blind_locked, 1);
+  await submit(b);
+  await assert.rejects(call(leader, 'blind_reveal', { ...reveal, expected_members: [a, a] }));
+  await assert.rejects(call(a, 'blind_reveal', reveal), { code: 'FORBIDDEN_ROLE' });
+  for (const id of [a, b]) assert.deepEqual((await read(id)).map(e => e.sender_id), [id]);
+  assert.deepEqual(await read(leader), []);
+  await call(leader, 'blind_reveal', reveal);
+  assert.deepEqual((await read(leader)).map(e => [e.event_type, e.blind_locked]),
+    [['blind_draft', 0], ['blind_draft', 0], ['blind_revealed', 0]]);
+});
+
+test('verdict guard, transaction rollback, distinct rounds per stage and zero-dispatch halt', async t => {
+  const { db, swarmId, call, read } = await setup(t);
+  const input = { stage: 'review', round: 1, target_member_id: a, verdict: 'ACCEPT_FIX', reason: ' fix ' };
+  const vote = (overrides: object) => call('verifier', 'cast_verdict', { ...input, ...overrides });
+  await assert.rejects(vote({ reason: ' \t' }));
+  assert.throws(() => db.prepare(`INSERT INTO audit_verdicts (swarm_id, stage, round, reviewer_id, target_member_id, verdict, reason)
+    VALUES (?, 'review', 1, 'verifier', ?, 'APPROVE', '  ')`).run(swarmId, a), /CHECK/);
+  await assert.rejects(call(b, 'cast_verdict', input), { code: 'FORBIDDEN_ROLE' });
+  for (const round of [1, 2, 3]) await vote({ verdict: 'REJECT_OVERENGINEERING', round });
+  await vote({ verdict: 'APPROVE' });
+  await vote({ stage: 'other', round: 3 });
+  for (const round of [1, 1, 2]) {
+    const result = await vote({ round });
+    assert.ok('unconverged_rounds' in result);
+    assert.equal(result.unconverged_rounds, round);
+    assert.equal(result.swarm_status, 'ACTIVE');
+  }
+  db.exec(`CREATE TEMP TRIGGER simulate_failure BEFORE INSERT ON board_events WHEN NEW.event_type='swarm_halted'
+    BEGIN SELECT RAISE(ABORT, 'event rejected'); END`);
+  await assert.rejects(vote({ round: 3 }), /event rejected/);
+  assert.equal(getSwarm(db, swarmId).status, 'ACTIVE');
+  assert.equal(db.prepare('SELECT count(*) n FROM audit_verdicts').get()!.n, 8);
+  db.exec('DROP TRIGGER simulate_failure');
+  await vote({ round: 3 });
+  assert.equal(getSwarm(db, swarmId).status, 'HALTED');
+  assert.equal((await read(a, { event_type: 'swarm_halted' })).length, 1);
+  for (const name of ['board_post', 'blind_submit', 'blind_reveal', 'cast_verdict', 'switch_member']) {
+    await assert.rejects(call(leader, name), { code: 'SWARM_HALTED' });
+  }
+  await assert.rejects(dispatchMember(db, swarmId, a, 'no'), SwarmHaltedError);
+  await assert.rejects(dispatchBlindRound(db, swarmId, 'g', {}), SwarmHaltedError);
+  await assert.rejects(resumeWithUserFeedback(db, swarmId, [a], '', 'no'), SwarmHaltedError);
+  assert.deepEqual(await read(a, { event_type: 'user_feedback' }), []);
+});
+
+test('keepWorktree cleans an unbound checkout and allows the same member to rebuild immediately', async t => {
+  const { db, root, swarmId } = await setup(t);
+  const path = join(root, '.x-swarm/wt', a);
+  const driver = getDriver('claude');
+  const run = t.mock.method(driver, 'run', async () => ({
+    driver: driver.name, sessionId: 'ok', text: '', rawStdout: '', rawStderr: '', exitCode: 0, durationMs: 1,
+  }));
+  db.exec(`CREATE TEMP TRIGGER reject_binding BEFORE UPDATE OF worktree_path ON members
+    WHEN NEW.worktree_path IS NOT NULL BEGIN SELECT RAISE(ABORT, 'binding rejected'); END`);
+  await assert.rejects(dispatchMember(db, swarmId, a, 'bind-fail', { keepWorktree: true }),
+    { message: 'binding rejected' });
+  assert.equal(run.mock.callCount(), 0);
+  assert.ok(!existsSync(path));
+  await assertClean(root);
+  const member = getMember(db, swarmId, a);
+  assert.equal(member.worktree_path, null);
+  assert.equal(member.status, 'error');
+
+  db.exec('DROP TRIGGER reject_binding');
+  try {
+    await dispatchMember(db, swarmId, a, 'rebuild', { keepWorktree: true });
+    assert.equal(run.mock.callCount(), 1);
+    assert.equal(getMember(db, swarmId, a).worktree_path, path);
+    assert.ok(existsSync(path));
+  } finally { await cleanupSwarmWorktrees(db, swarmId); }
+  assert.ok(!existsSync(path));
+  assert.equal(getMember(db, swarmId, a).worktree_path, null);
+});
+
+test('worktree cleanup failure marks error and preserves the original dispatch failure first', async t => {
+  const { db, root, swarmId } = await setup(t);
+  const failure = new Error('agent failed');
+  const driver = getDriver('claude');
+  t.mock.method(driver, 'run', async ({ targetDir, prompt }: AgentRunRequest) => {
+    // One --force cannot remove a locked Git worktree. No Git or SQLite calls are mocked.
+    await git(root, 'worktree', 'lock', targetDir);
+    if (prompt === 'fail') throw failure;
+    return { driver: driver.name, sessionId: 'ok', text: '', rawStdout: '', rawStderr: '', exitCode: 0, durationMs: 1 };
+  });
+  for (const prompt of ['success', 'fail']) {
+    try {
+      await assert.rejects(dispatchMember(db, swarmId, a, prompt), error => {
+        if (prompt === 'fail') {
+          assert.ok(error instanceof AggregateError);
+          assert.equal(error.errors[0], failure);
+          error = error.errors[1];
+        }
+        assert.ok(error instanceof DriverError && error.driver === 'git');
+        assert.match(error.message, /"worktree","remove"/);
+        return true;
+      });
+      const member = getMember(db, swarmId, a);
+      assert.equal(member.status, 'error');
+      assert.equal(member.session_id, 'ok');
+    } finally {
+      const path = getMember(db, swarmId, a).worktree_path;
+      if (path) await git(root, 'worktree', 'unlock', path);
+      await cleanupSwarmWorktrees(db, swarmId);
+    }
+  }
+});
+
+test('dispatch preserves the driver error before a rejected final status update', async t => {
+  const { db, swarmId } = await setup(t);
+  const failure = new Error('driver failed');
+  t.mock.method(getDriver('claude'), 'run', async () => { throw failure; });
+  db.exec(`CREATE TEMP TRIGGER reject_final_status BEFORE UPDATE OF status ON members
+    WHEN NEW.status = 'error' BEGIN SELECT RAISE(ABORT, 'status write rejected'); END`);
+  await assert.rejects(dispatchMember(db, swarmId, a, 'fail', { readonly: true }), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 2);
+    assert.equal(error.errors[0], failure);
+    assert.match(error.errors[1].message, /status write rejected/);
+    return true;
+  });
+});
+
+test('busy guard, same-driver session preservation and no fallback on cold resume', async t => {
+  const { db, swarmId, call, read } = await setup(t);
+  db.prepare("UPDATE members SET session_id = 'old', status = 'working' WHERE member_id = ?").run(a);
+  const change = { member_id: a, driver: 'claude', model: 'm', effort: 'high' };
+  await assert.rejects(call(leader, 'switch_member', change), { code: 'MEMBER_BUSY' });
+  await assert.rejects(dispatchMember(db, swarmId, a, 'no'), { code: 'MEMBER_BUSY' });
+  db.prepare("UPDATE members SET status = 'waiting' WHERE member_id = ?").run(a);
+  await assert.rejects(call(b, 'switch_member', change), { code: 'FORBIDDEN_ROLE' });
+  await call(leader, 'switch_member', change);
+  assert.equal(getMember(db, swarmId, a).session_id, 'old');
+  const result = await call(leader, 'switch_member', { member_id: a, driver: 'agy' });
+  assert.ok('session_cleared' in result && result.session_cleared);
+  assert.equal(getMember(db, swarmId, a).session_id, null);
+  assert.equal((await read(b, { event_type: 'member_switched' })).length, 2);
+  const raw = '  - 原话\n\n不变  ';
+  await assert.rejects(resumeWithUserFeedback(db, swarmId, [a], 'summary', raw), { code: 'NO_SESSION' });
+  const [feedback] = await read(a, { event_type: 'user_feedback' });
+  assert.equal(JSON.parse(String(feedback.payload_json)).user_verbatim, raw);
+});
