@@ -153,6 +153,21 @@ test('worktree cleanup failure marks error and preserves the original dispatch f
   }
 });
 
+test('dispatch preserves the driver error before a rejected final status update', async t => {
+  const { db, swarmId } = await setup(t);
+  const failure = new Error('driver failed');
+  t.mock.method(getDriver('claude'), 'run', async () => { throw failure; });
+  db.exec(`CREATE TEMP TRIGGER reject_final_status BEFORE UPDATE OF status ON members
+    WHEN NEW.status = 'error' BEGIN SELECT RAISE(ABORT, 'status write rejected'); END`);
+  await assert.rejects(dispatchMember(db, swarmId, a, 'fail', { readonly: true }), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 2);
+    assert.equal(error.errors[0], failure);
+    assert.match(error.errors[1].message, /status write rejected/);
+    return true;
+  });
+});
+
 test('busy guard, same-driver session preservation and no fallback on cold resume', async t => {
   const { db, swarmId, call, read } = await setup(t);
   db.prepare("UPDATE members SET session_id = 'old', status = 'working' WHERE member_id = ?").run(a);

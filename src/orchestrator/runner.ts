@@ -98,12 +98,16 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       cleanupError = error;
     }
     const status = result && !cleanupError ? 'waiting' : 'error';
-    db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
-      WHERE swarm_id = ? AND member_id = ?`).run(status, result?.sessionId ?? null, ...ids);
-    if (cleanupError) {
-      if (runError) throw new AggregateError([runError, cleanupError], `Dispatch and cleanup failed: ${memberId}`);
-      throw cleanupError;
+    let statusError: unknown;
+    try {
+      db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
+        WHERE swarm_id = ? AND member_id = ?`).run(status, result?.sessionId ?? null, ...ids);
+    } catch (error) {
+      statusError = error;
     }
+    const errors = [runError, cleanupError, statusError].filter(error => error != null);
+    if (errors.length > 1) throw new AggregateError(errors, `Dispatch finalization failed: ${memberId}`);
+    if (runError == null && errors.length) throw errors[0];
   }
 }
 

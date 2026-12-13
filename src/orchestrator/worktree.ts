@@ -4,13 +4,13 @@ import type { Member } from '../db/board.ts';
 import { spawnCli } from '../drivers/spawn.ts';
 import { memberIdPattern } from './preset.ts';
 
-async function git(cwd: string, ...args: string[]) {
-  const { rawStdout } = await spawnCli('git', ['-C', cwd, ...args], cwd, 180_000,
-    { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, false);
+async function git(cwd: string, args: string[], options: { detached?: boolean; timeoutMs?: number } = {}) {
+  const { rawStdout } = await spawnCli('git', ['-C', cwd, ...args], cwd, options.timeoutMs,
+    { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, options.detached);
   return rawStdout;
 }
 
-export async function createWorktree(repoRoot: string, swarmId: string, memberId: string, baseCommit: string) {
+export async function createWorktree(repoRoot: string, swarmId: string, memberId: string, baseCommit: string, timeoutMs?: number) {
   if (!memberIdPattern.test(memberId)) throw new Error('Invalid member_id');
   if (!/^[a-zA-Z0-9_-]+$/.test(swarmId)) throw new Error('Invalid swarm_id');
   const parent = join(realpathSync(repoRoot), '.x-swarm', 'wt');
@@ -18,10 +18,15 @@ export async function createWorktree(repoRoot: string, swarmId: string, memberId
   if (realpathSync(parent) !== parent) throw new Error('Unexpected worktree parent');
   const worktreePath = join(parent, memberId);
   const branchName = `x-swarm/${swarmId}/${memberId}`;
-  if (existsSync(worktreePath)) throw new Error(`Worktree path in use: ${worktreePath}`);
-  if ((await git(repoRoot, 'branch', '--list', branchName)).trim()) throw new Error(`Branch already exists: ${branchName}`);
+  if ((await git(repoRoot, ['branch', '--list', branchName])).trim()) throw new Error(`Branch already exists: ${branchName}`);
   try {
-    await git(repoRoot, 'worktree', 'add', '-b', branchName, worktreePath, baseCommit);
+    mkdirSync(worktreePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`Worktree path in use: ${worktreePath}`);
+    throw error;
+  }
+  try {
+    await git(repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, baseCommit], { timeoutMs });
   } catch (addError) {
     // A failing post-checkout hook can leave both the checkout and branch registered.
     try {
@@ -41,9 +46,9 @@ export function resolveMemberTargetDir(member: Pick<Member, 'mode' | 'worktree_p
 }
 
 export async function getWorktreeDiff(worktreePath: string, baseCommit: string, maxBytes = 65536) {
-  const bytes = Buffer.from(await git(worktreePath, 'diff', baseCommit));
+  const bytes = Buffer.from(await git(worktreePath, ['diff', baseCommit], { detached: false }));
   // NUL delimiters preserve spaces, non-ASCII names and literal newlines without Git quoting.
-  const status = await git(worktreePath, 'status', '--porcelain', '--untracked-files=all', '-z');
+  const status = await git(worktreePath, ['status', '--porcelain', '--untracked-files=all', '-z'], { detached: false });
   const untrackedFiles: string[] = [];
   const entries = status.split('\0');
   for (let i = 0; i < entries.length; i++) {
@@ -65,7 +70,7 @@ export async function cleanupWorktree(repoRoot: string, worktreePath: string, br
       worktreePath !== join(parent, memberId) || (existsSync(parent) && realpathSync(parent) !== parent)) {
     throw new Error('Refusing to clean an unrelated worktree');
   }
-  const list = await git(repoRoot, 'worktree', 'list', '--porcelain', '-z');
+  const list = await git(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
   const registered = list.split('\0\0').find(entry => entry.startsWith(`worktree ${worktreePath}\0`));
   if (registered) {
     const prefix = 'branch refs/heads/x-swarm/';
@@ -73,9 +78,9 @@ export async function cleanupWorktree(repoRoot: string, worktreePath: string, br
     if (branch && !branch.startsWith(`${prefix}${swarmId}/`)) {
       throw new Error('Worktree branch mismatch');
     }
-    await git(repoRoot, 'worktree', 'remove', '--force', worktreePath);
+    await git(repoRoot, ['worktree', 'remove', '--force', worktreePath]);
   }
-  await git(repoRoot, 'worktree', 'prune');
-  if ((await git(repoRoot, 'branch', '--list', branchName)).trim()) await git(repoRoot, 'branch', '-D', branchName);
+  await git(repoRoot, ['worktree', 'prune']);
+  if ((await git(repoRoot, ['branch', '--list', branchName])).trim()) await git(repoRoot, ['branch', '-D', branchName]);
   if (existsSync(worktreePath)) rmSync(worktreePath, { recursive: true, force: true });
 }

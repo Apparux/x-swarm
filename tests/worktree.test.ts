@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFil
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { assertClean, git, initRepo, trackChildren } from '../scripts/smoke-test.ts';
+import { DriverError } from '../src/drivers/types.ts';
 import { cleanupWorktree, createWorktree, getWorktreeDiff, resolveMemberTargetDir } from '../src/orchestrator/worktree.ts';
 
 test('failed post-checkout restores the branch and path for immediate reuse without deleting existing branches', async () => {
@@ -31,6 +32,50 @@ test('failed post-checkout restores the branch and path for immediate reuse with
       await git(path, 'switch', '--detach');
     } finally { await cleanupWorktree(root, path, branch); }
     assert.ok(!existsSync(path));
+    await assertClean(root);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
+test('worktree add timeout kills its hanging post-checkout hook and cleans the checkout', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-timeout-'));
+  try {
+    await initRepo(root);
+    const base = (await git(root, 'rev-parse', 'HEAD')).trim();
+    writeFileSync(join(root, '.git/hooks/post-checkout'), '#!/bin/sh\nprintf "hook-pid=%s\\n" "$$" >&2\nexec sleep 5\n',
+      { mode: 0o755, flag: 'wx' });
+    const timeoutMs = 750;
+    const start = performance.now();
+    await assert.rejects(createWorktree(root, 's', 'worker-a', base, timeoutMs), error => {
+      assert.ok(error instanceof DriverError && error.timedOut);
+      const pid = Number(error.stderr.match(/hook-pid=(\d+)/)?.[1]);
+      assert.ok(pid > 0, 'post-checkout must have started');
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+      return true;
+    });
+    assert.ok(performance.now() - start < timeoutMs + 3000 + 500, 'waited for hook instead of killing its group');
+    assert.ok(!existsSync(join(root, '.x-swarm/wt/worker-a')));
+    await assertClean(root);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
+test('concurrent creates for one member leave exactly one intact checkout', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-race-'));
+  try {
+    await initRepo(root);
+    const base = (await git(root, 'rev-parse', 'HEAD')).trim();
+    const create = () => createWorktree(root, 's', 'worker-a', base);
+    const results = await Promise.allSettled([create(), create()]);
+    const winner = results.find(r => r.status === 'fulfilled');
+    const loser = results.find(r => r.status === 'rejected');
+    assert.ok(winner && loser);
+    const { worktreePath, branchName } = winner.value;
+    try {
+      assert.match(loser.reason.message, /Worktree path in use/);
+      assert.ok(existsSync(join(worktreePath, 'base.txt')));
+      assert.ok((await git(root, 'worktree', 'list', '--porcelain')).includes(`worktree ${worktreePath}\n`));
+      assert.equal((await git(root, 'rev-parse', `refs/heads/${branchName}`)).trim(), base);
+    } finally { await cleanupWorktree(root, worktreePath, branchName); }
+    assert.ok(!existsSync(worktreePath));
     await assertClean(root);
   } finally { rmSync(root, { recursive: true }); }
 });
