@@ -56,16 +56,21 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
   });
   const repoRoot = swarm.repo_root;
   const mode = opts.readonly ? 'readonly' : member.mode;
+  let keepWorktree = Boolean(opts.keepWorktree);
+  let worktreeBound = Boolean(member.worktree_path);
   let result;
   let runError: unknown;
   let cleanupError: unknown;
   try {
     if (mode === 'write' && !member.worktree_path) {
+      keepWorktree = false;
       const wt = await createWorktree(repoRoot, swarmId, memberId, swarm.base_commit);
       member.worktree_path = wt.worktreePath;
       member.branch_name = wt.branchName;
       db.prepare(`UPDATE members SET worktree_path = ?, branch_name = ? WHERE swarm_id = ? AND member_id = ?`)
         .run(wt.worktreePath, wt.branchName, ...ids);
+      worktreeBound = true;
+      keepWorktree = Boolean(opts.keepWorktree);
     }
     const targetDir = resolveMemberTargetDir({ ...member, mode }, repoRoot);
     const driver = getDriver(member.driver);
@@ -89,10 +94,12 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     throw error;
   } finally {
     try {
-      if (mode === 'write' && !opts.keepWorktree && member.worktree_path && member.branch_name) {
+      if (mode === 'write' && !keepWorktree && member.worktree_path && member.branch_name) {
         await cleanupWorktree(repoRoot, member.worktree_path, member.branch_name);
-        db.prepare('UPDATE members SET worktree_path = NULL, branch_name = NULL WHERE swarm_id = ? AND member_id = ?')
-          .run(...ids);
+        if (worktreeBound) {
+          db.prepare('UPDATE members SET worktree_path = NULL, branch_name = NULL WHERE swarm_id = ? AND member_id = ?')
+            .run(...ids);
+        }
       }
     } catch (error) {
       cleanupError = error;

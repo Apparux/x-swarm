@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
@@ -118,6 +118,35 @@ test('verdict guard, transaction rollback, distinct rounds per stage and zero-di
   await assert.rejects(dispatchBlindRound(db, swarmId, 'g', {}), SwarmHaltedError);
   await assert.rejects(resumeWithUserFeedback(db, swarmId, [a], '', 'no'), SwarmHaltedError);
   assert.deepEqual(await read(a, { event_type: 'user_feedback' }), []);
+});
+
+test('keepWorktree cleans an unbound checkout and allows the same member to rebuild immediately', async t => {
+  const { db, root, swarmId } = await setup(t);
+  const path = join(root, '.x-swarm/wt', a);
+  const driver = getDriver('claude');
+  const run = t.mock.method(driver, 'run', async () => ({
+    driver: driver.name, sessionId: 'ok', text: '', rawStdout: '', rawStderr: '', exitCode: 0, durationMs: 1,
+  }));
+  db.exec(`CREATE TEMP TRIGGER reject_binding BEFORE UPDATE OF worktree_path ON members
+    WHEN NEW.worktree_path IS NOT NULL BEGIN SELECT RAISE(ABORT, 'binding rejected'); END`);
+  await assert.rejects(dispatchMember(db, swarmId, a, 'bind-fail', { keepWorktree: true }),
+    { message: 'binding rejected' });
+  assert.equal(run.mock.callCount(), 0);
+  assert.ok(!existsSync(path));
+  await assertClean(root);
+  const member = getMember(db, swarmId, a);
+  assert.equal(member.worktree_path, null);
+  assert.equal(member.status, 'error');
+
+  db.exec('DROP TRIGGER reject_binding');
+  try {
+    await dispatchMember(db, swarmId, a, 'rebuild', { keepWorktree: true });
+    assert.equal(run.mock.callCount(), 1);
+    assert.equal(getMember(db, swarmId, a).worktree_path, path);
+    assert.ok(existsSync(path));
+  } finally { await cleanupSwarmWorktrees(db, swarmId); }
+  assert.ok(!existsSync(path));
+  assert.equal(getMember(db, swarmId, a).worktree_path, null);
 });
 
 test('worktree cleanup failure marks error and preserves the original dispatch failure first', async t => {
