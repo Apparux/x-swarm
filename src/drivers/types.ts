@@ -1,0 +1,83 @@
+export type DriverName = 'agy' | 'claude' | 'codex';
+export type DriverMode = 'write' | 'readonly';
+export type EffortLevel = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface McpBinding {
+  serverScriptPath: string; // 绝对路径，指向 src/mcp/server.ts
+  dbPath: string;           // <repoRoot>/.x-swarm/board.db
+  swarmId: string;
+  memberId: string;
+  repoRoot: string;
+  runtimeDir: string;       // <repoRoot>/.x-swarm/runtime/<member_id>
+}
+
+export interface AgentRunRequest {
+  prompt: string;
+  mode: DriverMode;
+  targetDir: string;        // Write 为 worktreePath，Readonly 为 repoRoot
+  model?: string | null;
+  effort?: EffortLevel | null;
+  resumeSessionId?: string | null;
+  timeoutMs?: number;       // 默认 180_000 ms
+  mcp: McpBinding;
+}
+
+export interface AgentRunResult {
+  driver: DriverName;
+  sessionId: string;        // claude: session_id; codex: thread_id; agy: conversation_id
+  text: string;             // 最终回复纯文本
+  rawStdout: string;
+  rawStderr: string;
+  exitCode: number;
+  durationMs: number;
+}
+
+export interface AgentDriver {
+  readonly name: DriverName;
+  buildArgs(req: AgentRunRequest): { args: string[]; spawnCwd: string };
+  run(req: AgentRunRequest): Promise<AgentRunResult>;
+}
+
+export const X_SWARM_TOOLS = [
+  'board_read', 'board_post', 'blind_submit', 'blind_reveal', 'cast_verdict', 'get_worktree_diff', 'switch_member',
+] as const;
+
+export function mcpEnv(binding: McpBinding) {
+  return {
+    X_SWARM_DB_PATH: binding.dbPath,
+    X_SWARM_SWARM_ID: binding.swarmId,
+    X_SWARM_MEMBER_ID: binding.memberId,
+    X_SWARM_REPO_ROOT: binding.repoRoot,
+  };
+}
+
+export class DriverError extends Error {
+  driver: string;
+  args: string[];
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  stderr: string;
+  stdoutSnippet: string;
+
+  constructor(driver: string, args: string[], cwd: string, exitCode: number | null,
+              timedOut: boolean, stderr: string, stdout: string, cause?: unknown) {
+    const boundary = args.indexOf('--');
+    const safeArgs = args.map((arg, i) => {
+      if ((boundary >= 0 && i > boundary) || (driver === 'agy' && i === 1)) return '<redacted>';
+      return /^--?[a-zA-Z-]*$/.test(arg) ? arg : '<redacted>';
+    });
+    const detail = cause instanceof Error ? ` ${cause.message}` : '';
+    const message = `[x-swarm:${driver}] exit=${timedOut ? 'TIMEOUT' : exitCode} cwd=${cwd} `
+      + `args=${JSON.stringify(safeArgs)} stderr=${stderr.slice(-500)}${detail}`;
+    super(message.replace(/[\r\n]+/g, ' '), { cause });
+    this.name = 'DriverError';
+    this.driver = driver;
+    this.args = args;
+    this.cwd = cwd;
+    this.exitCode = exitCode;
+    this.timedOut = timedOut;
+    this.stderr = stderr;
+    this.stdoutSnippet = stdout.slice(0, 1024);
+  }
+}
