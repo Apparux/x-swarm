@@ -122,9 +122,9 @@ export function readBoard({ db, swarmId, callerId }: ToolContext,
 
 export function reveal(ctx: ToolContext, blind_group: string, expected: string[]) {
   const { db, swarmId } = ctx;
-  const drafts = db.prepare(`SELECT * FROM board_events
-    WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft' ORDER BY id`);
-  const submitted = new Set(drafts.all(swarmId, blind_group).map(row => row.sender_id));
+  const senders = db.prepare(`SELECT DISTINCT sender_id FROM board_events
+    WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft'`).all(swarmId, blind_group);
+  const submitted = new Set(senders.map(row => row.sender_id));
   const missing_members = expected.filter(id => !submitted.has(id));
   if (missing_members.length) {
     throw new BoardError('BLIND_INCOMPLETE', 'Missing blind drafts', { blind_group, missing_members });
@@ -134,7 +134,10 @@ export function reveal(ctx: ToolContext, blind_group: string, expected: string[]
     .run(swarmId, blind_group);
   appendEvent(ctx, 'blind_revealed', { blind_group, expected_members: expected, unlocked_count: changes },
     { stage: 'blind', blind_group });
-  return { revealed: true, blind_group, unlocked_count: changes, revealed_events: drafts.all(swarmId, blind_group) };
+  const revealed_events = db.prepare(`SELECT * FROM board_events
+    WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft' AND blind_locked = 0 ORDER BY id`)
+    .all(swarmId, blind_group);
+  return { revealed: true, blind_group, unlocked_count: changes, revealed_events };
 }
 
 type Verdict = {

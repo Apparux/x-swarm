@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { constants } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { assertClean, initRepo } from '../scripts/smoke-test.ts';
+import { assertClean, git, initRepo } from '../scripts/smoke-test.ts';
+import { getDriver } from '../src/drivers/index.ts';
+import { DriverError, type AgentRunRequest } from '../src/drivers/types.ts';
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
 import { callTool } from '../src/mcp/tools.ts';
 import { loadPreset } from '../src/orchestrator/preset.ts';
 import {
-  dispatchBlindRound, dispatchMember, initSwarm, resumeWithUserFeedback, SwarmHaltedError,
+  cleanupSwarmWorktrees, dispatchBlindRound, dispatchMember, initSwarm, resumeWithUserFeedback, SwarmHaltedError,
 } from '../src/orchestrator/runner.ts';
 
 const a = 'worker-a', b = 'worker-b', leader = 'coordinator';
@@ -63,7 +66,14 @@ test('blind drafts stay hidden in SQL through duplicate, incomplete and unauthor
   const reveal = { blind_group: 'g', expected_members: [a, b] };
   await submit(a);
   await assert.rejects(submit(a), { code: 'BLIND_DUPLICATE' });
-  await assert.rejects(call(leader, 'blind_reveal', reveal), { code: 'BLIND_INCOMPLETE', details: { blind_group: 'g', missing_members: [b] } });
+  db.setAuthorizer((action, table, column) =>
+    action === constants.SQLITE_READ && table === 'board_events' && column === 'payload_json'
+      ? constants.SQLITE_DENY : constants.SQLITE_OK);
+  try {
+    await assert.rejects(call(leader, 'blind_reveal', reveal), {
+      code: 'BLIND_INCOMPLETE', details: { blind_group: 'g', missing_members: [b] },
+    });
+  } finally { db.setAuthorizer(null); }
   assert.equal(db.prepare('SELECT blind_locked FROM board_events').get()!.blind_locked, 1);
   await submit(b);
   await assert.rejects(call(leader, 'blind_reveal', { ...reveal, expected_members: [a, a] }));
@@ -108,6 +118,39 @@ test('verdict guard, transaction rollback, distinct rounds per stage and zero-di
   await assert.rejects(dispatchBlindRound(db, swarmId, 'g', {}), SwarmHaltedError);
   await assert.rejects(resumeWithUserFeedback(db, swarmId, [a], '', 'no'), SwarmHaltedError);
   assert.deepEqual(await read(a, { event_type: 'user_feedback' }), []);
+});
+
+test('worktree cleanup failure marks error and preserves the original dispatch failure first', async t => {
+  const { db, root, swarmId } = await setup(t);
+  const failure = new Error('agent failed');
+  const driver = getDriver('claude');
+  t.mock.method(driver, 'run', async ({ targetDir, prompt }: AgentRunRequest) => {
+    // One --force cannot remove a locked Git worktree. No Git or SQLite calls are mocked.
+    await git(root, 'worktree', 'lock', targetDir);
+    if (prompt === 'fail') throw failure;
+    return { driver: driver.name, sessionId: 'ok', text: '', rawStdout: '', rawStderr: '', exitCode: 0, durationMs: 1 };
+  });
+  for (const prompt of ['success', 'fail']) {
+    try {
+      await assert.rejects(dispatchMember(db, swarmId, a, prompt), error => {
+        if (prompt === 'fail') {
+          assert.ok(error instanceof AggregateError);
+          assert.equal(error.errors[0], failure);
+          error = error.errors[1];
+        }
+        assert.ok(error instanceof DriverError && error.driver === 'git');
+        assert.match(error.message, /"worktree","remove"/);
+        return true;
+      });
+      const member = getMember(db, swarmId, a);
+      assert.equal(member.status, 'error');
+      assert.equal(member.session_id, 'ok');
+    } finally {
+      const path = getMember(db, swarmId, a).worktree_path;
+      if (path) await git(root, 'worktree', 'unlock', path);
+      await cleanupSwarmWorktrees(db, swarmId);
+    }
+  }
 });
 
 test('busy guard, same-driver session preservation and no fallback on cold resume', async t => {

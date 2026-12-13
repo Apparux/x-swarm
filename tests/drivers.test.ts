@@ -6,8 +6,8 @@ import { parseAgy } from '../src/drivers/agy.ts';
 import { parseClaude } from '../src/drivers/claude.ts';
 import { parseCodex } from '../src/drivers/codex.ts';
 import { getDriver } from '../src/drivers/index.ts';
-import { spawnCli } from '../src/drivers/spawn.ts';
-import { DriverError, X_SWARM_TOOLS } from '../src/drivers/types.ts';
+import { runAgent, spawnCli } from '../src/drivers/spawn.ts';
+import { DriverError, X_SWARM_TOOLS, type DriverName } from '../src/drivers/types.ts';
 
 test('exact fresh and resume matrix in both permission modes, including isolated MCP bindings', t => {
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-"cli space-'));
@@ -107,9 +107,45 @@ test('spawn separates diagnostics, preserves exit code and redacts positional da
   });
 });
 
-test('timeout sends TERM then KILL after the three-second grace, leaving no live process group', async () => {
+test('resume rejects a new session from a successful CLI process', async () => {
+  const root = process.cwd();
+  const driver = {
+    ...getDriver('claude'), name: process.execPath as DriverName,
+    buildArgs: () => ({ spawnCwd: root, args: ['-e', `console.log('{"subtype":"success","session_id":"new"}')`] }),
+  };
+  await assert.rejects(runAgent(driver, {
+    prompt: 'continue', targetDir: root, mode: 'readonly', resumeSessionId: 'old',
+    mcp: { serverScriptPath: '', dbPath: '', repoRoot: root, runtimeDir: root, memberId: 'a', swarmId: 's' },
+  }, parseClaude), { name: 'DriverError', exitCode: 0, message: /Resume session mismatch: expected old, got new/ });
+});
+
+test('diagnostics retain subcommands, permissions and resume ID but not prompts or MCP values', () => {
+  const message = (driver: string, ...args: string[]) => {
+    const { message } = new DriverError(driver, args, '/repo', 1, false, 'failed', '');
+    assert.doesNotMatch(message, /private prompt|private config/);
+    return message;
+  };
+  assert.match(message('git', '-C', '/repo', 'worktree', 'add', '-b', 'branch'), /"worktree","add","-b","branch"/);
+  assert.match(message('codex', 'exec', 'resume', '-c', 'sandbox_mode="read-only"', '-c',
+    'mcp_servers.x_swarm.env=private config', '--', 'session', 'private prompt'), /"exec","resume".*read-only.*"session","<redacted>"/);
+  assert.match(message('codex', 'exec', '-s', 'workspace-write', '--', 'private prompt'), /"-s","workspace-write"/);
+  assert.match(message('claude', '-p', '--permission-mode', 'dontAsk', '--', 'private prompt'), /"--permission-mode","dontAsk"/);
+  assert.match(message('agy', '-p', 'private prompt', '--mode', 'plan'), /"-p","<redacted>","--mode","plan"/);
+});
+
+test('timeout sends TERM then KILL after the three-second grace, including the inherited leaf process', async () => {
   const cwd = process.cwd();
-  const args = ['-e', `process.on('SIGTERM', () => console.error('TERM'));console.log(process.pid);setInterval(()=>{},1000)`];
+  const args = ['--input-type=module', '-e', `
+    import { spawnCli } from './src/drivers/spawn.ts';
+    import { channel } from 'node:diagnostics_channel';
+    process.on('SIGTERM', () => console.error('TERM'));
+    console.log(process.pid);
+    channel('child_process').subscribe(({ process: child }) => child.once('spawn', () => console.log(child.pid)));
+    setInterval(() => {}, 1000);
+    const leaf = ['-e', 'setTimeout(() => {}, 6000)'];
+    await spawnCli(process.execPath, leaf, process.cwd(), 10000, process.env, false)
+      .catch(error => console.error(error.cause.message));
+  `];
   const start = Date.now();
   await assert.rejects(spawnCli(process.execPath, args, cwd, 500), error => {
     assert.ok(error instanceof DriverError);
@@ -120,8 +156,9 @@ test('timeout sends TERM then KILL after the three-second grace, leaving no live
     assert.equal(error.exitCode, null);
     assert.match(error.message, /exit=TIMEOUT .*stderr=TERM .*SIGKILL/);
     assert.ok(Date.now() - start >= 3450);
-    const pid = Number(error.stdoutSnippet.trim());
-    assert.ok(pid > 0);
+    const [pid, leafPid] = error.stdoutSnippet.trim().split('\n').map(Number);
+    assert.ok(pid > 0 && leafPid > 0);
+    assert.throws(() => process.kill(leafPid, 0), { code: 'ESRCH' });
     assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });
     return true;
   });

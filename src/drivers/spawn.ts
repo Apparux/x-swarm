@@ -17,19 +17,23 @@ export function writeMcpConfig(binding: McpBinding, agy = false) {
 type Output = Pick<AgentRunResult, 'rawStdout' | 'rawStderr' | 'durationMs' | 'exitCode'>;
 
 export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 180_000,
-                         env: NodeJS.ProcessEnv = process.env): Promise<Output> {
+                         env: NodeJS.ProcessEnv = process.env, detached = true): Promise<Output> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
-    const child = spawn(cmd, args, { shell: false, detached: true, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, args, { shell: false, detached, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let rawStdout = '', rawStderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { rawStdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { rawStderr += chunk; });
     let failure: Error | undefined;
     child.once('error', error => { failure = error; });
 
-    // CLI 和它拉起的 stdio MCP 同属独立进程组。只杀父进程会留下占用管道的孙进程。
-    const signalGroup = (signal: NodeJS.Signals) => {
+    // CLI 是独立组长；MCP 的 git 叶子继承该组，自己超时时只终止自身。
+    const terminate = (signal: NodeJS.Signals) => {
       if (!child.pid) return;
+      if (!detached) {
+        child.kill(signal);
+        return;
+      }
       try {
         process.kill(-child.pid, signal);
       } catch (error) {
@@ -38,15 +42,15 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
     };
     let grace: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
-      signalGroup('SIGTERM');
-      grace = setTimeout(() => signalGroup('SIGKILL'), 3000);
+      terminate('SIGTERM');
+      grace = setTimeout(() => terminate('SIGKILL'), 3000);
     }, timeoutMs);
 
     child.once('close', (exitCode, signal) => {
       clearTimeout(timer);
       if (grace) clearTimeout(grace);
       // 组长退出且管道关闭后，仍可能有关闭了 stdio 的子进程。
-      signalGroup('SIGKILL');
+      if (detached) terminate('SIGKILL');
       if (grace || failure || exitCode !== 0) {
         const cause = failure ?? (signal ? new Error(signal) : undefined);
         reject(new DriverError(cmd, args, cwd, exitCode, !!grace, rawStderr, rawStdout, cause));
@@ -67,7 +71,11 @@ export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
   const { args, spawnCwd } = driver.buildArgs(req);
   const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs);
   try {
-    return { ...output, driver: driver.name, ...parse(output.rawStdout) };
+    const parsed = parse(output.rawStdout);
+    if (req.resumeSessionId && parsed.sessionId !== req.resumeSessionId) {
+      throw new Error(`Resume session mismatch: expected ${req.resumeSessionId}, got ${parsed.sessionId}`);
+    }
+    return { ...output, driver: driver.name, ...parsed };
   } catch (error) {
     throw new DriverError(driver.name, args, spawnCwd, output.exitCode, false,
       output.rawStderr, output.rawStdout, error);

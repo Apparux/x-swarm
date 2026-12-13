@@ -57,6 +57,8 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
   const repoRoot = swarm.repo_root;
   const mode = opts.readonly ? 'readonly' : member.mode;
   let result;
+  let runError: unknown;
+  let cleanupError: unknown;
   try {
     if (mode === 'write' && !member.worktree_path) {
       const wt = await createWorktree(repoRoot, swarmId, memberId, swarm.base_commit);
@@ -82,6 +84,9 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     });
     result = await pending;
     return result;
+  } catch (error) {
+    runError = error;
+    throw error;
   } finally {
     try {
       if (mode === 'write' && !opts.keepWorktree && member.worktree_path && member.branch_name) {
@@ -89,9 +94,15 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
         db.prepare('UPDATE members SET worktree_path = NULL, branch_name = NULL WHERE swarm_id = ? AND member_id = ?')
           .run(...ids);
       }
-    } finally {
-      db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
-        WHERE swarm_id = ? AND member_id = ?`).run(result ? 'waiting' : 'error', result?.sessionId ?? null, ...ids);
+    } catch (error) {
+      cleanupError = error;
+    }
+    const status = result && !cleanupError ? 'waiting' : 'error';
+    db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
+      WHERE swarm_id = ? AND member_id = ?`).run(status, result?.sessionId ?? null, ...ids);
+    if (cleanupError) {
+      if (runError) throw new AggregateError([runError, cleanupError], `Dispatch and cleanup failed: ${memberId}`);
+      throw cleanupError;
     }
   }
 }

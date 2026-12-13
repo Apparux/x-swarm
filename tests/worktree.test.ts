@@ -5,6 +5,36 @@ import { test } from 'node:test';
 import { assertClean, git, initRepo, trackChildren } from '../scripts/smoke-test.ts';
 import { cleanupWorktree, createWorktree, getWorktreeDiff, resolveMemberTargetDir } from '../src/orchestrator/worktree.ts';
 
+test('failed post-checkout restores the branch and path for immediate reuse without deleting existing branches', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-add-'));
+  const hook = join(root, '.git/hooks/post-checkout');
+  const branch = 'x-swarm/s/worker-a';
+  const path = join(root, '.x-swarm/wt/worker-a');
+  try {
+    await initRepo(root);
+    const base = (await git(root, 'rev-parse', 'HEAD')).trim();
+    const create = () => createWorktree(root, 's', 'worker-a', base);
+    await git(root, 'branch', branch, base);
+    await assert.rejects(create(), /Branch already exists/);
+    assert.equal((await git(root, 'rev-parse', branch)).trim(), base);
+    await git(root, 'branch', '-D', branch);
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755, flag: 'wx' });
+    try {
+      await assert.rejects(create(), { name: 'DriverError', exitCode: 1 });
+      assert.ok(!existsSync(path));
+      await assertClean(root);
+    } finally { rmSync(hook); }
+    const wt = await create();
+    try {
+      assert.equal(wt.worktreePath, path);
+      await assert.rejects(cleanupWorktree(root, path, 'x-swarm/other/worker-a'), /branch mismatch/);
+      await git(path, 'switch', '--detach');
+    } finally { await cleanupWorktree(root, path, branch); }
+    assert.ok(!existsSync(path));
+    await assertClean(root);
+  } finally { rmSync(root, { recursive: true }); }
+});
+
 test('parallel worktrees: baseline, committed + dirty diff, UTF-8 boundary, untracked paths and forced cleanup', async () => {
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-wt space-'));
   const children = trackChildren();

@@ -64,8 +64,11 @@ export class DriverError extends Error {
               timedOut: boolean, stderr: string, stdout: string, cause?: unknown) {
     const boundary = args.indexOf('--');
     const safeArgs = args.map((arg, i) => {
-      if ((boundary >= 0 && i > boundary) || (driver === 'agy' && i === 1)) return '<redacted>';
-      return /^--?[a-zA-Z-]*$/.test(arg) ? arg : '<redacted>';
+      if (driver === 'agy' ? i === 1 : boundary >= 0 && i > boundary && i === args.length - 1) return '<redacted>';
+      if (driver === 'codex' && args[i - 1] === '-c' && arg.startsWith('mcp_servers.')) {
+        return `${arg.split('=', 1)[0]}=<redacted>`;
+      }
+      return arg;
     });
     const detail = cause instanceof Error ? ` ${cause.message}` : '';
     const message = `[x-swarm:${driver}] exit=${timedOut ? 'TIMEOUT' : exitCode} cwd=${cwd} `

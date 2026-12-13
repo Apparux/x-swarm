@@ -6,7 +6,7 @@ import { memberIdPattern } from './preset.ts';
 
 async function git(cwd: string, ...args: string[]) {
   const { rawStdout } = await spawnCli('git', ['-C', cwd, ...args], cwd, 180_000,
-    { ...process.env, GIT_OPTIONAL_LOCKS: '0' });
+    { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, false);
   return rawStdout;
 }
 
@@ -19,7 +19,18 @@ export async function createWorktree(repoRoot: string, swarmId: string, memberId
   const worktreePath = join(parent, memberId);
   const branchName = `x-swarm/${swarmId}/${memberId}`;
   if (existsSync(worktreePath)) throw new Error(`Worktree path in use: ${worktreePath}`);
-  await git(repoRoot, 'worktree', 'add', '-b', branchName, worktreePath, baseCommit);
+  if ((await git(repoRoot, 'branch', '--list', branchName)).trim()) throw new Error(`Branch already exists: ${branchName}`);
+  try {
+    await git(repoRoot, 'worktree', 'add', '-b', branchName, worktreePath, baseCommit);
+  } catch (addError) {
+    // A failing post-checkout hook can leave both the checkout and branch registered.
+    try {
+      await cleanupWorktree(repoRoot, worktreePath, branchName);
+    } catch (cleanupError) {
+      throw new AggregateError([addError, cleanupError], `Worktree add and cleanup failed: ${branchName}`);
+    }
+    throw addError;
+  }
   return { worktreePath, branchName, baseCommit };
 }
 
@@ -49,14 +60,17 @@ export async function getWorktreeDiff(worktreePath: string, baseCommit: string, 
 export async function cleanupWorktree(repoRoot: string, worktreePath: string, branchName: string) {
   const [, swarmId, memberId] = branchName.split('/');
   const parent = join(realpathSync(repoRoot), '.x-swarm', 'wt');
+  worktreePath = resolve(worktreePath);
   if (!/^x-swarm\/[a-zA-Z0-9_-]+\/[a-z0-9][a-z0-9_-]{0,31}$/.test(branchName) ||
-      resolve(worktreePath) !== join(parent, memberId) || (existsSync(parent) && realpathSync(parent) !== parent)) {
+      worktreePath !== join(parent, memberId) || (existsSync(parent) && realpathSync(parent) !== parent)) {
     throw new Error('Refusing to clean an unrelated worktree');
   }
   const list = await git(repoRoot, 'worktree', 'list', '--porcelain', '-z');
   const registered = list.split('\0\0').find(entry => entry.startsWith(`worktree ${worktreePath}\0`));
   if (registered) {
-    if (!registered.split('\0').includes(`branch refs/heads/x-swarm/${swarmId}/${memberId}`)) {
+    const prefix = 'branch refs/heads/x-swarm/';
+    const branch = registered.split('\0').find(field => field.startsWith(prefix));
+    if (branch && !branch.startsWith(`${prefix}${swarmId}/`)) {
       throw new Error('Worktree branch mismatch');
     }
     await git(repoRoot, 'worktree', 'remove', '--force', worktreePath);
