@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { assertClean, git, initRepo, trackChildren } from '../scripts/smoke-test.ts';
+import { assertClean, git, initRepo, peer, trackChildren } from '../scripts/smoke-test.ts';
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
 import { X_SWARM_TOOLS } from '../src/drivers/types.ts';
 import { createWorktree } from '../src/orchestrator/worktree.ts';
@@ -79,6 +79,38 @@ test('stateless stdio, ultra roster, real switches, delivery guards and DEFER vs
     assert.equal((await call('board_read')).swarm_status, 'HALTED');
   }));
 
+test('same-repository init reports the active ID and permits a new swarm after halt', () =>
+  withControl(async (call, db, _, id) => {
+    const duplicate = await call('swarm_init', { goal: 'duplicate' }, 'SWARM_ALREADY_ACTIVE');
+    assert.equal(duplicate.details.swarm_id, id);
+    assert.equal(db.prepare("SELECT count(*) n FROM swarms WHERE status='ACTIVE'").get()?.n, 1);
+    db.prepare("UPDATE swarms SET status='HALTED' WHERE id=?").run(id);
+    const next = await call('swarm_init', { goal: 'next' });
+    assert.notEqual(next.swarm_id, id);
+    assert.equal(getSwarm(db, next.swarm_id).status, 'ACTIVE');
+  }));
+
+test('verifier approvals cannot authorize writes or finish; final must follow pre and survive no later fix', () =>
+  withControl(async (call, _, root, id) => {
+    const verifier = peer(root, id, 'v1');
+    const final = { ...vote, stage: 'FINAL_AUDIT' };
+    try {
+      await verifier.client.connect(verifier.transport);
+      await verifier.call('cast_verdict', vote);
+      await verifier.call('cast_verdict', final);
+      await call('swarm_dispatch', { member_id: 'worker_a', prompt: 'write', resume: true }, 'AUDIT_REQUIRED');
+      assert.match((await call('swarm_finish', {}, 'AUDIT_REQUIRED')).error, /PRE_AUDIT/);
+      await call('cast_verdict', final);
+      await call('cast_verdict', vote);
+      assert.match((await call('swarm_finish', {}, 'AUDIT_REQUIRED')).error, /FINAL_AUDIT/);
+      await call('cast_verdict', final);
+      await verifier.call('cast_verdict', { ...final, verdict: 'ACCEPT_FIX' });
+      assert.match((await call('swarm_finish', {}, 'AUDIT_REQUIRED')).error, /FINAL_AUDIT/);
+      await call('cast_verdict', { ...final, round: 2 });
+      assert.equal((await call('swarm_finish')).status, 'COMPLETED');
+    } finally { await verifier.client.close(); }
+  }));
+
 test('UTF-8 message caps, default page, event-boundary continuations and oversized single preview', () =>
   withControl(async call => {
     const ids = [];
@@ -137,15 +169,26 @@ for (const integrate of ['merge', 'cherry-pick']) {
       await call('swarm_finish', {}, 'UNMERGED_WORKTREE');
       assert.ok(existsSync(join(wt, 'work.txt')));
       assert.equal(getSwarm(db, id).status, 'ACTIVE');
+      if (integrate === 'merge') {
+        const target = (await git(root, 'branch', '--show-current')).trim();
+        const tip = await git(root, 'rev-parse', branchName);
+        const binding = getMember(db, id, 'worker_a');
+        for (const args of [['--detach', branchName], ['-c', 'x-swarm/preview']]) {
+          await git(root, 'switch', ...args);
+          await call('swarm_finish', {}, 'UNMERGED_WORKTREE');
+          assert.ok(existsSync(join(wt, 'work.txt')));
+          assert.equal(await git(root, 'rev-parse', branchName), tip);
+          assert.deepEqual(getMember(db, id, 'worker_a'), binding);
+          assert.equal(getSwarm(db, id).status, 'ACTIVE');
+        }
+        await git(root, 'switch', target);
+      }
       await git(root, 'commit', '--allow-empty', '-qm', 'unrelated');
       await git(root, integrate, branchName);
+      mkdirSync(join(wt, '.x-swarm'));
+      writeFileSync(join(wt, '.x-swarm/build.cache'), 'ignored by the fixture repository');
       if (integrate === 'merge') {
-        const ignored = join(wt, 'artifact.local');
-        writeFileSync(join(root, '.git/info/exclude'), 'artifact.local\n');
-        writeFileSync(ignored, 'not disposable');
-        await call('swarm_finish', {}, 'UNSAFE_WORKTREE');
-        assert.ok(existsSync(ignored));
-        unlinkSync(ignored);
+        await git(root, 'branch', '-d', 'x-swarm/preview');
         const lock = join(root, '.git/refs/heads', `${branchName}.lock`);
         writeFileSync(lock, '', { flag: 'wx' });
         await call('swarm_finish', {}, 'TOOL_ERROR');

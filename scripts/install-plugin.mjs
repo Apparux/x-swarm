@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { hash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -34,6 +34,10 @@ function install() {
     throw new Error('Usage: [--mode sync|symlink] [--scope workspace --target <dir>] [--uninstall]');
   }
   const base = realpathSync(workspace ? target : homedir());
+  const builtin = join(realpathSync(homedir()), '.gemini/antigravity-cli/builtin');
+  if (workspace && (base === builtin || base.startsWith(builtin + sep))) {
+    throw new Error(`Refusing to modify Antigravity builtin directory: ${base}`);
+  }
   const config = join(base, workspace ? '.agents' : '.gemini/config');
   const plugin = join(config, 'plugins/x-swarm'), shortcut = join(config, skill);
   const owner = join(plugin, '.x-swarm-managed');
@@ -60,6 +64,14 @@ function install() {
       if (existing.isFile() && existing.nlink === 1 && fingerprint(readFileSync(path)) === managed[file]) owned.push(path);
       else if (!uninstall) throw new Error(`Refusing to overwrite modified plugin file: ${path}`);
       else console.warn(`Keeping modified plugin file: ${path}`);
+    }
+  }
+  if (managed && mode === 'symlink' && !uninstall) {
+    const known = new Set([owner, ...owned, ...dirs]);
+    for (const dir of [plugin, ...dirs]) {
+      if (!stat(dir)) continue;
+      const extra = readdirSync(dir).map(name => join(dir, name)).find(path => !known.has(path));
+      if (extra) throw new Error(`Cannot switch to symlink with unmanaged entry: ${extra}`);
     }
   }
   if (linked && (uninstall || mode === 'sync')) unlinkSync(plugin);

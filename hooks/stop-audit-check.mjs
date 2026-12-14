@@ -1,15 +1,19 @@
 import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 const allow = { decision: 'allow' };
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
 
 function boardPath(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return;
-  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+  const start = resolve(cwd);
+  for (let dir = start; ; dir = dirname(dir)) {
     const local = join(dir, '.x-swarm'), path = join(local, 'board.db');
-    if (stat(local)?.isDirectory() && stat(path)?.isFile()) return path;
-    if (existsSync(join(dir, '.git')) || dirname(dir) === dir) return;
+    if (stat(local)?.isDirectory() && stat(path)?.isFile()) {
+      return start === local || start.startsWith(local + sep) ? null : path;
+    }
+    // A managed worktree has its own .git boundary. Null forbids fallback to the parent workspace.
+    if (existsSync(join(dir, '.git')) || dirname(dir) === dir) return start.split(sep).includes('.x-swarm') ? null : undefined;
   }
 }
 
@@ -23,19 +27,24 @@ function inspect(path) {
     const swarm = db.prepare(`SELECT id, goal, status, halted_reason, updated_at FROM swarms
       ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
     if (swarm?.status !== 'ACTIVE') return { swarm };
+    const approval = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
+      FROM audit_verdicts WHERE swarm_id = ? AND stage = ?
+        AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
+      ORDER BY id DESC LIMIT 1`);
+    const preId = approval.get(swarm.id, 'PRE_AUDIT')?.approval_id ?? 0;
+    const finalId = approval.get(swarm.id, 'FINAL_AUDIT')?.approval_id ?? 0;
     const counts = db.prepare(`SELECT
-      (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'PRE_AUDIT' AND verdict = 'APPROVE') AS pre_approved,
-      (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'FINAL_AUDIT' AND verdict = 'APPROVE') AS final_approved,
       (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'FINAL_AUDIT') AS final_total,
       (SELECT COUNT(*) FROM members WHERE swarm_id = ? AND worktree_path IS NOT NULL) AS open_worktrees`)
-      .get(swarm.id, swarm.id, swarm.id, swarm.id);
-    return { swarm, counts };
+      .get(swarm.id, swarm.id);
+    return { swarm, counts: { ...counts, pre_approved: preId > 0, final_approved: preId > 0 && finalId > preId } };
   } finally { db.close(); }
 }
 
 function stop({ cwd, workspacePaths, terminationReason }) {
   if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return allow;
-  const path = boardPath(cwd || workspacePaths?.[0]);
+  const primary = boardPath(cwd);
+  const path = primary === undefined ? boardPath(workspacePaths?.[0]) : primary;
   if (!path) return allow;
   const { swarm, counts } = inspect(path);
   const statePath = join(dirname(path), 'stop-hook-state.json');
@@ -47,8 +56,8 @@ function stop({ cwd, workspacePaths, terminationReason }) {
   }
 
   const missing = {};
-  if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = '缺 PRE_AUDIT APPROVE：派 v1 只读预审，逐条 cast_verdict，验证修复后批准';
-  if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 v1 复核真实 Diff 和测试，逐条 cast_verdict，闭环后批准`;
+  if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = '缺主控 PRE_AUDIT APPROVE：派 v1 只读预审，主控逐条 cast_verdict，验证修复后批准';
+  if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺有效预审之后的主控 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 v1 复核真实 Diff 和测试，主控逐条 cast_verdict，闭环后批准`;
   if (counts.open_worktrees) missing.OPEN_WORKTREES = `残留 ${counts.open_worktrees} 个 Worktree：确认已提交且合入目标分支，回归通过再 swarm_finish，禁止强删`;
   if (!Object.keys(missing).length) missing.SWARM_NOT_COMPLETED = '审查已通过但仍 ACTIVE：确认合入与回归结果，调用 swarm_finish 标记 COMPLETED';
   const key = `${swarm.id}:${Object.keys(missing).join(',')}`;

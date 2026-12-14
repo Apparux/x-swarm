@@ -53,6 +53,34 @@ test('isolated global sync is real, discoverable and repeatable; uninstall remov
     assert.ok(!existsSync(plugin) && !existsSync(dirname(join(config, skill))) && !listed());
   }));
 
+test('sync to symlink refuses extras before removing any managed files', () =>
+  sandbox((home, install, agy) => {
+    install();
+    const plugin = join(home, '.gemini/config/plugins/x-swarm');
+    const manifest = read(join(plugin, '.x-swarm-managed'));
+    writeFileSync(join(plugin, 'user.md'), 'mine');
+    assert.throws(() => install('--mode', 'symlink'), /unmanaged entry: .*user\.md/);
+    assert.equal(read(join(plugin, 'plugin.json')), read('plugin.json'));
+    assert.equal(read(join(plugin, '.x-swarm-managed')), manifest);
+    assert.equal(read(join(plugin, 'user.md')), 'mine');
+    agy('validate', plugin, '--strict');
+    install();
+  }));
+
+test('workspace install and uninstall reject builtin targets and their aliases before writing', () =>
+  sandbox((home, install) => {
+    const builtin = join(home, '.gemini/antigravity-cli/builtin');
+    const swarm = join(builtin, 'plugins/swarm'), link = join(home, 'alias');
+    mkdirSync(swarm, { recursive: true });
+    symlinkSync(swarm, link);
+    for (const target of [builtin, swarm, link]) {
+      for (const args of [[], ['--uninstall']]) {
+        assert.throws(() => install('--scope', 'workspace', '--target', target, ...args), /Refusing to modify Antigravity builtin/);
+        assert.ok(!existsSync(join(target, '.agents')));
+      }
+    }
+  }));
+
 test('workspace symlink and sync can replace each other without following the link into the source', () =>
   sandbox((home, install) => {
     const scope = ['--scope', 'workspace', '--target', home];

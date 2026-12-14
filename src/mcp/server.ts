@@ -63,10 +63,14 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({
   }),
 }));
 
-function requireApproval({ db, swarmId }: ToolContext, stage: string) {
-  const row = db.prepare(`SELECT verdict FROM audit_verdicts WHERE swarm_id = ? AND stage = ?
-    AND verdict IN ('APPROVE','ACCEPT_FIX') ORDER BY id DESC LIMIT 1`).get(swarmId, stage);
-  if (row?.verdict !== 'APPROVE') throw new BoardError('AUDIT_REQUIRED', `Missing ${stage} APPROVE`);
+function requireApproval({ db, swarmId }: ToolContext, stage: string, after = 0) {
+  const row = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
+    FROM audit_verdicts WHERE swarm_id = ? AND stage = ?
+      AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
+    ORDER BY id DESC LIMIT 1`).get(swarmId, stage);
+  const id = Number(row?.approval_id ?? 0);
+  if (id <= after) throw new BoardError('AUDIT_REQUIRED', `Missing valid coordinator ${stage} APPROVE`);
+  return id;
 }
 
 // M1's disposable-worktree cleanup uses --force. Keep dispatch excluded through non-forced removal.
@@ -74,10 +78,16 @@ function finish(ctx: ToolContext) {
   const { db, swarmId } = ctx;
   const failure = immediate(db, () => {
     const { repo_root: root, base_commit } = requireActive(db, swarmId);
-    requireApproval(ctx, 'PRE_AUDIT');
-    requireApproval(ctx, 'FINAL_AUDIT');
+    const preId = requireApproval(ctx, 'PRE_AUDIT');
+    requireApproval(ctx, 'FINAL_AUDIT', preId);
     const git = (cwd: string, ...args: string[]) => execFileSync('git', ['--literal-pathspecs', ...args],
       { cwd, encoding: 'utf8', stdio: 'pipe' });
+    const target = () => {
+      try { return git(root, 'symbolic-ref', '-q', 'HEAD').trim(); }
+      catch { throw new BoardError('UNMERGED_WORKTREE', 'Check out the target branch, not a detached HEAD'); }
+    };
+    const targetRef = target();
+    if (targetRef.startsWith('refs/heads/x-swarm/')) throw new BoardError('UNMERGED_WORKTREE', 'Check out a non-worker target branch');
     const trees = [];
     for (const { member_id } of db.prepare('SELECT member_id FROM members WHERE swarm_id = ?').all(swarmId)) {
       const m = getMember(db, swarmId, String(member_id));
@@ -91,22 +101,23 @@ function finish(ctx: ToolContext) {
         throw new BoardError('UNSAFE_WORKTREE', `Check worktree binding for ${branch}`);
       }
       if (path) {
-        const dirty = git(path, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching');
+        const dirty = git(path, 'status', '--porcelain', '--untracked-files=all');
         if (dirty) throw new BoardError('UNSAFE_WORKTREE', `Commit or move files in ${path}: ${dirty.slice(0, 512)}`);
       } else if (git(root, 'worktree', 'list', '--porcelain', '-z').split('\0').includes(`branch ${ref}`)) {
         throw new BoardError('UNSAFE_WORKTREE', `${branch} is checked out elsewhere`);
       }
       const tip = git(root, 'rev-parse', '--verify', ref).trim();
-      if (git(root, 'rev-list', '-1', `HEAD..${tip}`)) {
+      if (git(root, 'rev-list', '-1', `${targetRef}..${tip}`)) {
         // For cherry-picks require equivalent patches AND identical final content on owned paths.
         const files = git(root, 'diff', '--no-renames', '--name-only', '-z', base_commit, tip).split('\0').filter(Boolean);
-        if (!files.length || git(root, 'rev-list', '-1', '--merges', `HEAD..${tip}`) ||
-            /^\+/m.test(git(root, 'cherry', 'HEAD', tip)) || git(root, 'diff', '--name-only', 'HEAD', tip, '--', ...files)) {
-          throw new BoardError('UNMERGED_WORKTREE', `Merge or cherry-pick ${branch} into the target HEAD first`);
+        if (!files.length || git(root, 'rev-list', '-1', '--merges', `${targetRef}..${tip}`) ||
+            /^\+/m.test(git(root, 'cherry', targetRef, tip)) || git(root, 'diff', '--name-only', targetRef, tip, '--', ...files)) {
+          throw new BoardError('UNMERGED_WORKTREE', `Merge or cherry-pick ${branch} into ${targetRef} first`);
         }
       }
       trees.push({ path, branch, tip, member_id });
     }
+    if (target() !== targetRef) throw new BoardError('UNMERGED_WORKTREE', 'Target branch changed during verification');
     for (const tree of trees) {
       try {
         if (tree.path) {
@@ -137,6 +148,8 @@ async function coordinate(name: string, args: unknown) {
   const db = openBoardDb(path);
   try {
     if (name === 'swarm_init') {
+      const existing = db.prepare(`SELECT id FROM swarms WHERE status = 'ACTIVE' ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
+      if (existing) throw new BoardError('SWARM_ALREADY_ACTIVE', '请先续办或完结现有 Swarm', { swarm_id: existing.id });
       const { goal, preset_path } = control.swarm_init.parse(args);
       const preset = resolve(fileURLToPath(new URL('../../', import.meta.url)), preset_path);
       if (!loadPreset(preset).members.some(m => m.member_id === 'coordinator' && m.role === 'coordinator')) {

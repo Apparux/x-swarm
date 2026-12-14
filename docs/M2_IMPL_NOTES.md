@@ -8,17 +8,25 @@
 | --- | --- |
 | 插件配置与预设 | `plugin.json` 7、`hooks.json` 11、`mcp_config.json` 14、`presets/default-ultra.yaml` 26 |
 | 指令 | `skills/xswarm/SKILL.md` 50、`rules/gatekeeper.md` 30 |
-| 脚本 | `hooks/stop-audit-check.mjs` 82、`scripts/install-plugin.mjs` 119 |
-| M1 补丁 | `src/mcp/server.ts` +170/−15、`src/mcp/tools.ts` +6/−3、`src/db/board.ts` +31/−5、`src/db/schema.sql` +1/−1 |
-| 回归 | `tests/stop-hook.test.ts` 102、`tests/coordinator-mcp.test.ts` 162、`tests/plugin-install.test.ts` 92 |
+| 脚本 | `hooks/stop-audit-check.mjs` 91、`scripts/install-plugin.mjs` 131 |
+| M1 补丁 | `src/mcp/server.ts` +183/−15、`src/mcp/tools.ts` +6/−3、`src/db/board.ts` +31/−5、`src/db/schema.sql` +1/−1 |
+| 回归 | `tests/stop-hook.test.ts` 145、`tests/coordinator-mcp.test.ts` 205、`tests/plugin-install.test.ts` 120 |
+| 规格 | `docs/M2_SPEC.md` §6.2 +8/−6，仅同步有效批准查询与判定 |
 
-新增核心文件 8 个；脚本与 TS/SQL 新增行（含空行、注释）共 409 行。主控复用 M1 tools/runner → board/drivers，Hook 与安装器直用 Node 内置模块。未增加依赖，未改驱动、编排器、M1 测试或全局配置。
+新增核心文件 8 个；脚本与 TS/SQL 新增行（含空行、注释）共 443 行。主控复用 M1 tools/runner → board/drivers，Hook 与安装器直用 Node 内置模块。未增加依赖，未改驱动、编排器、M1 测试或全局配置。
+
+**第 1 轮返工（相对 `bc68459`，生产代码净增 34 行）**
+
+- CR-05：受管 runtime / Worktree 的 Stop 不回退到父仓、不消耗拦截次数。普通目录未命中时才尝试首个 workspace。
+- CR-01 与剪枝：拒绝 detached HEAD 和 `x-swarm/*` 目标；只按具名目标分支验合入。清理前复核分支，保留普通脏文件、未跟踪文件与分支锁重试保护，不再把 Git 忽略的构建产物算作脏文件。
+- CR-02/06：主控写派单、完结与 Stop 只认可 `coordinator` 的批准；同阶段后续 `ACCEPT_FIX` 使批准失效。终审批准 ID 必须大于有效预审批准 ID。
+- CR-04：初始化前若已有 ACTIVE，返回 `SWARM_ALREADY_ACTIVE` 及现有 ID。按精简范围只做主控入口预检，未改 M1 事务或最新行查询；不保证两个并发初始化请求互斥。
+- CR-08/09：切软链前先查未托管条目；workspace 安装和卸载都拒绝指向内置目录及其后代的真实路径和软链。未实现 CR-03、CR-07。
 
 ## 2. 验收
 
 - Node v25.9.0，`npx tsc --noEmit`：退出 0，0 错误。
-- `node --test tests/*.test.ts`：退出 0，31/31 通过（M1 19、M2 12），失败/跳过均为 0。使用真实临时 Git 仓库、SQLite/WAL、stdio MCP 和 Hook 子进程。
-- 聚焦复核后补强忽略文件保护、分支锁失败重试和安装文件防覆盖。`node --test tests/coordinator-mcp.test.ts tests/plugin-install.test.ts tests/mcp-tools.test.ts`：退出 0，9/9，0 跳过；复跑类型检查退出 0。
+- `node --test tests/*.test.ts`：退出 0，37/37 通过（M1 19、M2 18），失败/跳过均为 0。使用真实临时 Git 仓库、SQLite/WAL、stdio MCP 和 Hook 子进程；含 `v1` 自批、裁决逆序和批准后再返工、子进程连续 4 次 Stop、非目标分支收尾及安装路径保护回归。
 - 按 §9.4 离线验收。未跑 `node scripts/smoke-test.ts`，本轮未验证三家在线 CLI 的实际派单和续聊，不沿用 M1 历史冒烟结果。
 
 ## 3. 本地挂载
@@ -30,6 +38,6 @@
 ## 4. 评审注意
 
 - 无 WAL 的已关闭数据库使用 `readOnly` + `immutable=1`，避免 SQLite 自行创建 `-wal`/`-shm`；已有 WAL 时读事务取一致快照。按 §6 以最新 Swarm 为准：两次批准后仍为 ACTIVE 会提示 `swarm_finish`。同缺项拦 3 次，第 4 次放行并请求人工介入，不修改 Swarm 状态。
-- `swarm_finish` 不复用 M1 的强制丢弃清理。两阶段均需批准且不能有更新的待修裁决；核对分支、干净状态（包括忽略文件）及目标 HEAD。cherry-pick 需补丁等价且改动路径最终内容一致；冲突改写或后续同路径修改会保留现场，需人工核实。仅分支删除失败时可重试。
+- `swarm_finish` 不复用 M1 的强制丢弃清理。两阶段均需批准且不能有更新的待修裁决；核对绑定、Git 标准干净状态及具名目标分支。cherry-pick 需补丁等价且改动路径最终内容一致；冲突改写或后续同路径修改会保留现场，需人工核实。仅分支删除失败时可重试。
 - 按 §1.2 零迁移：新库支持 `DEFER`，已有 M1 库的旧 CHECK 不会被 `CREATE TABLE IF NOT EXISTS` 改写。`board_read` 按序列化事件数组的 UTF-8 字节计费；超大首条返回可解析预览并推进游标，取详情需用原游标增大预算。
 - 安装器按上次写入的内容指纹识别托管文件，避免重装、切换模式或卸载时破坏用户编辑。源码和 Hook 通过绝对路径引用，移动仓库或修改静态文件后需重新挂载。

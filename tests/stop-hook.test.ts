@@ -44,6 +44,49 @@ test('ordinary directory, invalid input and empty closed WAL board allow without
   });
 });
 
+test('managed child stops never fall back to the parent or spend its three blocks', () =>
+  withBoard((db, root, state) => {
+    db.exec(active);
+    const cwd = join(root, '.x-swarm/runtime/worker_a'), wt = join(root, '.x-swarm/wt/worker_a');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(join(wt, '.git'), { recursive: true });
+    for (let i = 0; i < 4; i++) {
+      assert.deepEqual(stop({ cwd, workspacePaths: [cwd, root] }), { decision: 'allow', stderr: '' });
+      assert.ok(!existsSync(state));
+    }
+    for (const dir of [cwd, wt, join(root, '.x-swarm')]) {
+      assert.equal(stop({ cwd: dir, workspacePaths: [root] }).decision, 'allow');
+    }
+    assert.ok(!existsSync(state));
+    const first = stop({ cwd: root });
+    assert.equal(first.decision, 'continue');
+    assert.match(first.reason, /第 1\/3 次/);
+    assert.match(stop({ cwd: '/', workspacePaths: [root] }).reason, /第 2\/3 次/);
+  }));
+
+test('Stop requires ordered coordinator approvals and invalidates an approval after a new fix', () =>
+  withBoard((db, cwd) => {
+    db.exec(active);
+    const cast = db.prepare(approve);
+    const finalMissing = () => {
+      const result = stop({ cwd });
+      assert.equal(result.decision, 'continue');
+      assert.match(result.reason, /主控 FINAL_AUDIT APPROVE/);
+      assert.doesNotMatch(result.reason, /审查已通过/);
+      return result.reason;
+    };
+    for (const stage of ['PRE_AUDIT', 'FINAL_AUDIT']) cast.run(stage, 'APPROVE');
+    db.exec("UPDATE audit_verdicts SET reviewer_id='v1'");
+    assert.match(finalMissing(), /主控 PRE_AUDIT APPROVE/);
+    cast.run('FINAL_AUDIT', 'APPROVE');
+    cast.run('PRE_AUDIT', 'APPROVE');
+    assert.doesNotMatch(finalMissing(), /PRE_AUDIT/);
+    cast.run('FINAL_AUDIT', 'APPROVE');
+    assert.match(stop({ cwd }).reason, /swarm_finish/);
+    cast.run('FINAL_AUDIT', 'ACCEPT_FIX');
+    finalMissing();
+  }));
+
 test('stdin workspace fallback, nested Git boundary, live WAL under writer lock, cancellation and three-block fuse', () =>
   withBoard((db, root, state) => {
     const cwd = join(root, 'sub');
