@@ -34,7 +34,8 @@ function install() {
     throw new Error('Usage: [--mode sync|symlink] [--scope workspace --target <dir>] [--uninstall]');
   }
   const base = realpathSync(workspace ? target : homedir());
-  const builtin = join(realpathSync(homedir()), '.gemini/antigravity-cli/builtin');
+  const rawBuiltin = join(realpathSync(homedir()), '.gemini/antigravity-cli/builtin');
+  const builtin = stat(rawBuiltin) ? realpathSync(rawBuiltin) : rawBuiltin;
   if (workspace && (base === builtin || base.startsWith(builtin + sep))) {
     throw new Error(`Refusing to modify Antigravity builtin directory: ${base}`);
   }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -43,6 +43,22 @@ test('ordinary directory, invalid input and empty closed WAL board allow without
     assert.deepEqual(readdirSync(join(cwd, '.x-swarm')), ['board.db']);
   });
 });
+
+test('nested and sibling Git repositories without boards never spend another workspace’s Stop blocks', () =>
+  withBoard((db, root, state) => {
+    db.exec(active);
+    const nested = join(root, 'nested'), sibling = mkdtempSync('/tmp/x-swarm-sibling-');
+    try {
+      for (const dir of [root, nested, sibling]) execFileSync('git', ['init', '-q', dir]);
+      for (const payload of [{ cwd: nested, workspacePaths: [root] }, { cwd: sibling, workspacePaths: [root, sibling] }]) {
+        assert.deepEqual(stop(payload), { decision: 'allow', stderr: '' });
+        assert.ok(!existsSync(state));
+      }
+      const first = stop({ cwd: root, workspacePaths: [root] });
+      assert.equal(first.decision, 'continue');
+      assert.match(first.reason, /第 1\/3 次/);
+    } finally { rmSync(sibling, { recursive: true }); }
+  }));
 
 test('managed child stops never fall back to the parent or spend its three blocks', () =>
   withBoard((db, root, state) => {

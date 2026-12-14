@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { loadPreset } from '../src/orchestrator/preset.ts';
@@ -78,6 +78,18 @@ test('workspace install and uninstall reject builtin targets and their aliases b
         assert.throws(() => install('--scope', 'workspace', '--target', target, ...args), /Refusing to modify Antigravity builtin/);
         assert.ok(!existsSync(join(target, '.agents')));
       }
+    }
+  }));
+
+test('workspace install and uninstall protect builtin plugins when .gemini is a symlink', () =>
+  sandbox((home, install) => {
+    const real = join(home, 'gemini-data');
+    mkdirSync(join(real, 'antigravity-cli/builtin/plugins/swarm'), { recursive: true });
+    symlinkSync(real, join(home, '.gemini'));
+    const target = join(home, '.gemini/antigravity-cli/builtin/plugins/swarm');
+    for (const args of [[], ['--uninstall']]) {
+      assert.throws(() => install('--scope', 'workspace', '--target', target, ...args), /Refusing to modify Antigravity builtin/);
+      assert.deepEqual(readdirSync(target), []);
     }
   }));
 

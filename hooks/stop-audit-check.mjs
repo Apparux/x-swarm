@@ -13,7 +13,8 @@ function boardPath(cwd) {
       return start === local || start.startsWith(local + sep) ? null : path;
     }
     // A managed worktree has its own .git boundary. Null forbids fallback to the parent workspace.
-    if (existsSync(join(dir, '.git')) || dirname(dir) === dir) return start.split(sep).includes('.x-swarm') ? null : undefined;
+    if (existsSync(join(dir, '.git'))) return null;
+    if (dirname(dir) === dir) return start.split(sep).includes('.x-swarm') ? null : undefined;
   }
 }
 

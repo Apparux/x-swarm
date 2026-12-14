@@ -8,12 +8,12 @@
 | --- | --- |
 | 插件配置与预设 | `plugin.json` 7、`hooks.json` 11、`mcp_config.json` 14、`presets/default-ultra.yaml` 26 |
 | 指令 | `skills/xswarm/SKILL.md` 50、`rules/gatekeeper.md` 30 |
-| 脚本 | `hooks/stop-audit-check.mjs` 91、`scripts/install-plugin.mjs` 131 |
+| 脚本 | `hooks/stop-audit-check.mjs` 92、`scripts/install-plugin.mjs` 132 |
 | M1 补丁 | `src/mcp/server.ts` +183/−15、`src/mcp/tools.ts` +6/−3、`src/db/board.ts` +31/−5、`src/db/schema.sql` +1/−1 |
-| 回归 | `tests/stop-hook.test.ts` 145、`tests/coordinator-mcp.test.ts` 205、`tests/plugin-install.test.ts` 120 |
+| 回归 | `tests/stop-hook.test.ts` 161、`tests/coordinator-mcp.test.ts` 205、`tests/plugin-install.test.ts` 132 |
 | 规格 | `docs/M2_SPEC.md` §6.2 +8/−6，仅同步有效批准查询与判定 |
 
-新增核心文件 8 个；脚本与 TS/SQL 新增行（含空行、注释）共 443 行。主控复用 M1 tools/runner → board/drivers，Hook 与安装器直用 Node 内置模块。未增加依赖，未改驱动、编排器、M1 测试或全局配置。
+新增核心文件 8 个；脚本与 TS/SQL 新增行（含空行、注释）共 445 行。主控复用 M1 tools/runner → board/drivers，Hook 与安装器直用 Node 内置模块。未增加依赖，未改驱动、编排器、M1 测试或全局配置。
 
 **第 1 轮返工（相对 `bc68459`，生产代码净增 34 行）**
 
@@ -23,10 +23,15 @@
 - CR-04：初始化前若已有 ACTIVE，返回 `SWARM_ALREADY_ACTIVE` 及现有 ID。按精简范围只做主控入口预检，未改 M1 事务或最新行查询；不保证两个并发初始化请求互斥。
 - CR-08/09：切软链前先查未托管条目；workspace 安装和卸载都拒绝指向内置目录及其后代的真实路径和软链。未实现 CR-03、CR-07。
 
+**第 2 轮封板收口（相对 `276bf77`，生产代码净增 2 行，新增 2 条回归）**
+
+- CR-10：Stop 遇到无 DB 的 `.git` 边界不再回退其他 workspace。嵌套仓和同级仓均放行，未写入活跃仓的拦截状态；活跃仓自身首次仍为第 1/3 次。
+- CR-09 残余：对已存在的 `builtin` 根解析完整真实路径。隔离 HOME 下 `.gemini` 为软链时，workspace 安装与卸载均在写入前拒绝，目标目录保持为空。
+
 ## 2. 验收
 
 - Node v25.9.0，`npx tsc --noEmit`：退出 0，0 错误。
-- `node --test tests/*.test.ts`：退出 0，37/37 通过（M1 19、M2 18），失败/跳过均为 0。使用真实临时 Git 仓库、SQLite/WAL、stdio MCP 和 Hook 子进程；含 `v1` 自批、裁决逆序和批准后再返工、子进程连续 4 次 Stop、非目标分支收尾及安装路径保护回归。
+- `node --test tests/*.test.ts`：退出 0，39/39 通过（M1 19、M2 20），失败/跳过均为 0。使用真实临时 Git 仓库、SQLite/WAL、stdio MCP 和 Hook 子进程；含 `v1` 自批、裁决逆序和批准后再返工、子进程连续 4 次 Stop、非目标分支收尾及安装路径保护回归。
 - 按 §9.4 离线验收。未跑 `node scripts/smoke-test.ts`，本轮未验证三家在线 CLI 的实际派单和续聊，不沿用 M1 历史冒烟结果。
 
 ## 3. 本地挂载
