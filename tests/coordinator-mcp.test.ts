@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { assertClean, git, initRepo, trackChildren } from '../scripts/smoke-test.ts';
+import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
+import { X_SWARM_TOOLS } from '../src/drivers/types.ts';
+import { createWorktree } from '../src/orchestrator/worktree.ts';
+
+type Call = (name: string, args?: Record<string, unknown>, error?: string) => Promise<any>;
+async function withControl(run: (call: Call, db: ReturnType<typeof openBoardDb>, root: string, id: string) => Promise<void>) {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-control-'));
+  const children = trackChildren();
+  const client = new Client({ name: 'm2-test', version: '1' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [resolve('src/mcp/server.ts'), '--coordinator'] });
+  const call: Call = async (name, args = {}, error) => {
+    const result = await client.callTool({ name, arguments: { repo_root: root, ...args } });
+    assert.ok(Array.isArray(result.content));
+    const value = JSON.parse(result.content[0].text);
+    assert.equal(!!result.isError, !!error, `${name}: ${value.error ?? 'expected rejection'}`);
+    if (error) assert.equal(value.code, error);
+    return value;
+  };
+  try {
+    await initRepo(root);
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map(t => t.name).sort(), [...X_SWARM_TOOLS, 'swarm_init', 'swarm_status', 'swarm_dispatch',
+      'swarm_blind_round', 'swarm_resume_feedback', 'swarm_finish'].sort());
+    for (const tool of tools) {
+      assert.match(tool.description!, /显式.*\/xswarm.*ACTIVE/);
+      assert.ok(tool.inputSchema.required?.includes('repo_root'));
+    }
+    await call('swarm_status', {}, 'UNKNOWN_SWARM');
+    assert.ok(!existsSync(join(root, '.x-swarm')));
+    const { swarm_id } = await call('swarm_init', { goal: 'integration' });
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    try { await run(call, db, root, swarm_id); } finally { db.close(); }
+  } finally {
+    try { await client.close(); children.check(); } finally { rmSync(root, { recursive: true }); }
+  }
+}
+
+const vote = { stage: 'PRE_AUDIT', round: 1, verdict: 'APPROVE', target_member_id: 'worker_a',
+  reason: 'verified against the agreed scope', finding_ref: 'report:1' };
+
+test('stateless stdio, ultra roster, real switches, delivery guards and DEFER vs distinct fix rounds', () =>
+  withControl(async (call, db, root, id) => {
+    const status = await call('swarm_status', { swarm_id: id });
+    assert.equal(status.repo_root, root);
+    assert.equal(status.preset_name, 'default-ultra');
+    assert.deepEqual(status.members.map((m: { member_id: string }) => m.member_id), ['coordinator', 'worker_a', 'worker_b', 'v1']);
+    await call('swarm_status', { swarm_id: 'missing' }, 'UNKNOWN_SWARM');
+    db.exec("UPDATE members SET session_id='previous'");
+    for (const member_id of ['worker_a', 'worker_b']) {
+      const result = await call('switch_member', { member_id, driver: 'agy', model: 'gemini-4-neon-high', effort: null });
+      assert.ok(result.session_cleared);
+      assert.equal(getMember(db, id, member_id).session_id, null);
+    }
+    await call('switch_member', { member_id: 'v1', driver: 'codex', model: 'gpt-6.1-sol', effort: 'high' });
+    assert.equal(getMember(db, id, 'v1').session_id, 'previous');
+    assert.equal(getMember(db, id, 'v1').model, 'gpt-6.1-sol');
+    await call('swarm_dispatch', { member_id: 'worker_a', prompt: 'write' }, 'AUDIT_REQUIRED');
+    await call('swarm_blind_round', { blind_group: 'g', prompts: { worker_a: 'a', missing: 'b' } }, 'UNKNOWN_MEMBER');
+    await call('cast_verdict', { ...vote, reason: ' ' }, 'INVALID_ARGUMENT');
+    await call('cast_verdict', { ...vote, finding_ref: '' }, 'INVALID_ARGUMENT');
+    for (const round of [1, 2, 3]) {
+      const v = await call('cast_verdict', { ...vote, round, verdict: 'DEFER' });
+      assert.equal(v.halted, false);
+      assert.equal(v.unconverged_rounds, 0);
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM audit_verdicts WHERE verdict='DEFER'").get()?.n, 3);
+    await call('cast_verdict', vote);
+    await call('swarm_resume_feedback', { member_ids: ['worker_a'], summary: 'ready', user_verbatim: 'go' }, 'NO_SESSION');
+    for (const round of [1, 2, 3]) await call('cast_verdict', { ...vote, round, verdict: 'ACCEPT_FIX' });
+    await call('swarm_dispatch', { member_id: 'v1', prompt: 'review' }, 'SWARM_HALTED');
+    assert.equal((await call('board_read')).swarm_status, 'HALTED');
+  }));
+
+test('UTF-8 message caps, default page, event-boundary continuations and oversized single preview', () =>
+  withControl(async call => {
+    const ids = [];
+    for (let i = 0; i < 22; i++) {
+      const event = await call('board_post', { content: '你好'.repeat(100), sender_id: 'v1' });
+      assert.equal(event.sender_id, 'coordinator');
+      ids.push(event.event_id);
+    }
+    assert.equal((await call('board_read')).events.length, 20);
+    const content = '🚀'.repeat(16384);
+    for (const name of ['board_post', 'blind_submit']) {
+      const rejected = await call(name, { content: content + 'x', blind_group: 'g' }, 'INVALID_ARGUMENT');
+      assert.match(rejected.error, /路径与摘要/);
+      ids.push((await call(name, { content, blind_group: 'g' })).event_id);
+    }
+    const seen = [];
+    let after_id = 0, oversized = 0;
+    for (;;) {
+      const page = await call('board_read', { after_id, max_bytes: 2048 });
+      assert.ok(Buffer.byteLength(JSON.stringify(page.events)) <= 2048);
+      if (!page.events.length) { assert.equal(page.truncated, false); break; }
+      assert.ok(page.truncated && page.next_after_id > after_id);
+      assert.equal(page.next_after_id, page.events.at(-1).id);
+      for (const event of page.events) {
+        seen.push(event.id);
+        const payload = JSON.parse(event.payload_json);
+        if (payload.truncated) { oversized++; assert.ok(payload.preview.includes('🚀') && payload.preview.isWellFormed()); }
+        else assert.equal(payload.content, '你好'.repeat(100));
+      }
+      after_id = page.next_after_id;
+    }
+    assert.equal(oversized, 2);
+    assert.deepEqual(seen, ids);
+    assert.equal((await call('board_read', { after_id: ids[20], max_bytes: 262144 })).truncated, false);
+    await call('board_read', { max_bytes: 1023 }, 'INVALID_ARGUMENT');
+  }));
+
+for (const integrate of ['merge', 'cherry-pick']) {
+  test(`finish protects busy, dirty and unmerged worktrees, then accepts ${integrate}`, () =>
+    withControl(async (call, db, root, id) => {
+      await call('swarm_finish', {}, 'AUDIT_REQUIRED');
+      await call('cast_verdict', vote);
+      const before = await call('swarm_finish', {}, 'AUDIT_REQUIRED');
+      assert.match(before.error, /FINAL_AUDIT/);
+      const { worktreePath: wt, branchName } = await createWorktree(root, id, 'worker_a', getSwarm(db, id).base_commit);
+      db.prepare("UPDATE members SET worktree_path=?, branch_name=? WHERE member_id='worker_a'").run(wt, branchName);
+      writeFileSync(join(wt, 'work.txt'), 'implementation');
+      assert.deepEqual((await call('get_worktree_diff', { member_id: 'worker_a' })).untracked_files, ['work.txt']);
+      await call('cast_verdict', { ...vote, stage: 'FINAL_AUDIT' });
+      db.exec("UPDATE members SET status='working' WHERE member_id='worker_a'");
+      await call('swarm_finish', {}, 'MEMBER_BUSY');
+      db.exec("UPDATE members SET status='waiting'");
+      await call('swarm_finish', {}, 'UNSAFE_WORKTREE');
+      await git(wt, 'add', 'work.txt');
+      await git(wt, 'commit', '-qm', 'implementation');
+      await call('swarm_finish', {}, 'UNMERGED_WORKTREE');
+      assert.ok(existsSync(join(wt, 'work.txt')));
+      assert.equal(getSwarm(db, id).status, 'ACTIVE');
+      await git(root, 'commit', '--allow-empty', '-qm', 'unrelated');
+      await git(root, integrate, branchName);
+      if (integrate === 'merge') {
+        const ignored = join(wt, 'artifact.local');
+        writeFileSync(join(root, '.git/info/exclude'), 'artifact.local\n');
+        writeFileSync(ignored, 'not disposable');
+        await call('swarm_finish', {}, 'UNSAFE_WORKTREE');
+        assert.ok(existsSync(ignored));
+        unlinkSync(ignored);
+        const lock = join(root, '.git/refs/heads', `${branchName}.lock`);
+        writeFileSync(lock, '', { flag: 'wx' });
+        await call('swarm_finish', {}, 'TOOL_ERROR');
+        assert.equal(getSwarm(db, id).status, 'ACTIVE');
+        assert.equal(getMember(db, id, 'worker_a').worktree_path, null);
+        assert.equal(getMember(db, id, 'worker_a').branch_name, branchName);
+        unlinkSync(lock);
+      }
+      assert.equal((await call('swarm_finish')).status, 'COMPLETED');
+      assert.equal(getSwarm(db, id).status, 'COMPLETED');
+      assert.equal(getMember(db, id, 'worker_a').worktree_path, null);
+      await assertClean(root);
+    }));
+}

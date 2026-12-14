@@ -1,0 +1,82 @@
+import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+
+const allow = { decision: 'allow' };
+const stat = path => lstatSync(path, { throwIfNoEntry: false });
+
+function boardPath(cwd) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return;
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    const local = join(dir, '.x-swarm'), path = join(local, 'board.db');
+    if (stat(local)?.isDirectory() && stat(path)?.isFile()) return path;
+    if (existsSync(join(dir, '.git')) || dirname(dir) === dir) return;
+  }
+}
+
+function inspect(path) {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  // Even readOnly creates -wal/-shm on a closed WAL database. Never ignore a live WAL.
+  const dbPath = existsSync(`${path}-wal`) ? path : `file:${path.split('/').map(encodeURIComponent).join('/')}?immutable=1`;
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('BEGIN'); // One read snapshot for status, verdicts and worktrees; never acquire the writer lock.
+    const swarm = db.prepare(`SELECT id, goal, status, halted_reason, updated_at FROM swarms
+      ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
+    if (swarm?.status !== 'ACTIVE') return { swarm };
+    const counts = db.prepare(`SELECT
+      (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'PRE_AUDIT' AND verdict = 'APPROVE') AS pre_approved,
+      (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'FINAL_AUDIT' AND verdict = 'APPROVE') AS final_approved,
+      (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'FINAL_AUDIT') AS final_total,
+      (SELECT COUNT(*) FROM members WHERE swarm_id = ? AND worktree_path IS NOT NULL) AS open_worktrees`)
+      .get(swarm.id, swarm.id, swarm.id, swarm.id);
+    return { swarm, counts };
+  } finally { db.close(); }
+}
+
+function stop({ cwd, workspacePaths, terminationReason }) {
+  if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return allow;
+  const path = boardPath(cwd || workspacePaths?.[0]);
+  if (!path) return allow;
+  const { swarm, counts } = inspect(path);
+  const statePath = join(dirname(path), 'stop-hook-state.json');
+  const hasState = stat(statePath)?.isFile();
+  if (!counts) {
+    if (swarm?.status === 'HALTED') console.error(`[x-swarm HALTED] ${swarm.id}: ${swarm.halted_reason}。停止派单，等待人工介入。`);
+    if (hasState) unlinkSync(statePath);
+    return allow;
+  }
+
+  const missing = {};
+  if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = '缺 PRE_AUDIT APPROVE：派 v1 只读预审，逐条 cast_verdict，验证修复后批准';
+  if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 v1 复核真实 Diff 和测试，逐条 cast_verdict，闭环后批准`;
+  if (counts.open_worktrees) missing.OPEN_WORKTREES = `残留 ${counts.open_worktrees} 个 Worktree：确认已提交且合入目标分支，回归通过再 swarm_finish，禁止强删`;
+  if (!Object.keys(missing).length) missing.SWARM_NOT_COMPLETED = '审查已通过但仍 ACTIVE：确认合入与回归结果，调用 swarm_finish 标记 COMPLETED';
+  const key = `${swarm.id}:${Object.keys(missing).join(',')}`;
+  let previous;
+  if (hasState) {
+    try { previous = JSON.parse(readFileSync(statePath, 'utf8')); }
+    catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  }
+  const prev = previous?.stage_key === key && Number.isInteger(previous.consecutive_blocks) && previous.consecutive_blocks > 0
+    ? previous.consecutive_blocks : 0;
+  const updated_at = new Date().toISOString();
+  const state = { swarm_id: swarm.id, stage_key: key, consecutive_blocks: Math.min(3, prev + 1), updated_at };
+  if (prev >= 3) state.tripped_at = previous.tripped_at ?? updated_at;
+  const temp = `${statePath}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(state), { flag: 'wx' });
+  try { renameSync(temp, statePath); }
+  catch (error) { unlinkSync(temp); throw error; }
+
+  const detail = `${swarm.id}：${Object.values(missing).join('；')}`;
+  if (prev >= 3) {
+    console.error(`*** x-swarm Stop Gate 熔断放行，请人工介入！${detail}；数据库 ${path} ***`);
+    return allow;
+  }
+  const warning = prev === 2 ? '。若再次未补齐将触发熔断放行并要求人工介入' : '';
+  return { decision: 'continue', reason: `[x-swarm Stop Gate 拦截 (第 ${prev + 1}/3 次)] ${detail}${warning}` };
+}
+
+let decision = allow;
+try { decision = stop(JSON.parse(readFileSync(0, 'utf8'))); }
+catch (error) { console.error(`[x-swarm Stop Gate] 无法检查，放行：${error.code ?? error.name}`); }
+console.log(JSON.stringify(decision));

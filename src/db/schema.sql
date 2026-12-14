@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS audit_verdicts (
   round            INTEGER NOT NULL CHECK (round >= 1),
   reviewer_id      TEXT NOT NULL,
   target_member_id TEXT NOT NULL,
-  verdict          TEXT NOT NULL CHECK (verdict IN ('ACCEPT_FIX', 'REJECT_OVERENGINEERING', 'APPROVE')),
+  verdict          TEXT NOT NULL CHECK (verdict IN ('ACCEPT_FIX', 'REJECT_OVERENGINEERING', 'DEFER', 'APPROVE')),
   reason           TEXT NOT NULL CHECK (length(trim(reason)) > 0),
   finding_ref      TEXT,
   created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))

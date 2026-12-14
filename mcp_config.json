@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "control": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/src/mcp/server.ts", "--coordinator"],
+      "env": { "X_SWARM_PLUGIN_ROOT": "${PLUGIN_ROOT}" },
+      "tools": {
+        "swarm_init": { "eager": true },
+        "swarm_status": { "eager": true },
+        "switch_member": { "eager": true }
+      }
+    }
+  }
+}

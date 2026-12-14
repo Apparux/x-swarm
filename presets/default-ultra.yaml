@@ -1,0 +1,26 @@
+name: default-ultra
+members:
+  - member_id: coordinator
+    role: coordinator
+    driver: agy
+    model: gemini-4-neon-xhigh
+    effort: null
+    mode: readonly
+  - member_id: worker_a
+    role: worker
+    driver: claude
+    model: opus
+    effort: high
+    mode: write
+  - member_id: worker_b
+    role: worker
+    driver: codex
+    model: null
+    effort: high
+    mode: write
+  - member_id: v1
+    role: verifier
+    driver: codex
+    model: null
+    effort: high
+    mode: readonly

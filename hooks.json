@@ -1,0 +1,11 @@
+{
+  "xswarm-stop-audit": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/stop-audit-check.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}
