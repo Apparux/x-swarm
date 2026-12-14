@@ -107,16 +107,42 @@ export function appendEvent({ db, swarmId, callerId }: ToolContext, type: string
 }
 
 export function readBoard({ db, swarmId, callerId }: ToolContext,
-  { after_id, limit, stage, event_type }: { after_id: number; limit: number; stage?: string; event_type?: string }) {
+  { after_id, limit, max_bytes, stage, event_type }: {
+    after_id: number; limit: number; max_bytes: number; stage?: string; event_type?: string;
+  }) {
   const swarm = getSwarm(db, swarmId);
-  const events = db.prepare(`SELECT id, swarm_id, sender_id, target_id, event_type, stage, round,
+  const rows = db.prepare(`SELECT id, swarm_id, sender_id, target_id, event_type, stage, round,
       blind_group, blind_locked, payload_json, created_at
     FROM board_events
     WHERE swarm_id = ? AND id > ? AND (blind_locked = 0 OR sender_id = ?)
       AND (? IS NULL OR stage = ?) AND (? IS NULL OR event_type = ?)
     ORDER BY id ASC LIMIT ?`)
-    .all(swarmId, after_id, callerId, stage ?? null, stage ?? null, event_type ?? null, event_type ?? null, limit);
-  return { swarm_id: swarmId, swarm_status: swarm.status, caller_id: callerId, events,
+    .iterate(swarmId, after_id, callerId, stage ?? null, stage ?? null, event_type ?? null, event_type ?? null, limit + 1);
+  const events = [];
+  let bytes = 2, truncated = false; // Include array brackets, commas and JSON escaping on the wire.
+  for (const row of rows) {
+    bytes += Buffer.byteLength(JSON.stringify(row)) + Number(events.length > 0);
+    if (events.length === limit || bytes > max_bytes) {
+      truncated = true;
+      if (!events.length) {
+        // Advance past even one oversized event, keeping payload_json parseable.
+        const payload = String(row.payload_json);
+        const preview = (n: number) => JSON.stringify({ preview: payload.slice(0, n).replace(/[\uD800-\uDBFF]$/, ''), truncated: true });
+        let lo = 0, hi = Math.min(payload.length, max_bytes);
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          row.payload_json = preview(mid);
+          if (Buffer.byteLength(JSON.stringify(row)) + 2 <= max_bytes) lo = mid;
+          else hi = mid - 1;
+        }
+        row.payload_json = preview(lo);
+        events.push(row);
+      }
+      break;
+    }
+    events.push(row);
+  }
+  return { swarm_id: swarmId, swarm_status: swarm.status, caller_id: callerId, events, truncated,
     next_after_id: events.at(-1)?.id ?? after_id };
 }
 
@@ -142,7 +168,7 @@ export function reveal(ctx: ToolContext, blind_group: string, expected: string[]
 
 type Verdict = {
   stage: string; round: number; target_member_id: string;
-  verdict: 'ACCEPT_FIX' | 'REJECT_OVERENGINEERING' | 'APPROVE'; reason: string; finding_ref?: string;
+  verdict: 'ACCEPT_FIX' | 'REJECT_OVERENGINEERING' | 'DEFER' | 'APPROVE'; reason: string; finding_ref?: string;
 };
 
 export function castVerdict(ctx: ToolContext, input: Verdict) {

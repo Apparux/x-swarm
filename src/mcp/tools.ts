@@ -12,12 +12,15 @@ export type ToolName = typeof X_SWARM_TOOLS[number];
 const nonempty = z.string().min(1);
 const round = z.int().min(1);
 const message = {
-  content: nonempty, round: round.default(1), metadata: z.record(z.string(), z.unknown()).optional(),
+  content: nonempty.refine(value => Buffer.byteLength(value, 'utf8') <= 65536,
+    '正文超过 64 KiB，请写入工作区文件后在消息板贴路径与摘要'),
+  round: round.default(1), metadata: z.record(z.string(), z.unknown()).optional(),
 };
 
 export const schemas = {
   board_read: z.object({
-    after_id: z.int().min(0).default(0), limit: z.int().min(1).max(200).default(50),
+    after_id: z.int().min(0).default(0), limit: z.int().min(1).max(200).default(20),
+    max_bytes: z.int().min(1024).max(262144).default(32768),
     stage: z.string().optional(), event_type: z.string().optional(),
   }),
   board_post: z.object({ ...message, stage: z.string().default('default'), target_id: z.string().optional() }),
@@ -28,7 +31,7 @@ export const schemas = {
   }),
   cast_verdict: z.object({
     stage: nonempty, round, target_member_id: nonempty,
-    verdict: z.enum(['ACCEPT_FIX', 'REJECT_OVERENGINEERING', 'APPROVE']),
+    verdict: z.enum(['ACCEPT_FIX', 'REJECT_OVERENGINEERING', 'DEFER', 'APPROVE']),
     reason: z.string().trim().min(1), finding_ref: z.string().optional(),
   }),
   get_worktree_diff: z.object({ member_id: nonempty, max_bytes: z.int().min(1024).max(262144).default(65536) }),

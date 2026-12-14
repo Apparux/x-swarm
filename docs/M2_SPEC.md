@@ -374,19 +374,21 @@ description: >-
    ```
 3. **活跃 Swarm 裁决与收尾缺项查询**（仅当 `status = 'ACTIVE'` 时执行）：
    ```sql
+   -- 在同一读快照中分别绑定 PRE_AUDIT 和 FINAL_AUDIT，取得 pre_id 和 final_id。
+   SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
+   FROM audit_verdicts WHERE swarm_id = ? AND stage = ?
+     AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
+   ORDER BY id DESC LIMIT 1;
+
    SELECT
-     (SELECT COUNT(*) FROM audit_verdicts
-      WHERE swarm_id = ? AND stage = 'PRE_AUDIT' AND verdict = 'APPROVE') AS pre_approved,
-     (SELECT COUNT(*) FROM audit_verdicts
-      WHERE swarm_id = ? AND stage = 'FINAL_AUDIT' AND verdict = 'APPROVE') AS final_approved,
      (SELECT COUNT(*) FROM audit_verdicts
       WHERE swarm_id = ? AND stage = 'FINAL_AUDIT') AS final_total,
      (SELECT COUNT(*) FROM members
       WHERE swarm_id = ? AND worktree_path IS NOT NULL) AS open_worktrees;
    ```
    缺项判定顺序（构造确定性 `stage_key = "<swarm_id>:<missing_codes>"`）：
-   - `pre_approved = 0` → `MISSING_PRE_AUDIT_APPROVE`（缺少 `PRE_AUDIT` 阶段 `APPROVE` 裁决）
-   - `final_approved = 0` → `MISSING_FINAL_AUDIT_APPROVE`（缺少 `FINAL_AUDIT` 阶段终审 `APPROVE` 裁决）
+   - `pre_id` 无记录或为 `NULL` → `MISSING_PRE_AUDIT_APPROVE`（缺主控预审批准，或其后已有 `ACCEPT_FIX`）
+   - `pre_id` 或 `final_id` 缺失、为 `NULL`，或 `final_id <= pre_id` → `MISSING_FINAL_AUDIT_APPROVE`（主控终审批准必须晚于有效预审批准，且其后没有终审 `ACCEPT_FIX`）
    - `open_worktrees > 0` → `OPEN_WORKTREES`（仍有未合入/清理的隔离 Worktree）
    - 上述三项均满足但 `swarms.status` 仍为 `'ACTIVE'` → `SWARM_NOT_COMPLETED`（尚未调用 `swarm_finish` 标记 `COMPLETED`）
 
