@@ -140,7 +140,7 @@ function apply(data) {
     renderOverview();
     renderMembers();
   }
-  show(selected);
+  show(selected, reset);
 }
 function query() { return new URLSearchParams({ repo_root: state.repo_root, swarm_id: state.swarm.id }); }
 async function loadMessages(attempt = 0) {
@@ -154,7 +154,8 @@ async function loadMessages(attempt = 0) {
     let page;
     do {
       page = await request('/messages?' + q);
-      if (gen !== messagesGen || page.empty) return;
+      if (gen !== messagesGen) return;
+      if (page.empty) throw new Error(page.reason || 'Empty board');
       events.push(...page.events);
       q.set('after_id', page.next_after_id);
     } while (page.truncated);
@@ -182,7 +183,7 @@ async function loadMessages(attempt = 0) {
   // Publish this complete page set before consuming any coalesced updates.
   show(selected);
 }
-function show(index) {
+function show(index, redrawBoard = true) {
   selected = index;
   tabs.forEach((tab, i) => {
     tab.tabIndex = i === index ? 0 : -1;
@@ -190,7 +191,7 @@ function show(index) {
     $(tab.getAttribute('aria-controls')).hidden = i !== index || !state?.swarm;
   });
   if (!state?.swarm) return;
-  if (index === 1) renderBoard();
+  if (index === 1 && redrawBoard) renderBoard();
   if (index === 3) {
     $('graph').replaceChildren('读取关系…');
     if (board) drawGraph($('graph'), state.members, board, focusMember, id => { focusMember = id; });

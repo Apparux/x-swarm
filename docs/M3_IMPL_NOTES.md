@@ -40,3 +40,9 @@
 - **CR-05**：只在 Board / Graph 读消息，同队单轮分页、合并在途更新、按游标续读；换队作废旧响应，锁数变化全量重读。Chrome 实测 Overview / Members 零消息请求，首轮游标 `0 → 500`，追加从 `502` 续读，开牌从 `0` 重读。
 - **G-01 / G-02 / P-01 / P-02**：Chrome 实测浅色 `color(srgb …)`、深色 Display-P3、宿主查询串与工作区未就绪时的 Raw。删去热切对计划软链的无关检查（读侧仍拒绝）及图谱 `user_feedback` 死分支。
 - **最终验收**：`npx tsc --noEmit` 退出 0；`node --test tests/*.test.ts` **59/59**（新增 7 条），0 失败、0 跳过；`agy plugin validate . --strict --json` 退出 0，`sidecars: 1`、`findings: []`。`wc -l` 核心 **9 文件 / 1,033 行**（`snapshot.ts` 221、`app.js` 366，其他行数同 §1），净增 42 行，无新增依赖，未改 M1、M2 Hook 或规格。
+
+## 6. 第 2 轮封板收口（基线 `40d60f1`）
+
+- **CR-06**：同队瞬时空页复用有限重试并保留全量标记，切队后静默丢弃旧响应。Chrome 模拟开牌后首个 `/messages` 返回 `NO_BOARD`，无需新 SSE，游标 `0 → 0` 自动恢复双稿。
+- **CR-07**：同队快照不重建 Board 消息节点。Chrome 实测仅更新计划时原长稿节点保持展开，随后从游标 `3` 续读并显示新消息。
+- **验收**：`npx tsc --noEmit` 退出 0；`node --test tests/*.test.ts` **61/61**（新增 2 条），0 失败、0 跳过；`agy plugin validate . --strict --json` 退出 0，`sidecars: 1`、`findings: []`。核心 **9 文件 / 1,034 行**（`wc -l`）；生产代码仅 `src/sidecar/web/app.js`，净增 1 行至 367 行。

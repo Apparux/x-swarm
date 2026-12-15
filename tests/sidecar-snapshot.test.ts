@@ -216,7 +216,7 @@ test('switch reuses member schema, transactional busy check, driver/session rule
   }
 });
 
-// Run the pane's own handlers with an inert DOM. SVG layout is outside these two tests.
+// Run the pane's own handlers with an inert DOM. SVG layout is outside these tests.
 function pane(request: (url: string, body?: string) => unknown) {
   const controls: Record<string, any>[] = [], elements = new Map();
   function createElement(tag: string) {
@@ -266,10 +266,11 @@ test('Members submits null across drivers until the model is edited, then preser
   assert.deepEqual(models, [null, 'new-model']);
 });
 
+const tick = () => new Promise<void>(done => setImmediate(done));
+
 test('Board finishes delayed pages, coalesces updates, resumes by cursor and rereads locked drafts on reveal', async t => {
   const { ctx, selection, snapshot } = await setup(t);
   const cursors: number[] = [], release = Promise.withResolvers<void>(), appended = Promise.withResolvers<void>();
-  const tick = () => new Promise<void>(done => setImmediate(done));
   const { ui } = pane(async url => {
     const q = new URL(url, 'http://localhost').searchParams;
     cursors.push(Number(q.get('after_id')));
@@ -308,4 +309,72 @@ test('Board finishes delayed pages, coalesces updates, resumes by cursor and rer
   assert.deepEqual(cursors, [0, 1, 2, 0]);
   assert.equal(ui.board.events[0].payload.content, 'draft');
   assert.equal(ui.board.blind_groups[0].locked, false);
+});
+
+test('Board retries an empty reveal page from zero without another update and ignores stale empty pages', async t => {
+  const { ctx, db, root, selection, snapshot } = await setup(t);
+  const workers = ['worker_a', 'worker_b'], cursors: number[] = [];
+  const empty = { empty: true, reason: 'NO_BOARD' }, stale = Promise.withResolvers<typeof empty>();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { ui, controls } = pane(url => {
+    const q = new URL(url, 'http://localhost').searchParams;
+    cursors.push(Number(q.get('after_id')));
+    if (cursors.length === 2) return empty; // First read after reveal.
+    if (cursors.length === 4) return stale.promise; // Old swarm's pending append.
+    return readView({ ...selection, swarmId: q.get('swarm_id')! }, 'messages', q);
+  });
+  for (const callerId of workers) appendEvent({ ...ctx, callerId }, 'blind_draft', { content: `draft-${callerId}` }, { blind_group: 'g' });
+  ui.apply(snapshot());
+  ui.show(1);
+  await tick();
+  assert.ok(ui.board.blind_groups[0].locked);
+  reveal(ctx, 'g', workers);
+  ui.apply(snapshot());
+  await tick();
+  assert.deepEqual(cursors, [0, 0]);
+  t.mock.timers.tick(500);
+  await tick();
+  assert.deepEqual(cursors, [0, 0, 0]);
+  assert.equal(ui.board.blind_groups[0].locked, false);
+  const feed = controls.find(c => c.tag === 'feed')!;
+  for (const id of workers) assert.ok(JSON.stringify(feed.children).includes(`draft-${id}`));
+
+  appendEvent(ctx, 'message', { content: 'old' });
+  ui.apply(snapshot());
+  await tick();
+  const next = await initSwarm(db, root, 'next');
+  ui.apply(snapshot());
+  await tick();
+  const current = ui.board;
+  assert.equal(current.swarm_id, next);
+  stale.resolve(empty);
+  await tick();
+  t.mock.timers.tick(2000);
+  await tick();
+  assert.deepEqual(cursors, [0, 0, 0, 3, 0]);
+  assert.equal(ui.board, current);
+});
+
+test('Board preserves expanded drafts on plan-only updates and renders new messages', async t => {
+  const { ctx, root, selection, snapshot } = await setup(t);
+  appendEvent(ctx, 'blind_draft', { content: 'x'.repeat(300) }, { blind_group: 'g' });
+  reveal(ctx, 'g', ['coordinator']);
+  const { ui, controls } = pane(url => readView(selection, 'messages', new URL(url, 'http://localhost').searchParams));
+  ui.apply(snapshot());
+  ui.show(1);
+  await tick();
+  const feed = controls.find(c => c.tag === 'feed')!, article = feed.children[0];
+  const details = controls.find(c => c.tag === 'details')!;
+  details.open = true;
+  writeFileSync(join(root, '.x-swarm/plan.json'), JSON.stringify({ goal: { title: 'Updated' }, tasks: {},
+    threads: [{ id: 't', title: 'Plan', tasks: ['worker_a'] }] }));
+  ui.apply(snapshot());
+  await tick();
+  assert.equal(controls.find(c => c.tag === 'title')!.textContent, 'Updated');
+  assert.equal(feed.children[0], article);
+  assert.ok(details.open);
+  appendEvent(ctx, 'message', { content: 'new message' });
+  ui.apply(snapshot());
+  await tick();
+  assert.match(JSON.stringify(feed.children), /new message/);
 });
