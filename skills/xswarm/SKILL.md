@@ -10,12 +10,9 @@ disable-model-invocation: true
 
 ## 定位与编队
 
-1. 确认用户目标、验收标准和授权。所有 control 工具都传业务 Git 仓库绝对路径 `repo_root`，不是插件目录。续办时用 `swarm_status` 核对已有目标、成员和 Worktree，`board_read` 恢复当前阶段；不要重复建队。新任务调用 `swarm_init(goal, preset_path="presets/default-ultra.yaml")`，随后每次调用都带返回的 `swarm_id`。
-2. 默认 `coordinator` 为 agy，`worker_a` 为 Claude Opus，`worker_b` 和只读 `v1` 为 Codex。直接理解用户自然语言，对每个指定的空闲成员调用 `switch_member`。换厂商会清空旧会话，重新派单时从板上提供上下文。例：“opus 主控，两个 worker 用 neon，v1 用 gpt-6.1-sol”：
-   - 分别对 `worker_a`、`worker_b` 传 `driver="agy", model="gemini-4-neon-high", effort=null`；
-   - 对 `v1` 传 `driver="codex", model="gpt-6.1-sol", effort="high"`；
-   - 对 `coordinator` 传 `driver="agy", model="claude-opus-5-5-high", effort=null`。告知用户这只更新台账，MCP 无法热换主会话模型；要实际切换请在客户端换模型或用 `agy --model claude-opus-5-5-high` 重启再续办。
-3. `swarm_status` 复核后用 `board_post(stage="DESIGN_BLIND")` 公示编队。定向消息用 `target_id`，正文 @ 不派单。单条正文上限 64 KiB，大材料贴文件路径和摘要。读板按 `next_after_id` 续读，单条预览不足时从原游标提高 `max_bytes` 重读。
+1. 确认用户目标、验收标准和授权。所有 control 工具都传业务 Git 仓库绝对路径 `repo_root`，不是插件目录。续办时用 `swarm_status` 核对已有目标、成员和 Worktree，`board_read` 恢复当前阶段；不要重复建队。新任务优先调用 `swarm_init(goal, dynamic=true)`（仅建 `coordinator` 起步，或同时传首批 `members`），若仓库提供 `.x-swarm/roster.yaml` / `roster.yaml` 或用户指定预设（如 `presets/full-roster.yaml`）则传 `preset_path` 建队；随后每次调用都带返回的 `swarm_id`。
+2. **动态按需编队 & 全角色自由指定**：按任务复杂度用 `add_member(member_id, role, mode, ...)` 拉起具名成员（`worker` 为 `write` 独立 Worktree；`verifier` 支持 `readonly` 静态证伪 V1 与 `verify` 禁写可跑测试回归 V2）。省略 `driver`/`model`/`effort` 时自动继承本机探测配置与右侧栏跨厂商轮换池；运行中可用 `switch_member` 热切、`remove_member` 移出空闲无 Worktree 成员。切换 `coordinator` 厂商后，既可在右侧栏点击“由当前主控执行”，也可通过 `npm run coordinate -- --repo <path> --driver claude|codex|agy` 直接以任意厂商领队运行。
+3. `swarm_status` 复核后用 `board_post(stage="DESIGN_BLIND")` 公示编队。公开频道支持 `@成员ID` 定向点名，自动记录 `mentions`；可通过 `swarm_dispatch(..., wake_mentions=true)`、`swarm_wake_mentions(event_id)` 或侧边栏发帖勾选自动唤醒，按原 `session_id` 零常驻精准续聊（未获 `PRE_AUDIT APPROVE` 前强制只读）。单条正文上限 64 KiB，大材料贴文件路径和摘要。读板按 `next_after_id` 续读，单条预览不足时从原游标提高 `max_bytes` 重读。
 
 建队后及目标、分工变更时，主控更新 `<repo_root>/.x-swarm/plan.json`（UTF-8，≤ 64 KiB）。只写：
 - `goal: {title, line?}` 与 `tasks: {成员 ID: 一句话职责}`；
@@ -27,23 +24,23 @@ disable-model-invocation: true
 
 ## 1 · DESIGN_BLIND
 
-复杂或开放问题调用 `swarm_blind_round(blind_group="design-r<N>", prompts={worker_a: ..., worker_b: ...})`。逐份 Brief 要求只读、独立 `blind_submit(stage="DESIGN_BLIND", blind_group="design-r<N>", round=N, content=...)`，不经公开消息传草案。双方交齐后，调用 `blind_reveal`，传同组及完整 `expected_members=["worker_a","worker_b"]` 原子开牌；缺谁补谁，不缩短名单。开牌后从 `after_id=0` 重读。
+复杂或开放问题按需用 `add_member` 拉起 2 名以上具名 Worker（省略厂商时自动按轮换池分配跨厂商），调用 `swarm_blind_round(blind_group="design-r<N>", prompts={...})`。逐份 Brief 要求只读、独立 `blind_submit(stage="DESIGN_BLIND", blind_group="design-r<N>", round=N, content=...)`，不经公开消息传草案。全部交齐后，调用 `blind_reveal`，传同组及完整 `expected_members` 原子开牌；缺谁补谁，不缩短名单。开牌后从 `after_id=0` 重读。
 
-强耦合任务可只派一名 Worker 用 `swarm_dispatch(readonly=true)` 起稿。主控综合方案、接口、边界和验收条件，`board_post` 落盘定稿后进入预审。
+强耦合任务可只拉 1 名具名 Worker 用 `swarm_dispatch(readonly=true)` 起稿。主控综合方案、接口、边界和验收条件，`board_post` 落盘定稿后进入预审。
 
 ## 2 · PRE_AUDIT
 
-`swarm_dispatch(member_id="v1", readonly=true, prompt=...)`，要求按定稿逐条证伪边界、复杂度、接口冲突并回报证据，不代主控签发裁决。按 Gatekeeper 对每条发现 `cast_verdict(stage="PRE_AUDIT", round=N, ...)`。有 `ACCEPT_FIX` 回阶段 1 修订，递增轮次再预审。全部闭环且已落库该阶段 `APPROVE` 才能施工。
+按需用 `add_member` 拉起只读 `verifier`（如 `auditor`），调用 `swarm_dispatch(member_id=..., readonly=true, prompt=...)`，要求按定稿逐条证伪边界、复杂度、接口冲突并回报证据，不代主控签发裁决。按 Gatekeeper 对每条发现 `cast_verdict(stage="PRE_AUDIT", round=N, ...)`。有 `ACCEPT_FIX` 回阶段 1 修订，递增轮次再预审。全部闭环且已落库该阶段 `APPROVE` 才能施工。
 
 ## 3 · EXECUTION
 
-单模块、共享接口强依赖或 1~3 个强关联文件默认只派 **1 名 Worker**。仅在边界无重叠且编队有足够成员时并行派 **2~4 名 Worker**。每份 Brief 写明 `Owned paths`、`Forbidden paths`、验收命令和提交要求，同一文件只归一人。
+单模块、共享接口强依赖或 1~3 个强关联文件默认只派 **1 名 Worker**。仅在边界无重叠时按模块动态 `add_member` 并行派 **2~N 名 Worker**。每份 Brief 写明 `Owned paths`、`Forbidden paths`、验收命令和提交要求，同一文件只归一人。
 
 用 `swarm_dispatch(member_id=..., prompt=..., keepWorktree=true)` 在独立 Worktree 施工。透传用户补充要求时用 `swarm_resume_feedback(member_ids=[...], summary=..., user_verbatim=...)`，保留原话；普通返工用 `swarm_dispatch(resume=true, keepWorktree=true, ...)`。所有已派 Worker 完成提交、自测通过并报告提交号与结果，才进入终审。
 
 ## 4 · FINAL_AUDIT
 
-逐一用 `get_worktree_diff(member_id=...)` 核对相对基线的改动与未跟踪文件；有截断时补读真实 Diff。派 `v1`（`readonly=true`）对真实 Diff、需求与测试结果逐项证伪。按 Gatekeeper 逐条 `cast_verdict(stage="FINAL_AUDIT", round=N, ...)`。有 `ACCEPT_FIX` 回阶段 3 原会话返工，取新 Diff、复验并重新终审。确认全部闭环后落库 `FINAL_AUDIT` 的 `APPROVE`。
+逐一用 `get_worktree_diff(member_id=...)` 核对相对基线的改动与未跟踪文件（右侧栏 `Diff` 页亦实时追踪）；有截断时补读真实 Diff。派 `readonly` 验证器（V1）证伪 Diff 与需求，并可派 `verify` 测试回归验证器（V2，传 `target_member_id=<worker>` 直接瞄准该 Worker Worktree 执行单测/集成回归，同时严禁修改代码并自动检查工作区未污染）。按 Gatekeeper 逐条 `cast_verdict(stage="FINAL_AUDIT", round=N, ...)`。有 `ACCEPT_FIX` 回阶段 3 原会话返工，取新 Diff、复验并重新终审。确认全部闭环后落库 `FINAL_AUDIT` 的 `APPROVE`。
 
 ## 合入与清理红线
 

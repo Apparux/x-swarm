@@ -39,10 +39,34 @@ export async function createWorktree(repoRoot: string, swarmId: string, memberId
   return { worktreePath, branchName, baseCommit };
 }
 
-export function resolveMemberTargetDir(member: Pick<Member, 'mode' | 'worktree_path'>, repoRoot: string) {
-  if (member.mode === 'readonly') return repoRoot;
-  if (!member.worktree_path) throw new Error('Write member requires a worktree');
-  return member.worktree_path;
+export function resolveMemberTargetDir(member: Pick<Member, 'mode' | 'worktree_path'>, repoRoot: string,
+                                       targetWorktreePath?: string | null) {
+  if (member.mode === 'write') {
+    if (!member.worktree_path) throw new Error('Write member requires a worktree');
+    return member.worktree_path;
+  }
+  if (targetWorktreePath) {
+    const parent = join(realpathSync(repoRoot), '.x-swarm', 'wt');
+    const resolved = realpathSync(targetWorktreePath);
+    if (realpathSync(parent) !== parent || !resolved.startsWith(parent + '/')) {
+      throw new Error('Target worktree is outside managed .x-swarm/wt');
+    }
+    return resolved;
+  }
+  return repoRoot;
+}
+
+export async function snapshotWorktreeState(dir: string) {
+  const [head, status] = await Promise.all([
+    git(dir, ['rev-parse', 'HEAD'], { detached: false }),
+    git(dir, ['status', '--porcelain', '--untracked-files=all', '-z'], { detached: false }),
+  ]);
+  return `${head.trim()}\n${status}`;
+}
+
+export async function listWorktreeCommits(worktreePath: string, baseCommit: string, limit = 20) {
+  const out = await git(worktreePath, ['log', '--format=%h %s', `-n`, String(limit), `${baseCommit}..HEAD`], { detached: false });
+  return out.split('\n').map(l => l.trim()).filter(Boolean);
 }
 
 export async function getWorktreeDiff(worktreePath: string, baseCommit: string, maxBytes = 65536) {

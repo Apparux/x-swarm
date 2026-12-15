@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  clearCatalogCacheForTests, discoverCatalog, parseAgyModelsOutput, parseCodexConfigToml,
+} from '../src/drivers/catalog.ts';
+import { BUILTIN_DEFAULTS, resolveMemberAgent, roleDefaultsSchema } from '../src/orchestrator/defaults.ts';
+
+test('parseCodexConfigToml reads only top-level model and model_reasoning_effort', () => {
+  const toml = `
+# comment
+model = "gpt-6.3-astra"
+model_reasoning_effort = 'xhigh' # trailing comment
+
+[projects."/tmp/demo"]
+model = "should-be-ignored"
+model_reasoning_effort = "low"
+`;
+  assert.deepEqual(parseCodexConfigToml(toml), { model: 'gpt-6.3-astra', effort: 'xhigh' });
+});
+
+test('parseAgyModelsOutput parses both tabbed pipe output and aligned TTY output with spinners', () => {
+  const tabbed = [
+    '\r\x1b[2K⠋ Fetching available models...\rgemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+    'gemini-4-neon-low\tGemini 4 Neon (Low)',
+    'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+  ].join('\n');
+  assert.deepEqual(parseAgyModelsOutput(tabbed), [
+    { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' },
+    { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+    { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+  ]);
+
+  const spaced = 'claude-opus-5-5-high           Claude Opus 5.5 (High)\nclaude-opus-5-5-low            Claude Opus 5.5 (Low)\n';
+  assert.deepEqual(parseAgyModelsOutput(spaced), [
+    { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+    { id: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low)' },
+  ]);
+});
+
+test('discoverCatalog reads isolated agy/claude/codex configs accurately without leaking secrets', async t => {
+  clearCatalogCacheForTests();
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-catalog-'));
+  t.after(() => { clearCatalogCacheForTests(); rmSync(root, { recursive: true }); });
+
+  const codexHome = join(root, 'codex');
+  const claudeDir = join(root, 'claude');
+  const agySettingsPath = join(root, 'agy-settings.json');
+  const agyCachePath = join(root, 'agy-cache.json');
+
+  writeFileSync(join(root, 'dummy'), '');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(codexHome, { recursive: true });
+  mkdirSync(claudeDir, { recursive: true });
+
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n');
+  writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({
+    fetched_at: '2026-12-15T00:00:00Z',
+    models: [
+      {
+        slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', visibility: 'list', priority: 2,
+        default_reasoning_level: 'medium',
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'max' }],
+      },
+      {
+        slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', priority: 1,
+        default_reasoning_level: 'low',
+        supported_reasoning_levels: [
+          { effort: 'low', description: 'Fast' },
+          { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'max' },
+          { effort: 'ultra', description: 'Auto delegate' },
+          { effort: 'persistent', description: 'Long running' },
+        ],
+      },
+      {
+        slug: 'hidden-model', display_name: 'Hidden', visibility: 'hide', priority: 3,
+        default_reasoning_level: 'low', supported_reasoning_levels: [{ effort: 'low' }],
+      },
+    ],
+  }));
+
+  writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({
+    model: 'Fable',
+    env: {
+      ANTHROPIC_AUTH_TOKEN: 'sk-super-secret-token-must-never-leak',
+      ANTHROPIC_BASE_URL: 'https://secret.example.invalid',
+      ANTHROPIC_DEFAULT_FABLE_MODEL: 'gpt-6.3-astra',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'gpt-6.2-sol',
+    },
+    modelSettings: {
+      fable: { effortLevel: 'xhigh' },
+      opus: { effortLevel: 'high' },
+    },
+  }));
+
+  writeFileSync(agySettingsPath, JSON.stringify({ model: 'Gemini 4 Neon (XHigh)' }));
+
+  let agyCalls = 0;
+  const agyOutput = [
+    'gemini-4-neon-low\tGemini 4 Neon (Low)',
+    'gemini-4-neon-high\tGemini 4 Neon (High)',
+    'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+    'gemini-4-carbon-low\tGemini 4 Carbon (Low)',
+    'gemini-4-carbon-high\tGemini 4 Carbon (High)',
+    'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+  ].join('\n');
+
+  const opts = {
+    codexHome, claudeDir, agySettingsPath, agyCachePath,
+    checkInstalled: () => true,
+    runAgyModels: async () => { agyCalls++; return agyOutput; },
+  };
+
+  const first = await discoverCatalog({ ...opts, waitForRefresh: true });
+  assert.equal(agyCalls, 1);
+
+  // Never leak tokens or base URLs from claude settings.json
+  const serialized = JSON.stringify(first);
+  assert.doesNotMatch(serialized, /sk-super-secret|secret\.example/);
+
+  // Verify agy family grouping, embedded efforts, and orchestrator empty efforts
+  assert.equal(first.drivers.agy.default_model, 'gemini-4-neon-xhigh');
+  assert.equal(first.drivers.agy.default_effort, 'xhigh');
+  const neon = first.drivers.agy.models.find(m => m.id === 'gemini-4-neon-xhigh')!;
+  assert.deepEqual(neon.efforts, ['low', 'high', 'xhigh']);
+  assert.equal(neon.embedded_effort, 'xhigh');
+  assert.equal(neon.variants?.low, 'gemini-4-neon-low');
+  const carbon = first.drivers.agy.models.find(m => m.id === 'gemini-4-carbon-high')!;
+  assert.deepEqual(carbon.efforts, ['low', 'high']);
+  const orch = first.drivers.agy.models.find(m => m.id === 'gemini-pro-orchestrator-neon')!;
+  assert.deepEqual(orch.efforts, []);
+
+  // Verify claude aliases, target models, per-model effortLevel, and absence of 'none'
+  assert.equal(first.drivers.claude.default_model, 'fable');
+  assert.equal(first.drivers.claude.default_effort, 'xhigh');
+  assert.ok(!first.drivers.claude.cli_efforts.includes('none'));
+  assert.equal(first.drivers.claude.models[0].label, 'fable → gpt-6.3-astra');
+  assert.equal(first.drivers.claude.models.find(m => m.id === 'opus')?.default_effort, 'high');
+
+  // Verify codex ordering, hidden filtering, and per-model effort differences
+  assert.equal(first.drivers.codex.default_model, 'gpt-6.3-astra');
+  assert.equal(first.drivers.codex.default_effort, 'high');
+  assert.deepEqual(first.drivers.codex.models.map(m => m.id), ['gpt-6.3-astra', 'gpt-6-luna']);
+  assert.deepEqual(first.drivers.codex.models[0].efforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  assert.deepEqual(first.drivers.codex.models[1].efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(first.drivers.codex.models[0].effort_descriptions?.ultra, 'Auto delegate');
+
+  // Cached hit should not re-invoke agy models
+  const second = await discoverCatalog(opts);
+  assert.equal(agyCalls, 1);
+  assert.equal(second.drivers.agy.refreshing, false);
+  assert.equal(second.drivers.agy.models.length, 6);
+
+  // forceRefresh should re-invoke agy models
+  await discoverCatalog({ ...opts, forceRefresh: true });
+  assert.equal(agyCalls, 2);
+});
+
+test('driver-specific effort validation rejects unsupported cross-vendor combinations and accepts codex ultra/persistent', () => {
+  assert.deepEqual(BUILTIN_DEFAULTS, {
+    coordinator: { driver: 'agy', model: null, effort: null },
+    worker_pool: [
+      { driver: 'claude', model: null, effort: null },
+      { driver: 'codex', model: null, effort: null },
+    ],
+    verifier: { driver: 'codex', model: null, effort: null },
+  });
+
+  // Valid codex ultra / persistent
+  assert.doesNotThrow(() => roleDefaultsSchema.parse({
+    coordinator: { driver: 'agy', model: null, effort: 'none' },
+    worker_pool: [
+      { driver: 'claude', model: 'fable', effort: 'xhigh' },
+      { driver: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' },
+    ],
+    verifier: { driver: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' },
+  }));
+
+  // Invalid: claude does not support 'none' or 'ultra'
+  for (const bad of ['none', 'ultra', 'persistent']) {
+    assert.throws(() => roleDefaultsSchema.parse({
+      ...BUILTIN_DEFAULTS,
+      worker_pool: [{ driver: 'claude', model: null, effort: bad }],
+    }), /claude does not support effort/);
+  }
+  // Invalid: codex does not support 'none'
+  assert.throws(() => roleDefaultsSchema.parse({
+    ...BUILTIN_DEFAULTS,
+    verifier: { driver: 'codex', model: null, effort: 'none' },
+  }), /codex does not support effort/);
+  // Invalid: agy does not support 'ultra'
+  assert.throws(() => roleDefaultsSchema.parse({
+    ...BUILTIN_DEFAULTS,
+    coordinator: { driver: 'agy', model: null, effort: 'ultra' },
+  }), /agy does not support effort/);
+
+  // resolveMemberAgent rejects effort incompatible with inherited driver
+  assert.throws(() => resolveMemberAgent(BUILTIN_DEFAULTS, { role: 'worker', effort: 'none' }), { code: 'INVALID_ARGUMENT' });
+});

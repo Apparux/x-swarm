@@ -1,4 +1,4 @@
-import { mcpEnv, X_SWARM_TOOLS, type AgentDriver } from './types.ts';
+import { mcpEnv, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS, type AgentDriver } from './types.ts';
 import { runAgent, sessionId as requireId } from './spawn.ts';
 
 export function parseCodex(stdout: string) {
@@ -30,10 +30,14 @@ export const codexDriver: AgentDriver = {
     if (model) args.push('-m', model);
     if (effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`);
     const prefix = 'mcp_servers.x_swarm';
-    const env = Object.entries(mcpEnv(mcp)).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(',');
-    args.push('-c', `${prefix}.command="node"`, '-c', `${prefix}.args=${JSON.stringify([mcp.serverScriptPath])}`,
-      '-c', `${prefix}.env={${env}}`);
-    for (const tool of X_SWARM_TOOLS) args.push('-c', `${prefix}.tools.${tool}.approval_mode="approve"`);
+    const serverArgs = mcp.coordinator ? [mcp.serverScriptPath, '--coordinator'] : [mcp.serverScriptPath];
+    args.push('-c', `${prefix}.command="node"`, '-c', `${prefix}.args=${JSON.stringify(serverArgs)}`);
+    if (!mcp.coordinator) {
+      const env = Object.entries(mcpEnv(mcp)).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(',');
+      args.push('-c', `${prefix}.env={${env}}`);
+    }
+    const tools = mcp.coordinator ? [...X_SWARM_TOOLS, ...X_SWARM_COORDINATOR_TOOLS] : [...X_SWARM_TOOLS];
+    for (const tool of tools) args.push('-c', `${prefix}.tools.${tool}.approval_mode="approve"`);
     args.push('--');
     if (resumeSessionId) args.push(resumeSessionId);
     args.push(prompt);

@@ -43,18 +43,17 @@ function install() {
   const config = join(base, workspace ? '.agents' : '.gemini/config');
   const plugin = join(config, 'plugins/x-swarm'), shortcut = join(config, skill);
   const owner = join(plugin, '.x-swarm-managed');
-  checkDirectories([...(workspace ? [] : [join(base, '.gemini')]), config, join(config, 'plugins'),
-    join(config, 'skills'), dirname(shortcut)]);
+  checkDirectories([...(workspace ? [] : [join(base, '.gemini')]), config, join(config, 'plugins')]);
 
-  // Check both destinations before touching either. Never traverse a linked plugin to update its files.
+  // Check plugin destination before writing. Never traverse a linked plugin to update its files.
   const entry = stat(plugin), linked = ownLink(plugin);
   const manifest = entry?.isDirectory() && stat(owner)?.isFile() && stat(owner).nlink === 1 && JSON.parse(read(owner));
   const managed = manifest?.source === source && manifest.files;
   const short = stat(shortcut);
   const current = short?.isFile() && short.nlink === 1 ? read(shortcut) : '';
   const ownedShort = current === marked(current.replace(/\n<!-- x-swarm-managed [a-f0-9]+ -->\n$/, ''));
-  if (!uninstall && ((short && !ownedShort) || (entry && !managed && !linked))) {
-    throw new Error(`Refusing to overwrite unmanaged ${short && !ownedShort ? shortcut : plugin}`);
+  if (!uninstall && entry && !managed && !linked) {
+    throw new Error(`Refusing to overwrite unmanaged ${plugin}`);
   }
   const dirs = ['skills/xswarm', 'skills', 'rules', 'assets', 'sidecars/xswarm_board', 'sidecars']
     .map(name => join(plugin, name));
@@ -83,13 +82,12 @@ function install() {
     unlinkSync(owner);
     for (const dir of [...dirs, plugin]) if (stat(dir) && !readdirSync(dir).length) rmdirSync(dir);
   }
-  if (uninstall) {
-    if (ownedShort) {
-      unlinkSync(shortcut);
-      if (!readdirSync(dirname(shortcut)).length) rmdirSync(dirname(shortcut));
-    }
-    return;
+  // Clean up any legacy managed shortcut copy (Antigravity now exposes plugin skills directly as /xswarm).
+  if (ownedShort) {
+    unlinkSync(shortcut);
+    if (stat(dirname(shortcut))?.isDirectory() && !readdirSync(dirname(shortcut)).length) rmdirSync(dirname(shortcut));
   }
+  if (uninstall) return;
 
   mkdirSync(dirname(plugin), { recursive: true });
   if (mode === 'symlink') {
@@ -120,9 +118,6 @@ function install() {
     }
     writeFileSync(owner, JSON.stringify({ source, files: installed }), { flag: managed ? 'w' : 'wx' });
   }
-  mkdirSync(dirname(shortcut), { recursive: true });
-  const body = read(join(source, skill)).replace('../../rules/gatekeeper.md', '../../plugins/x-swarm/rules/gatekeeper.md');
-  writeFileSync(shortcut, marked(body));
 
   const options = { cwd: base, encoding: 'utf8', stdio: 'pipe' };
   execFileSync('agy', ['plugin', 'validate', plugin, '--strict'], options);

@@ -6,7 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { assertClean, git, initRepo, peer, trackChildren } from '../scripts/smoke-test.ts';
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
-import { X_SWARM_TOOLS } from '../src/drivers/types.ts';
+import { X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS } from '../src/drivers/types.ts';
 import { createWorktree } from '../src/orchestrator/worktree.ts';
 
 type Call = (name: string, args?: Record<string, unknown>, error?: string) => Promise<any>;
@@ -27,8 +27,7 @@ async function withControl(run: (call: Call, db: ReturnType<typeof openBoardDb>,
     await initRepo(root);
     await client.connect(transport);
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(t => t.name).sort(), [...X_SWARM_TOOLS, 'swarm_init', 'swarm_status', 'swarm_dispatch',
-      'swarm_blind_round', 'swarm_resume_feedback', 'swarm_finish'].sort());
+    assert.deepEqual(tools.map(t => t.name).sort(), [...X_SWARM_TOOLS, ...X_SWARM_COORDINATOR_TOOLS].sort());
     for (const tool of tools) {
       assert.match(tool.description!, /显式.*\/xswarm.*ACTIVE/);
       assert.ok(tool.inputSchema.required?.includes('repo_root'));
@@ -203,3 +202,55 @@ for (const integrate of ['merge', 'cherry-pick']) {
       await assertClean(root);
     }));
 }
+
+test('dynamic swarm_init starts coordinator-only and add_member/remove_member rotate across custom defaults', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-dynamic-'));
+  const defaultsPath = join(root, 'defaults.json');
+  writeFileSync(defaultsPath, JSON.stringify({
+    coordinator: { driver: 'agy', model: 'gemini-4-neon-xhigh', effort: null },
+    worker_pool: [
+      { driver: 'agy', model: 'gemini-4-neon-high', effort: null },
+      { driver: 'codex', model: 'gpt-6.1-sol', effort: 'high' },
+    ],
+    verifier: { driver: 'claude', model: 'opus', effort: 'max' },
+  }));
+  const client = new Client({ name: 'm4-test', version: '1' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [resolve('src/mcp/server.ts'), '--coordinator'],
+    env: { ...process.env, X_SWARM_DEFAULTS_PATH: defaultsPath },
+  });
+  const call: Call = async (name, args = {}, error) => {
+    const result = await client.callTool({ name, arguments: { repo_root: root, ...args } });
+    const value = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+    assert.equal(!!result.isError, !!error, `${name}: ${value.error ?? 'expected rejection'}`);
+    if (error) assert.equal(value.code, error);
+    return value;
+  };
+  try {
+    await initRepo(root);
+    await client.connect(transport);
+    const { swarm_id } = await call('swarm_init', { goal: 'dynamic roster', dynamic: true });
+    const initStatus = await call('swarm_status', { swarm_id });
+    assert.equal(initStatus.preset_name, 'dynamic');
+    assert.deepEqual(initStatus.members.map((m: { member_id: string }) => m.member_id), ['coordinator']);
+    const backend = await call('add_member', { swarm_id, member_id: 'backend', role: 'worker' });
+    const frontend = await call('add_member', { swarm_id, member_id: 'frontend', role: 'worker' });
+    const auditor = await call('add_member', { swarm_id, member_id: 'auditor', role: 'verifier', mode: 'write' });
+    assert.equal(backend.driver, 'agy');
+    assert.equal(backend.model, 'gemini-4-neon-high');
+    assert.equal(frontend.driver, 'codex');
+    assert.equal(frontend.model, 'gpt-6.1-sol');
+    assert.equal(auditor.driver, 'claude');
+    assert.equal(auditor.mode, 'readonly');
+    await call('add_member', { swarm_id, member_id: 'backend', role: 'worker' }, 'DUPLICATE_MEMBER');
+    await call('remove_member', { swarm_id, member_id: 'coordinator' }, 'FORBIDDEN_ROLE');
+    const removed = await call('remove_member', { swarm_id, member_id: 'frontend' });
+    assert.equal(removed.removed, true);
+    const after = await call('swarm_status', { swarm_id });
+    assert.deepEqual(after.members.map((m: { member_id: string }) => m.member_id), ['coordinator', 'backend', 'auditor']);
+  } finally {
+    await client.close();
+    rmSync(root, { recursive: true });
+  }
+});

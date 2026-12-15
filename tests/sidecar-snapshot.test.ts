@@ -234,7 +234,7 @@ function pane(request: (url: string, body?: string) => unknown) {
     } };
   class Observer { observe() {} }
   const source = readFileSync('src/sidecar/web/app.js', 'utf8').replace(/^import .*graph\.js';/, '');
-  const ui = runInNewContext(`${source}\n({apply, show, get board() { return board; }})`, {
+  const ui = runInNewContext(`${source}\n({apply, show, applyCatalog, get board() { return board; }})`, {
     document, URLSearchParams, location: { search: '' }, clearTimeout, setTimeout, Option: class {},
     MutationObserver: Observer, ResizeObserver: Observer, matchMedia: () => ({}), requestAnimationFrame() {}, drawGraph() {},
     getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.98 0.98 0.98)', getPropertyValue: () => 'white' }),
@@ -243,6 +243,83 @@ function pane(request: (url: string, body?: string) => unknown) {
   });
   return { ui, controls };
 }
+
+test('Members dynamic catalog binds per-driver models, filters efforts per model, and syncs agy variants', async t => {
+  const { snapshot } = await setup(t);
+  const submitted: Array<Record<string, unknown>> = [];
+  const { ui, controls } = pane((_, body) => { submitted.push(JSON.parse(body!)); return {}; });
+  ui.applyCatalog({
+    drivers: {
+      agy: {
+        driver: 'agy', installed: true, default_model: 'gemini-4-neon-xhigh', default_model_label: 'Gemini 4 Neon (XHigh)',
+        default_effort: 'xhigh', cli_efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], refreshing: false,
+        source: 'agy models', updated_at: null, error: null,
+        models: [
+          { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', efforts: ['low', 'high', 'xhigh'], default_effort: 'high', embedded_effort: 'high', family: 'gemini-4-neon', variants: { low: 'gemini-4-neon-low', high: 'gemini-4-neon-high', xhigh: 'gemini-4-neon-xhigh' } },
+          { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', efforts: ['low', 'high', 'xhigh'], default_effort: 'xhigh', embedded_effort: 'xhigh', family: 'gemini-4-neon', variants: { low: 'gemini-4-neon-low', high: 'gemini-4-neon-high', xhigh: 'gemini-4-neon-xhigh' }, is_default: true },
+          { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: [], default_effort: null, embedded_effort: null, family: null },
+        ],
+      },
+      claude: {
+        driver: 'claude', installed: true, default_model: 'fable', default_model_label: 'fable → gpt-6.3-astra',
+        default_effort: 'xhigh', cli_efforts: ['low', 'medium', 'high', 'xhigh', 'max'], refreshing: false,
+        source: '~/.claude/settings.json', updated_at: null, error: null,
+        models: [
+          { id: 'fable', label: 'fable → gpt-6.3-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'xhigh', is_default: true },
+          { id: 'opus', label: 'opus → gpt-6.2-sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'high' },
+        ],
+      },
+      codex: {
+        driver: 'codex', installed: true, default_model: 'gpt-6.3-astra', default_model_label: 'GPT-6.3-Astra',
+        default_effort: 'high', cli_efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], refreshing: false,
+        source: '~/.codex/models_cache.json', updated_at: null, error: null,
+        models: [
+          { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], default_effort: 'low', is_default: true },
+          { id: 'gpt-6-luna', label: 'GPT-6-Luna', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'medium' },
+        ],
+      },
+    },
+    generated_at: '2026-12-15T00:00:00Z',
+  });
+  const state = snapshot();
+  ui.apply({ ...state, members: state.members.filter(m => m.member_id === 'worker_a') });
+  const driver = controls.find(c => c.ariaLabel === 'driver')!;
+  const modelSel = controls.find(c => c.ariaLabel === 'model-select')!;
+  const effort = controls.find(c => c.ariaLabel === 'effort')!;
+  const form = controls.find(c => c.tag === 'form')!;
+  const optValues = (sel: Record<string, any>) => sel.children.map((o: { value: string }) => o.value);
+
+  // Initial worker_a is claude: no 'none', no 'ultra'
+  assert.deepEqual(optValues(effort), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+  // Switch to codex: default gpt-6.3-astra exposes ultra and persistent, never 'none'
+  driver.value = 'codex'; driver.onchange();
+  assert.deepEqual(optValues(effort), ['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  effort.value = 'ultra'; effort.onchange();
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(submitted.at(-1)!.effort, 'ultra');
+
+  // Switch codex model to gpt-6-luna: ultra & persistent vanish and effort resets to default ''
+  modelSel.value = 'gpt-6-luna'; modelSel.onchange();
+  assert.deepEqual(optValues(effort), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(effort.value, '');
+
+  // Switch to agy and pick gemini-4-neon-xhigh: effort shows exact family variants and switches model variant
+  driver.value = 'agy'; driver.onchange();
+  modelSel.value = 'gemini-4-neon-xhigh'; modelSel.onchange();
+  assert.deepEqual(optValues(effort), ['low', 'high', 'xhigh']);
+  assert.equal(effort.value, 'xhigh');
+  effort.value = 'high'; effort.onchange();
+  assert.equal(modelSel.value, 'gemini-4-neon-high');
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(submitted.at(-1)!.model, 'gemini-4-neon-high');
+  assert.equal(submitted.at(-1)!.effort, null);
+
+  // Pick agy orchestrator: effort control disabled with no tiers
+  modelSel.value = 'gemini-pro-orchestrator-neon'; modelSel.onchange();
+  assert.equal(effort.disabled, true);
+  assert.deepEqual(optValues(effort), ['']);
+});
 
 test('Members submits null across drivers until the model is edited, then preserves the edit', async t => {
   const { snapshot } = await setup(t);
@@ -377,4 +454,126 @@ test('Board preserves expanded drafts on plan-only updates and renders new messa
   ui.apply(snapshot());
   await tick();
   assert.match(JSON.stringify(feed.children), /new message/);
+});
+
+test('bootstrap connects without workspace push, renders NO_WORKSPACE as standby, and accepts file://localhost URIs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const urls: string[] = [], listeners = new Map<string, (e: { data: string }) => void>();
+  let onWs: ((uris: string[]) => void) | undefined;
+  const elements = new Map<string, Record<string, any>>();
+  function createElement(tag: string) {
+    const children: unknown[] = [];
+    return { tag, children, textContent: '', className: '', value: '', setAttribute() {},
+      append(...items: unknown[]) { children.push(...items); },
+      replaceChildren(...items: unknown[]) { children.splice(0, children.length, ...items); },
+      hasChildNodes: () => children.length > 0 };
+  }
+  const document = { documentElement: { dataset: {} }, createElement, querySelectorAll: () => [], querySelector() {},
+    getElementById(id: string) { if (!elements.has(id)) elements.set(id, createElement(id)); return elements.get(id)!; } };
+  class Observer { observe() {} }
+  class FakeEventSource {
+    static CLOSED = 2;
+    readyState = 1;
+    constructor(url: string) { urls.push(url); listeners.clear(); }
+    addEventListener(type: string, fn: (e: { data: string }) => void) { listeners.set(type, fn); }
+    close() { this.readyState = 2; }
+  }
+  const source = readFileSync('src/sidecar/web/app.js', 'utf8');
+  const vmApi = runInNewContext(`${source}\n({show})`, {
+    document, URL, URLSearchParams, location: { search: '' }, clearTimeout, setTimeout, clearInterval, setInterval,
+    Option: class {}, EventSource: FakeEventSource, MutationObserver: Observer, ResizeObserver: Observer,
+    matchMedia: () => ({}), requestAnimationFrame() {}, drawGraph() {},
+    getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.98 0.98 0.98)', getPropertyValue: () => 'white' }),
+    window: { addEventListener() {}, sidecar: {
+      onWorkspaceChange(fn: (uris: string[]) => void) { onWs = fn; },
+      getWorkspaceUris: () => new Promise(() => {}),
+    } },
+    fetch: () => ({ ok: true, json: () => ({}) }),
+  });
+  assert.deepEqual(urls, []);
+  t.mock.timers.tick(400);
+  assert.deepEqual(urls, ['/api/swarm/events?']);
+  listeners.get('snapshot')!({ data: JSON.stringify(readView({ roots: [] })) });
+  assert.equal(elements.get('live')!.className, 'standby');
+  assert.equal(elements.get('live')!.textContent, '待选工作区');
+  assert.equal(elements.get('empty-title')!.textContent, '等待工作区');
+  vmApi.show(2);
+  assert.equal(elements.get('empty-title')!.textContent, 'Members · 角色默认 Agent 策略');
+  assert.equal(elements.get('empty-extra')!.hidden, false);
+  assert.equal(elements.get('empty-extra')!.children[0].tag, 'form');
+  vmApi.show(0);
+  onWs!(['file://localhost/tmp/demo-repo', 'file://remote.invalid/tmp/ignored']);
+  assert.equal(urls.at(-1), '/api/swarm/events?workspace=%2Ftmp%2Fdemo-repo');
+  listeners.get('snapshot')!({ data: JSON.stringify({ ...readView({ roots: [] }), reason: 'NO_BOARD', repo_root: '/tmp/demo-repo' }) });
+  assert.equal(elements.get('live')!.className, 'online');
+  assert.equal(elements.get('live')!.textContent, 'Live · SSE');
+  assert.equal(elements.get('empty-title')!.textContent, '尚未建库');
+});
+
+test('cold-start transient failures retry snapshot, defaults and catalog instead of stalling empty', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const elements = new Map<string, Record<string, any>>();
+  function createElement(tag: string) {
+    const children: unknown[] = [];
+    const classes = new Set<string>();
+    return {
+      tag, children, textContent: '', className: '', value: '', setAttribute() {},
+      classList: {
+        add(c: string) { classes.add(c); },
+        remove(c: string) { classes.delete(c); },
+        toggle(c: string, on?: boolean) { if (on ?? !classes.has(c)) classes.add(c); else classes.delete(c); },
+        has: (c: string) => classes.has(c),
+      },
+      append(...items: unknown[]) { children.push(...items); },
+      replaceChildren(...items: unknown[]) { children.splice(0, children.length, ...items); },
+      hasChildNodes: () => children.length > 0,
+    };
+  }
+  const document = { documentElement: { dataset: {} }, createElement, querySelectorAll: () => [], querySelector() {},
+    getElementById(id: string) { if (!elements.has(id)) elements.set(id, createElement(id)); return elements.get(id)!; } };
+  class Observer { observe() {} }
+  class StalledEventSource {
+    static CLOSED = 2;
+    readyState = 0;
+    addEventListener() {}
+    close() { this.readyState = 2; }
+  }
+  const attempts = { snap: 0, defaults: 0, catalog: 0 };
+  const source = readFileSync('src/sidecar/web/app.js', 'utf8');
+  runInNewContext(source, {
+    document, URL, URLSearchParams, location: { search: '?repo_root=/tmp/cold-repo' },
+    clearTimeout, setTimeout, clearInterval, setInterval,
+    Option: class {}, EventSource: StalledEventSource, MutationObserver: Observer, ResizeObserver: Observer,
+    matchMedia: () => ({}), requestAnimationFrame() {}, drawGraph() {},
+    getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.05 0.05 0.05)', getPropertyValue: () => '#070708' }),
+    window: { addEventListener() {} },
+    fetch: async (url: string) => {
+      if (url.startsWith('/api/swarm/defaults')) {
+        if (++attempts.defaults === 1) throw new Error('gateway booting');
+        return { ok: true, json: async () => ({ source: 'file', defaults: {
+          coordinator: { driver: 'agy', model: null, effort: null },
+          worker_pool: [{ driver: 'claude', model: null, effort: null }],
+          verifier: { driver: 'codex', model: null, effort: null },
+        } }) };
+      }
+      if (url.startsWith('/api/swarm/catalog')) {
+        if (++attempts.catalog === 1) throw new Error('gateway booting');
+        return { ok: true, json: async () => ({ drivers: {
+          agy: { driver: 'agy', installed: true, default_model: null, default_model_label: null, default_effort: null, cli_efforts: ['high'], models: [], source: 'test', refreshing: false, updated_at: null, error: null },
+          claude: { driver: 'claude', installed: true, default_model: null, default_model_label: null, default_effort: null, cli_efforts: ['high'], models: [], source: 'test', refreshing: false, updated_at: null, error: null },
+          codex: { driver: 'codex', installed: true, default_model: null, default_model_label: null, default_effort: null, cli_efforts: ['high'], models: [], source: 'test', refreshing: false, updated_at: null, error: null },
+        } }) };
+      }
+      if (++attempts.snap === 1) throw new Error('gateway booting');
+      return { ok: true, json: async () => ({ ...readView({ roots: [] }), reason: 'NO_BOARD', repo_root: '/tmp/cold-repo' }) };
+    },
+  });
+  await tick();
+  assert.deepEqual(attempts, { snap: 1, defaults: 1, catalog: 1 });
+  assert.equal(elements.get('loading'), undefined);
+  t.mock.timers.tick(650);
+  await tick();
+  assert.deepEqual(attempts, { snap: 2, defaults: 2, catalog: 2 });
+  assert.equal(elements.get('empty-title')!.textContent, '尚未建库');
+  assert.equal(elements.get('loading')!.classList.has('hidden'), true);
 });

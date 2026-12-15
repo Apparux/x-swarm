@@ -1,0 +1,38 @@
+name: full-cross-vendor-roster
+members:
+  - member_id: coordinator
+    role: coordinator
+    driver: agy
+    model: null
+    effort: null
+    mode: verify
+  - member_id: worker_a
+    role: worker
+    driver: agy
+    model: null
+    effort: null
+    mode: write
+  - member_id: worker_b
+    role: worker
+    driver: claude
+    model: null
+    effort: null
+    mode: write
+  - member_id: worker_c
+    role: worker
+    driver: codex
+    model: null
+    effort: null
+    mode: write
+  - member_id: v1
+    role: verifier
+    driver: codex
+    model: null
+    effort: null
+    mode: readonly
+  - member_id: v2
+    role: verifier
+    driver: claude
+    model: null
+    effort: null
+    mode: verify

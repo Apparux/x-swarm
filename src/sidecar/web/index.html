@@ -8,42 +8,165 @@
   <link rel="icon" href="data:,">
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/styles.css">
-  <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header>
-    <div class="row"><strong class="brand">X-Swarm</strong><small id="repo"></small><small id="live">Offline</small>
-      <button id="raw" aria-expanded="false" aria-controls="drawer">Raw</button></div>
-    <div class="row"><h1 id="title">协作看板</h1><span id="status" class="badge"></span></div>
-    <nav role="tablist" aria-label="看板视图">
-      <button role="tab" aria-controls="overview">Overview <b></b></button>
-      <button role="tab" aria-controls="board">Board <b></b></button>
-      <button role="tab" aria-controls="members">Members <b></b></button>
-      <button role="tab" aria-controls="graph">Graph <b></b></button>
-    </nav>
-  </header>
-  <aside id="drawer" hidden>
-    <div class="row"><strong>Raw · 只读快照</strong><button id="copy">复制</button><button id="close">关闭</button></div>
-    <pre id="json" tabindex="0"></pre>
-  </aside>
-  <main>
-    <output id="notice" role="status"></output>
-    <article id="empty"><h2>等待工作区</h2>请在当前仓库启动 <code>/xswarm</code>，建队后这里将自动更新。</article>
-    <section role="tabpanel" id="overview" hidden></section>
-    <section role="tabpanel" id="board" hidden>
-      <div class="row filters">
-        <select id="stage" aria-label="阶段"><option value="">全部阶段</option></select>
-        <select id="type" aria-label="类型"><option value="">全部类型</option><option>消息</option><option>盲思</option><option>裁决</option></select>
-        <label><input type="checkbox" id="follow" checked> Follow</label>
+  <div id="loading" class="loading" aria-live="polite" aria-busy="true">
+    <div class="skel-header">
+      <span class="skel skel-line skel-w46"></span>
+      <span class="skel skel-line skel-w28"></span>
+    </div>
+    <div class="skel-tabs" aria-hidden="true">
+      <span class="skel skel-tab"></span><span class="skel skel-tab"></span><span class="skel skel-tab"></span><span class="skel skel-tab"></span>
+    </div>
+    <div class="skel-rows" aria-hidden="true">
+      <div class="skel-stack"><span class="skel skel-line skel-w22"></span><span class="skel skel-line skel-w88"></span><span class="skel skel-line skel-w62"></span></div>
+      <div class="skel-stack"><span class="skel skel-line skel-w18"></span><span class="skel skel-line skel-w74"></span></div>
+      <div class="skel-stack"><span class="skel skel-line skel-w26"></span><span class="skel skel-line skel-w92"></span><span class="skel skel-line skel-w48"></span></div>
+    </div>
+    <p class="loading-caption">正在连接当前工作区的 X-Swarm…</p>
+  </div>
+
+  <div id="shell" class="board hidden">
+    <header class="header">
+      <div class="header-row">
+        <div class="header-brand">
+          <h1 id="title" class="swarm-title">X-Swarm</h1>
+          <span id="repo" class="repo-name">未选工作区</span>
+          <span id="status" class="status-pill"></span>
+          <span id="stage-chip" class="stage-chip" hidden></span>
+        </div>
+        <span id="live" class="standby" role="status" title="实时同步状态">连接中…</span>
       </div>
-      <div id="feed"></div><button id="latest" hidden>↓ 最新</button>
-    </section>
-    <section role="tabpanel" id="members" hidden></section>
-    <section role="tabpanel" id="graph" hidden></section>
-  </main>
-  <datalist id="models">
-    <option>opus</option><option>gemini-4-neon-high</option><option>gemini-4-neon-xhigh</option>
-    <option>gpt-6.1-sol</option><option>claude-opus-5-5-high</option>
-  </datalist>
+      <nav class="tabs" role="tablist" aria-label="X-Swarm 视图">
+        <button type="button" role="tab" id="tabbtn-overview" aria-controls="overview" aria-selected="true" class="tab active">Overview<span class="tab-count"></span></button>
+        <button type="button" role="tab" id="tabbtn-board" aria-controls="board" aria-selected="false" tabindex="-1" class="tab">Board<span class="tab-count"></span></button>
+        <button type="button" role="tab" id="tabbtn-members" aria-controls="members" aria-selected="false" tabindex="-1" class="tab">Members<span class="tab-count"></span></button>
+        <button type="button" role="tab" id="tabbtn-graph" aria-controls="graph" aria-selected="false" tabindex="-1" class="tab">Graph<span class="tab-count"></span></button>
+        <button type="button" role="tab" id="tabbtn-diffs" aria-controls="diffs" aria-selected="false" tabindex="-1" class="tab">Diff<span class="tab-count"></span></button>
+        <button type="button" role="tab" id="tabbtn-raw" aria-controls="raw-panel" aria-selected="false" tabindex="-1" class="tab">Raw<span class="tab-count"></span></button>
+      </nav>
+    </header>
+
+    <main class="main">
+      <section id="empty" class="empty" hidden aria-labelledby="empty-title">
+        <div class="empty-card">
+          <svg class="empty-icon" width="52" height="52" viewBox="0 0 64 64" aria-hidden="true">
+            <polygon class="hex-outer" points="32,6 54,19 54,45 32,58 10,45 10,19"/>
+            <g class="links">
+              <line x1="21" y1="21" x2="43" y2="43"/>
+              <line x1="43" y1="21" x2="21" y2="43"/>
+            </g>
+            <circle class="node" cx="21" cy="21" r="4"/>
+            <circle class="node" cx="43" cy="21" r="4"/>
+            <circle class="node" cx="21" cy="43" r="4"/>
+            <circle class="node" cx="43" cy="43" r="4"/>
+            <circle class="node-core" cx="32" cy="32" r="5"/>
+          </svg>
+          <h2 id="empty-title" class="empty-title">等待工作区</h2>
+          <p id="empty-desc" class="empty-body">请打开 Git 项目对话，或在当前仓库启动 <code>/xswarm</code>，建队后这里将自动更新。</p>
+          <div class="empty-foot">
+            <p id="empty-hint" class="empty-hint"><span class="live-dot" aria-hidden="true"></span><span>正在监听当前工作区</span></p>
+            <button id="empty-action" type="button" class="o2-btn empty-action">配置默认 Agent 策略</button>
+          </div>
+        </div>
+        <div id="empty-extra" class="empty-extra" hidden></div>
+      </section>
+
+      <section role="tabpanel" id="overview" class="tab-body pane embedded" aria-labelledby="tabbtn-overview" hidden></section>
+
+      <section role="tabpanel" id="board" class="tab-body" aria-labelledby="tabbtn-board" hidden>
+        <div id="board-toolbar" class="toolbar">
+          <div class="searchbar">
+            <label class="search">
+              <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></svg>
+              <input id="board-search" type="search" placeholder="搜索消息、盲思或裁决…" aria-label="搜索消息" autocomplete="off">
+            </label>
+            <button id="f-toggle" type="button" class="icon-btn filter-toggle" aria-expanded="false" aria-controls="board-filters" title="筛选条件" aria-label="筛选条件">
+              <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3"/></svg>
+              <span class="filter-dot" aria-hidden="true"></span>
+            </button>
+            <button id="compose-toggle" type="button" class="ghost-btn compose-toggle" aria-expanded="false" aria-controls="composer" title="向公开消息板发帖">
+              <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13.5l2.8-.7 7.6-7.6a1.2 1.2 0 0 0 0-1.7l-.4-.4a1.2 1.2 0 0 0-1.7 0L3.2 10.7z"/><path d="M9.6 4.3l2.1 2.1"/></svg>
+              <span>发帖</span>
+            </button>
+          </div>
+          <div id="board-filters" class="filters hidden">
+            <div class="toolbar-row">
+              <span class="select"><select id="stage" aria-label="阶段"><option value="">全部阶段</option></select></span>
+              <span class="select"><select id="type" aria-label="类型"><option value="">全部类型</option><option>消息</option><option>盲思</option><option>裁决</option></select></span>
+              <span class="spacer"></span>
+              <label class="switch" title="自动保持最新消息在视野中">
+                <input type="checkbox" id="follow" checked><span class="switch-track" aria-hidden="true"></span><span>Follow</span>
+              </label>
+            </div>
+            <div id="board-agents" class="agents" role="group" aria-label="按成员筛选消息"></div>
+          </div>
+        </div>
+        <div id="composer" class="composer-wrap hidden"></div>
+        <div id="feed" class="feed" aria-live="polite" aria-relevant="additions"></div>
+        <button id="latest" type="button" class="jump" hidden>
+          <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9.5M4 9l4 4 4-4"/></svg><span>最新</span>
+        </button>
+      </section>
+
+      <section role="tabpanel" id="members" class="tab-body pane embedded" aria-labelledby="tabbtn-members" hidden>
+        <div class="o2 o2-members">
+          <div class="o2-mtop">
+            <label class="o2-msearch">
+              <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></svg>
+              <input id="member-search" class="o2-msin" type="search" placeholder="筛选成员、厂商或模型…" aria-label="筛选成员" autocomplete="off">
+            </label>
+            <button id="toggle-add-member" type="button" class="o2-btn" aria-expanded="false">+ 成员</button>
+            <button id="toggle-defaults" type="button" class="icon-btn" aria-expanded="false" title="全局默认角色 Agent 策略" aria-label="全局默认策略">
+              <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.5M8 12.3v1.5M2.2 8h1.5M12.3 8h1.5M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1"/></svg>
+            </button>
+          </div>
+          <div id="member-tools" class="member-tools"></div>
+          <div id="member-list"></div>
+        </div>
+      </section>
+
+      <section role="tabpanel" id="graph" class="tab-body pane embedded" aria-labelledby="tabbtn-graph" hidden></section>
+
+      <section role="tabpanel" id="diffs" class="tab-body" aria-labelledby="tabbtn-diffs" hidden>
+        <div class="diff-toolbar">
+          <span class="select"><select id="diff-member" aria-label="成员"><option value="">全部 Worktree</option></select></span>
+          <span class="spacer"></span>
+          <button id="diff-refresh" type="button" class="ghost-btn">
+            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5L13 6"/><path d="M13 2.8V6H9.8"/></svg><span>刷新</span>
+          </button>
+        </div>
+        <div id="diff-list" class="diff-list"></div>
+      </section>
+
+      <section role="tabpanel" id="raw-panel" class="tab-body" aria-labelledby="tabbtn-raw" hidden>
+        <div class="raw-toolbar">
+          <div id="raw-segments" class="segmented" role="group" aria-label="原始快照分片">
+            <button type="button" data-raw="all" class="raw-btn on" aria-pressed="true">all</button>
+            <button type="button" data-raw="swarm" class="raw-btn" aria-pressed="false">swarm</button>
+            <button type="button" data-raw="members" class="raw-btn" aria-pressed="false">members</button>
+            <button type="button" data-raw="events" class="raw-btn" aria-pressed="false">events</button>
+            <button type="button" data-raw="verdicts" class="raw-btn" aria-pressed="false">verdicts</button>
+            <button type="button" data-raw="plan" class="raw-btn" aria-pressed="false">plan</button>
+          </div>
+          <span class="spacer"></span>
+          <button id="raw-refresh" type="button" class="icon-btn" title="刷新只读快照" aria-label="刷新只读快照">
+            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5L13 6"/><path d="M13 2.8V6H9.8"/></svg>
+          </button>
+          <button id="copy" type="button" class="ghost-btn" title="复制到剪贴板">
+            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-1.5a1.5 1.5 0 0 0-1.5-1.5H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg><span id="copy-label">复制</span>
+          </button>
+        </div>
+        <div id="raw-meta" class="raw-meta"></div>
+        <pre id="json" class="raw" tabindex="0"></pre>
+      </section>
+    </main>
+  </div>
+
+  <output id="notice" class="toast" role="status" aria-live="polite"></output>
+
+  <script src="/bees.js"></script>
+  <script src="/graph.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

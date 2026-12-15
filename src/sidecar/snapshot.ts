@@ -3,14 +3,49 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { BoardError, getMember, immediate, requireActive, switchMember } from '../db/board.ts';
+import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, openBoardDb, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
+import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
 import { schemas } from '../mcp/tools.ts';
-import { memberIdPattern } from '../orchestrator/preset.ts';
+import { readRoleDefaults, resolveMemberAgent } from '../orchestrator/defaults.ts';
+import { driverSchema, effortSchema, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 
 export type Selection = { roots: string[]; swarmId?: string };
 type Row = Record<string, SQLOutputValue>;
 const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+const statBig = (path: string) => lstatSync(path, { throwIfNoEntry: false, bigint: true });
+const statSig = (info: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | undefined) =>
+  info ? `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` : '0';
 const invalid = (message: string) => new BoardError('INVALID_ARGUMENT', message);
+
+type SnapshotView = {
+  empty: false;
+  reason: null;
+  repo_root: string;
+  version: string;
+  swarm: Row;
+  members: Array<Row & { activity: ReturnType<typeof readMemberActivity> }>;
+  plan: { status: string; error: string | null; updated_at: string | null; data: ReturnType<typeof planSchema.parse> | null };
+  counts: Record<string, SQLOutputValue | number>;
+  stage: { current: string; pre_audit_approved: boolean; final_audit_approved: boolean; open_worktrees: number };
+  circuit_breaker: { limit: number; halted: boolean; halted_reason: SQLOutputValue; stages: Array<{ stage: string; rounds: SQLOutputValue[]; accept_fix_rounds: number; approved: boolean }> };
+};
+
+type CachedProbe = {
+  dbFsSig: string;
+  empty: boolean;
+  reason: string | null;
+  repo_root: string;
+  id: string | null;
+  isLatest: boolean;
+  prefix: string;
+  workingIds: string[];
+  planFsSig: string;
+  planRev: string;
+  activityRev: string;
+  version: string;
+  snapshot: SnapshotView | null;
+};
+const probeCache = new Map<string, CachedProbe>();
 
 function boardError(e: unknown) {
   if (e instanceof BoardError) return e;
@@ -33,15 +68,16 @@ function locate(roots: string[], write = false) {
     const git = stat(join(root, '.git')), dir = join(root, '.x-swarm');
     if (!(git?.isDirectory() || git?.isFile()) || !stat(dir)?.isDirectory()) continue;
     const file = join(dir, 'board.db'), plan = join(dir, 'plan.json');
-    const board = stat(file);
-    if (!board?.isFile() || board.nlink !== 1) continue;
-    const wal = stat(file + '-wal'), shm = stat(file + '-shm'), journal = stat(file + '-journal');
-    if ([wal, shm, journal].some(s => s && (!s.isFile() || s.nlink !== 1))) throw invalid('Unsafe SQLite file');
+    const board = statBig(file);
+    if (!board?.isFile() || board.nlink !== 1n) continue;
+    const wal = statBig(file + '-wal'), shm = statBig(file + '-shm'), journal = statBig(file + '-journal');
+    if ([wal, shm, journal].some(s => s && (!s.isFile() || s.nlink !== 1n))) throw invalid('Unsafe SQLite file');
     // A read-only SQLite connection can still create a missing WAL index. Wait for the writer.
     if (!write && wal && !shm) continue;
-    return { root, file, plan, wal };
+    const dbFsSig = `${statSig(board)}|${statSig(wal)}|${statSig(shm)}`;
+    return { root, file, plan, wal, dbFsSig };
   }
-  return { root: first, file: null };
+  return { root: first, file: null, plan: '', wal: undefined, dbFsSig: '' };
 }
 
 const text = z.string(), member = text.regex(memberIdPattern);
@@ -75,7 +111,9 @@ const revision = `SELECT id, repo_root, status, updated_at, (SELECT id FROM swar
   (SELECT max(id) FROM audit_verdicts WHERE swarm_id=s.id) verdict_id,
   (SELECT max(updated_at) FROM members WHERE swarm_id=s.id) members_rev,
   (SELECT group_concat(status || (worktree_path IS NOT NULL) || (branch_name IS NOT NULL), ',' ORDER BY rowid)
-    FROM members WHERE swarm_id=s.id) bindings FROM swarms s`;
+    FROM members WHERE swarm_id=s.id) bindings,
+  (SELECT group_concat(member_id, ',' ORDER BY rowid)
+    FROM members WHERE swarm_id=s.id AND status='working') working_ids FROM swarms s`;
 
 export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'version' | 'messages' | 'raw' = 'snapshot',
                          params = new URLSearchParams()) {
@@ -83,7 +121,7 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
   if (view === 'messages' && (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500)) {
     throw invalid('Invalid cursor or limit');
   }
-  const { root: repo_root, file, plan, wal } = locate(roots);
+  const { root: repo_root, file, plan, wal, dbFsSig } = locate(roots);
   const empty = (reason: string) => {
     const base = { empty: true, reason, repo_root, version: 'empty', swarm_id: null };
     if (view === 'messages') return { ...base, events: [], verdicts: [], blind_groups: [], next_after_id: after, truncated: false };
@@ -92,20 +130,62 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
       counts: { events: 0, verdicts: 0, blind_locked: 0, working: 0 }, plan: { status: 'missing', error: null, updated_at: null, data: null } };
   };
   if (!file) return empty(repo_root ? 'NO_BOARD' : 'NO_WORKSPACE');
+  const cacheKey = `${repo_root}\0${swarmId ?? ''}`;
+  const cached = probeCache.get(cacheKey);
+  if (cached && cached.dbFsSig === dbFsSig && (view === 'version' || view === 'snapshot')) {
+    if (cached.empty) return empty(cached.reason ?? 'NO_SWARM');
+    const planInfo = cached.isLatest ? statBig(plan) : undefined;
+    const planFsSig = statSig(planInfo);
+    const activityRev = statActivityRev(repo_root!, cached.workingIds);
+    if (planFsSig === cached.planFsSig && activityRev === cached.activityRev) {
+      if (view === 'version') return { empty: false, reason: null, repo_root, version: cached.version };
+      if (cached.snapshot) return cached.snapshot;
+    } else if (view === 'version') {
+      const planRev = planInfo ? `${Number(planInfo.mtimeNs) / 1e6}:${planInfo.size}:${planInfo.ino}` : 'missing:0:0';
+      const version = `${cached.prefix}:${activityRev}:${planRev}`;
+      cached.planFsSig = planFsSig;
+      cached.planRev = planRev;
+      cached.activityRev = activityRev;
+      cached.version = version;
+      cached.snapshot = null;
+      return { empty: false, reason: null, repo_root, version };
+    }
+  }
   const db = new DatabaseSync(wal ? file : `${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout = 500; BEGIN');
     const rev = swarmId === undefined ? db.prepare(`${revision} ${latest}`).get() : db.prepare(`${revision} WHERE id=?`).get(swarmId);
-    if (!rev || rev.repo_root !== repo_root) return empty('NO_SWARM');
+    if (!rev || rev.repo_root !== repo_root) {
+      if (probeCache.size > 32) probeCache.clear();
+      probeCache.set(cacheKey, {
+        dbFsSig, empty: true, reason: 'NO_SWARM', repo_root: repo_root!, id: null, isLatest: false,
+        prefix: '', workingIds: [], planFsSig: '0', planRev: 'missing:0:0', activityRev: '0', version: 'empty', snapshot: null,
+      });
+      return empty('NO_SWARM');
+    }
     const id = String(rev.id), isLatest = rev.latest_id === rev.id;
     let planRev = 'missing:0:0';
+    let planFsSig = '0';
     try {
-      const info = isLatest && stat(plan);
-      if (info) planRev = `${info.mtimeMs}:${info.size}:${info.ino}`;
+      const info = isLatest ? statBig(plan) : undefined;
+      if (info) {
+        planFsSig = statSig(info);
+        planRev = `${Number(info.mtimeNs) / 1e6}:${info.size}:${info.ino}`;
+      }
     } catch { planRev = 'invalid:0:0'; }
     const membersRev = [rev.updated_at, rev.locked, rev.members_rev, rev.bindings].join('/');
-    const version = [id, rev.status, rev.event_id ?? 0, rev.verdict_id ?? 0, membersRev, planRev].join(':');
-    const base = { empty: false, reason: null, repo_root, version };
+    const workingIds = typeof rev.working_ids === 'string' && rev.working_ids ? rev.working_ids.split(',') : [];
+    const activityRev = statActivityRev(repo_root!, workingIds);
+    const prefix = [id, rev.status, rev.event_id ?? 0, rev.verdict_id ?? 0, membersRev].join(':');
+    const version = `${prefix}:${activityRev}:${planRev}`;
+    const base = { empty: false as const, reason: null, repo_root: repo_root!, version };
+    const entry: CachedProbe = {
+      dbFsSig, empty: false, reason: null, repo_root: repo_root!, id, isLatest,
+      prefix, workingIds, planFsSig, planRev, activityRev, version,
+      snapshot: cached && cached.version === version ? cached.snapshot : null,
+    };
+    if (probeCache.size > 32) probeCache.clear();
+    probeCache.set(cacheKey, entry);
     if (view === 'version') return base;
     if (view === 'messages') return { empty: false, repo_root, swarm_id: id, version, ...messages(db, id, params, after, limit) };
     const swarm = db.prepare('SELECT * FROM swarms WHERE id=?').get(id)!;
@@ -118,13 +198,19 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
         audit_verdicts: db.prepare('SELECT * FROM audit_verdicts WHERE swarm_id=? ORDER BY id').all(id) },
         truncated: events.length > 500, plan: { status: overview.status, raw, error: overview.error } };
     }
-    const members = db.prepare(`SELECT member_id, role, driver, model, effort, mode, status, session_id,
-      worktree_path, branch_name, updated_at FROM members WHERE swarm_id=? ORDER BY rowid`).all(id);
+    const rawMembers = db.prepare(`SELECT member_id, role, driver, model, effort, mode, status, session_id,
+      worktree_path, branch_name, updated_at FROM members WHERE swarm_id=? ORDER BY rowid`).all(id) as Row[];
+    const members = rawMembers.map(m => ({
+      ...m,
+      activity: m.status === 'working' ? readMemberActivity(repo_root!, id, String(m.member_id)) : null,
+    })) as Array<Row & { activity: ReturnType<typeof readMemberActivity> }>;
     const counts = db.prepare(`SELECT (SELECT count(*) FROM board_events WHERE swarm_id=?) events,
       (SELECT count(*) FROM audit_verdicts WHERE swarm_id=?) verdicts`).get(id, id);
-    return { ...base, swarm, members, plan: overview,
-      counts: { ...counts, blind_locked: rev.locked, working: members.filter(m => m.status === 'working').length },
+    const snap: SnapshotView = { ...base, repo_root: repo_root!, swarm, members, plan: overview,
+      counts: { ...(counts as Row), blind_locked: rev.locked, working: members.filter(m => m.status === 'working').length },
       ...progress(db, id, swarm, members.filter(m => m.worktree_path !== null).length) };
+    entry.snapshot = snap;
+    return snap;
   } catch (e) {
     if (e instanceof Error && e.message === 'no such table: swarms') return empty('NO_SWARM');
     throw boardError(e);
@@ -195,8 +281,7 @@ function messages(db: DatabaseSync, id: string, params: URLSearchParams, after: 
   return { events, verdicts, blind_groups, truncated: rows.length > limit, next_after_id: events.at(-1)?.id ?? after };
 }
 
-export function switchSwarmMember(input: unknown) {
-  const parsed = schemas.switch_member.parse(input);
+function withWritableSwarm<T>(input: unknown, fn: (ctx: ToolContext) => T) {
   const { repo_root, swarm_id } = z.object({ repo_root: text, swarm_id: text.optional() }).parse(input);
   const { root, file } = locate([repo_root], true);
   if (!file) throw new BoardError('UNKNOWN_SWARM', 'Missing board or repository');
@@ -210,12 +295,258 @@ export function switchSwarmMember(input: unknown) {
       if (getMember(db, swarmId, 'coordinator').role !== 'coordinator') {
         throw new BoardError('FORBIDDEN_ROLE', 'Mismatched coordinator binding');
       }
-      const result = switchMember({ db, swarmId, callerId: 'coordinator' }, parsed);
-      const notice = result.member_id === 'coordinator' ? '已更新台账；主控当前会话模型需在 Antigravity 客户端切换或重启后生效' : null;
-      return { root, result: { ...result, notice } };
+      return { root, result: fn({ db, swarmId, callerId: 'coordinator' }) };
     });
   } catch (e) {
     if (e instanceof Error && e.message === 'no such table: swarms') throw new BoardError('UNKNOWN_SWARM', 'No swarm');
     throw boardError(e);
   } finally { db.close(); }
+}
+
+export function switchSwarmMember(input: unknown) {
+  const parsed = schemas.switch_member.parse(input);
+  return withWritableSwarm(input, ctx => {
+    const result = switchMember(ctx, parsed);
+    const notice = result.member_id === 'coordinator'
+      ? '已更新主控配置（台账已同步；可点“由指定主控执行”或运行 coordinator CLI 直接以该厂商领队）'
+      : null;
+    return { ...result, notice };
+  });
+}
+
+const addMemberInput = z.object({
+  member_id: text.trim().regex(memberIdPattern),
+  role: z.enum(['worker', 'verifier']),
+  driver: driverSchema.optional(),
+  model: z.string().nullish(),
+  effort: effortSchema.nullish(),
+  mode: modeSchema.optional(),
+}).superRefine(refineDriverEffort);
+
+export function addSwarmMember(input: unknown) {
+  const parsed = addMemberInput.parse(input);
+  return withWritableSwarm(input, ctx => {
+    const workerCount = Number(ctx.db.prepare("SELECT count(*) n FROM members WHERE swarm_id = ? AND role = 'worker'").get(ctx.swarmId)?.n ?? 0);
+    const agent = resolveMemberAgent(readRoleDefaults().defaults, parsed, workerCount);
+    return addMember(ctx, { member_id: parsed.member_id, role: parsed.role, mode: parsed.mode, ...agent });
+  });
+}
+
+export function removeSwarmMember(input: unknown) {
+  const { member_id } = z.object({ member_id: text.trim().min(1) }).parse(input);
+  return withWritableSwarm(input, ctx => removeMember(ctx, member_id));
+}
+
+function summarizeDiff(diff: string) {
+  let files = 0, added = 0, removed = 0;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) files++;
+    else if (line.startsWith('+') && !line.startsWith('+++ ')) added++;
+    else if (line.startsWith('-') && !line.startsWith('--- ')) removed++;
+  }
+  return { files, added, removed };
+}
+
+export async function readDiffs({ roots, swarmId }: Selection, params = new URLSearchParams()) {
+  const maxBytes = Number(params.get('max_bytes') ?? 65536);
+  const targetMember = params.get('member_id')?.trim() || null;
+  if (!Number.isInteger(maxBytes) || maxBytes < 1024 || maxBytes > 262144) {
+    throw invalid('Invalid max_bytes');
+  }
+  if (targetMember && !memberIdPattern.test(targetMember)) throw invalid('Invalid member_id');
+  const { root: repo_root, file, wal } = locate(roots);
+  if (!file) return { empty: true, reason: repo_root ? 'NO_BOARD' : 'NO_WORKSPACE', repo_root, swarm_id: null, base_commit: null, diffs: [] };
+
+  let swarm: Row | undefined;
+  let rows: Row[] = [];
+  const db = new DatabaseSync(wal ? file : `${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 500; BEGIN');
+    const rev = swarmId === undefined ? db.prepare(`${revision} ${latest}`).get() : db.prepare(`${revision} WHERE id=?`).get(swarmId);
+    if (!rev || rev.repo_root !== repo_root) return { empty: true, reason: 'NO_SWARM', repo_root, swarm_id: null, base_commit: null, diffs: [] };
+    const id = String(rev.id);
+    swarm = db.prepare('SELECT id, base_commit, status FROM swarms WHERE id=?').get(id);
+    rows = db.prepare(`SELECT member_id, role, driver, model, effort, mode, status, worktree_path, branch_name
+      FROM members WHERE swarm_id=? AND worktree_path IS NOT NULL
+      AND (? IS NULL OR member_id=?) ORDER BY rowid`).all(id, targetMember, targetMember);
+  } catch (e) {
+    if (e instanceof Error && e.message === 'no such table: swarms') {
+      return { empty: true, reason: 'NO_SWARM', repo_root, swarm_id: null, base_commit: null, diffs: [] };
+    }
+    throw boardError(e);
+  } finally { db.close(); }
+
+  const baseCommit = String(swarm!.base_commit);
+  const wtParent = join(repo_root!, '.x-swarm', 'wt');
+  const { getWorktreeDiff, listWorktreeCommits } = rows.length ? await import('../orchestrator/worktree.ts') : { getWorktreeDiff: null, listWorktreeCommits: null };
+  const diffs = await Promise.all(rows.map(async m => {
+    const memberId = String(m.member_id);
+    const wtPath = String(m.worktree_path);
+    const expected = join(wtParent, memberId);
+    let error: string | null = null;
+    try {
+      const info = stat(wtPath);
+      if (!info?.isDirectory() || realpathSync(wtPath) !== expected) {
+        throw new Error('Worktree missing or outside managed directory');
+      }
+      const [diffRes, commits] = await Promise.all([
+        getWorktreeDiff!(expected, baseCommit, maxBytes),
+        listWorktreeCommits!(expected, baseCommit),
+      ]);
+      return {
+        member_id: memberId,
+        driver: String(m.driver),
+        branch_name: m.branch_name ? String(m.branch_name) : null,
+        worktree_path: wtPath,
+        status: String(m.status),
+        commits,
+        diff: diffRes.diff,
+        untracked_files: diffRes.untrackedFiles,
+        truncated: diffRes.truncated,
+        total_bytes: diffRes.totalBytes,
+        stats: summarizeDiff(diffRes.diff),
+        error: null,
+      };
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      return {
+        member_id: memberId,
+        driver: String(m.driver),
+        branch_name: m.branch_name ? String(m.branch_name) : null,
+        worktree_path: wtPath,
+        status: String(m.status),
+        commits: [] as string[],
+        diff: '',
+        untracked_files: [] as string[],
+        truncated: false,
+        total_bytes: 0,
+        stats: { files: 0, added: 0, removed: 0 },
+        error,
+      };
+    }
+  }));
+  return { empty: false, reason: null, repo_root, swarm_id: String(swarm!.id), base_commit: baseCommit, diffs };
+}
+
+const boardPostInput = z.object({
+  content: z.string().trim().min(1).refine(v => Buffer.byteLength(v, 'utf8') <= 65536, '正文超过 64 KiB'),
+  stage: z.string().trim().min(1).default('default'),
+  round: z.int().min(1).default(1),
+  target_id: z.string().trim().min(1).optional(),
+  wake: z.boolean().default(true),
+  include_coordinator: z.boolean().default(false),
+});
+
+export function postBoardMessage(input: unknown, onWakeUpdate?: (root: string) => void) {
+  const parsed = boardPostInput.parse(input);
+  const { root, result } = withWritableSwarm(input, ctx => {
+    const memberIds = listMemberIds(ctx.db, ctx.swarmId);
+    if (parsed.target_id && !memberIds.includes(parsed.target_id)) {
+      throw new BoardError('UNKNOWN_MEMBER', `No such member: ${parsed.target_id}`);
+    }
+    const mentions = extractMentions(parsed.content, memberIds, 'user', parsed.target_id);
+    const payload = mentions.length ? { content: parsed.content, mentions } : { content: parsed.content };
+    const ev = appendEvent({ ...ctx, callerId: 'user' }, 'message', payload, {
+      target_id: parsed.target_id ?? (mentions.length === 1 ? mentions[0] : undefined),
+      stage: parsed.stage,
+      round: parsed.round,
+    });
+    const wakeTargets = parsed.wake
+      ? mentions.filter(id => {
+          const m = getMember(ctx.db, ctx.swarmId, id);
+          return m.status !== 'working' && (m.role !== 'coordinator' || parsed.include_coordinator);
+        })
+      : [];
+    return {
+      swarm_id: ctx.swarmId,
+      event_id: Number(ev.event_id),
+      created_at: ev.created_at,
+      mentions,
+      waking: wakeTargets,
+    };
+  });
+
+  if (result.waking.length > 0) {
+    const dbPath = join(root, '.x-swarm', 'board.db');
+    void (async () => {
+      const db = openBoardDb(dbPath);
+      try {
+        const { wakeMentionedMembers } = await import('../orchestrator/runner.ts');
+        await wakeMentionedMembers(db, result.swarm_id, result.event_id, {
+          keepWorktree: true,
+          includeCoordinator: parsed.include_coordinator,
+          wakeMentions: true,
+        });
+      } catch (error) {
+        try {
+          immediate(db, () => {
+            appendEvent({ db, swarmId: result.swarm_id, callerId: 'system' }, 'message', {
+              content: `@mention 自动唤醒失败：${error instanceof Error ? error.message : String(error)}`,
+              metadata: { action: 'mention_wake_error', event_id: result.event_id },
+            }, { stage: parsed.stage, round: parsed.round });
+          });
+        } catch { /* ignore */ }
+      } finally {
+        db.close();
+        onWakeUpdate?.(root);
+      }
+    })();
+  }
+  return { root, result };
+}
+
+const coordinatorRunInput = z.object({
+  instruction: z.string().trim().min(1).optional(),
+  resume: z.boolean().default(true),
+  mode: modeSchema.default('verify'),
+});
+
+export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string) => void) {
+  const parsed = coordinatorRunInput.parse(input);
+  const { root, result } = withWritableSwarm(input, ctx => {
+    const swarm = ctx.db.prepare('SELECT id, goal FROM swarms WHERE id = ?').get(ctx.swarmId)!;
+    const coord = getMember(ctx.db, ctx.swarmId, 'coordinator');
+    if (coord.status === 'working') throw new BoardError('MEMBER_BUSY', 'coordinator is working');
+    return {
+      swarm_id: ctx.swarmId,
+      goal: String(swarm.goal),
+      driver: coord.driver,
+      model: coord.model,
+      effort: coord.effort,
+      resumed: Boolean(parsed.resume && coord.session_id),
+      started: true,
+    };
+  });
+
+  const dbPath = join(root, '.x-swarm', 'board.db');
+  void (async () => {
+    const db = openBoardDb(dbPath);
+    try {
+      const [{ buildCoordinatorPrompt }, { dispatchCoordinator }] = await Promise.all([
+        import('../orchestrator/coordinator.ts'),
+        import('../orchestrator/runner.ts'),
+      ]);
+      const prompt = result.resumed && parsed.instruction
+        ? parsed.instruction
+        : buildCoordinatorPrompt(root, result.swarm_id, result.goal, parsed.instruction);
+      onUpdate?.(root);
+      await dispatchCoordinator(db, result.swarm_id, prompt, {
+        resume: result.resumed,
+        mode: parsed.mode,
+      });
+    } catch (error) {
+      try {
+        immediate(db, () => {
+          appendEvent({ db, swarmId: result.swarm_id, callerId: 'coordinator' }, 'message', {
+            content: `主控（${result.driver}）执行失败：${error instanceof Error ? error.message : String(error)}`,
+            metadata: { action: 'coordinator_run_error', driver: result.driver },
+          });
+        });
+      } catch { /* ignore */ }
+    } finally {
+      db.close();
+      onUpdate?.(root);
+    }
+  })();
+  return { root, result };
 }

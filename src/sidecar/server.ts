@@ -1,92 +1,219 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { parseArgs } from 'node:util';
-import { ZodError } from 'zod';
-import { BoardError } from '../db/board.ts';
-import { readView, switchSwarmMember } from './snapshot.ts';
+import { gzipSync } from 'node:zlib';
+import type { CatalogOptions } from '../drivers/catalog.ts';
 import { createHub } from './sse.ts';
 
-const assets = new Map([['/', 'index.html'], ['/styles.css', 'styles.css'], ['/app.js', 'app.js'], ['/graph.js', 'graph.js']]);
+type CachedAsset = { sig: string; raw: Buffer; gz: Buffer | null };
+const assets = new Map([['/', 'index.html'], ['/styles.css', 'styles.css'], ['/bees.js', 'bees.js'], ['/app.js', 'app.js'], ['/graph.js', 'graph.js']]);
 const routes = new Map<string, 'snapshot' | 'messages' | 'raw'>([
   ['/api/swarm', 'snapshot'], ['/api/swarm/messages', 'messages'], ['/api/swarm/raw', 'raw'],
 ]);
-function preload() {
-  try { return readFileSync(new URL('preload.js', import.meta.resolve('sidecar_sdk'))); }
+const assetCache = new Map<string, CachedAsset>();
+let preloadCached: CachedAsset | null = null;
+
+function packAsset(raw: Buffer, sig: string): CachedAsset {
+  return { sig, raw, gz: raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null };
+}
+function getPreloadAsset(): CachedAsset {
+  if (preloadCached) return preloadCached;
+  let buf: Buffer;
+  try { buf = readFileSync(new URL('preload.js', import.meta.resolve('sidecar_sdk'))); }
   catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return '// Standalone browser';
-    throw e;
+    if ((e as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') buf = Buffer.from('// Standalone browser');
+    else throw e;
   }
+  preloadCached = packAsset(buf, 'preload');
+  return preloadCached;
+}
+function getWebAsset(pathname: string): CachedAsset {
+  if (pathname === '/preload.js') return getPreloadAsset();
+  const fileUrl = new URL(`web/${assets.get(pathname)}`, import.meta.url);
+  const info = statSync(fileUrl, { bigint: true });
+  const sig = `${info.ino}:${info.size}:${info.mtimeNs}`;
+  const hit = assetCache.get(pathname);
+  if (hit && hit.sig === sig) return hit;
+  const packed = packAsset(readFileSync(fileUrl), sig);
+  assetCache.set(pathname, packed);
+  return packed;
+}
+
+type Backend = {
+  snapshot: typeof import('./snapshot.ts');
+  catalog: typeof import('../drivers/catalog.ts');
+  defaults: typeof import('../orchestrator/defaults.ts');
+  board: typeof import('../db/board.ts');
+  zod: typeof import('zod');
+};
+let backendPromise: Promise<Backend> | null = null;
+let loadedBackend: Backend | null = null;
+function loadBackend(): Promise<Backend> {
+  if (loadedBackend) return Promise.resolve(loadedBackend);
+  backendPromise ??= Promise.all([
+    import('./snapshot.ts'),
+    import('../drivers/catalog.ts'),
+    import('../orchestrator/defaults.ts'),
+    import('../db/board.ts'),
+    import('zod'),
+  ]).then(([snapshot, catalog, defaults, board, zod]) => {
+    loadedBackend = { snapshot, catalog, defaults, board, zod };
+    return loadedBackend;
+  });
+  return backendPromise;
 }
 
 const statuses: Record<string, number> = { INVALID_ARGUMENT: 400, UNKNOWN_SWARM: 404, UNKNOWN_MEMBER: 404,
-  FORBIDDEN_ROLE: 403, MEMBER_BUSY: 409, SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413, DATABASE_BUSY: 503 };
+  FORBIDDEN_ROLE: 403, MEMBER_BUSY: 409, DUPLICATE_MEMBER: 409, UNMERGED_WORKTREE: 409,
+  SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413, DATABASE_BUSY: 503 };
+function loopbackHost(value?: string) {
+  const host = value?.trim().toLowerCase() ?? '';
+  const match = /^(127\.0\.0\.1|localhost):(\d{1,5})$/.exec(host);
+  const port = match ? Number(match[2]) : 0;
+  return port >= 1 && port <= 65535 ? host : null;
+}
 function json(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 }
-async function body(req: IncomingMessage) {
+async function body(req: IncomingMessage, BoardErrorCtor: typeof import('../db/board.ts').BoardError) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
     if (size > 8192) {
       req.resume();
-      throw new BoardError('TOO_LARGE', 'Maximum body size is 8 KiB');
+      throw new BoardErrorCtor('TOO_LARGE', 'Maximum body size is 8 KiB');
     }
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-  catch { throw new BoardError('INVALID_ARGUMENT', 'Expected JSON'); }
+  catch { throw new BoardErrorCtor('INVALID_ARGUMENT', 'Expected JSON'); }
 }
 
-export async function createSidecarServer(options: { port?: number; repoRoot?: string; token?: string } = {}) {
+export async function createSidecarServer(options: { port?: number; repoRoot?: string; token?: string; catalogOptions?: CatalogOptions; lazyBackend?: boolean } = {}) {
   const env = process.env;
   const port = options.port ?? Number(env.ANTIGRAVITY_SIDECAR_WEB_PORT || env.X_SWARM_SIDECAR_PORT || 0);
   const repoRoot = options.repoRoot ?? env.X_SWARM_REPO_ROOT;
   const token = options.token ?? env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
   const hub = createHub();
-  const server = createServer(async (req, res) => {
+  if (!options.lazyBackend) await loadBackend();
+  const server = createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    let pathname: string;
+    let q: URLSearchParams;
     try {
-      const { host, origin } = req.headers;
-      const { pathname, searchParams: q } = new URL(req.url!, 'http://127.0.0.1');
-      if (req.method === 'GET' && (assets.has(pathname) || pathname === '/preload.js')) {
+      ({ pathname, searchParams: q } = new URL(req.url!, 'http://127.0.0.1'));
+    } catch {
+      return json(res, 400, { error: 'Invalid argument' });
+    }
+    if (req.method === 'GET' && (assets.has(pathname) || pathname === '/preload.js')) {
+      try {
         const type = pathname === '/' ? 'text/html' : pathname.endsWith('.css') ? 'text/css' : 'text/javascript';
+        const asset = getWebAsset(pathname);
+        const accept = typeof req.headers['accept-encoding'] === 'string' ? req.headers['accept-encoding'] : '';
+        const useGz = Boolean(asset.gz && /\bgzip\b/i.test(accept));
+        const payload = useGz ? asset.gz! : asset.raw;
         res.setHeader('Content-Type', `${type}; charset=utf-8`);
-        return res.end(pathname === '/preload.js' ? preload() : readFileSync(new URL(`web/${assets.get(pathname)}`, import.meta.url)));
+        res.setHeader('Vary', 'Accept-Encoding');
+        if (useGz) res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(payload.length));
+        return res.end(payload);
+      } catch {
+        return json(res, 500, { error: 'Board unavailable' });
       }
-      const local = [`127.0.0.1:${req.socket.localPort}`, `localhost:${req.socket.localPort}`];
-      if (!local.includes(host ?? '') || (origin !== undefined && origin !== `http://${host}` && !origin.startsWith('plugin:'))) {
-        return json(res, 403, { error: 'Forbidden origin' });
-      }
-      if (req.method === 'POST' && pathname === '/api/swarm/member') {
-        if (token && req.headers['x-sidecar-token'] !== token && q.get('token') !== token) {
-          return json(res, 401, { error: 'Invalid sidecar token' });
-        }
-        const { root, result } = switchSwarmMember(await body(req));
-        hub.notify(root);
-        return json(res, 200, result);
-      }
-      if (req.method === 'GET') {
+    }
+    const { host, origin } = req.headers;
+    const hostNorm = loopbackHost(host);
+    const forwardedRaw = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0] : undefined;
+    const forwarded = loopbackHost(forwardedRaw);
+    const originLower = origin?.toLowerCase();
+    const originOk = originLower === undefined || originLower === `http://${hostNorm}`
+      || (forwarded !== null && originLower === `http://${forwarded}`) || originLower.startsWith('plugin:');
+    if (!hostNorm || !originOk) {
+      console.error(`[x-swarm] 403 ${req.method} ${pathname} host=${host ?? ''} origin=${origin ?? ''} xfh=${forwardedRaw?.trim() ?? ''}`);
+      return json(res, 403, { error: 'Forbidden origin' });
+    }
+    // Fast synchronous path for SSE & read views once backend is warm (zero microtask delay).
+    if (loadedBackend && req.method === 'GET' && pathname === '/api/swarm/events') {
+      try {
         const roots = q.has('repo_root') ? [q.get('repo_root')!] : q.getAll('workspace');
         if (!roots.length && repoRoot) roots.push(repoRoot);
         const selection = { roots, swarmId: q.get('swarm_id') ?? undefined };
-        if (pathname === '/api/swarm/events') return hub.subscribe(req, res, selection);
-        const view = routes.get(pathname);
-        if (view) return json(res, 200, readView(selection, view, q));
+        hub.subscribe(req, res, selection, loadedBackend.snapshot.readView);
+        return;
+      } catch (e) {
+        if (e instanceof loadedBackend.board.BoardError) return json(res, statuses[e.code] ?? 400, { error: e.code, message: e.message });
+        return json(res, 500, { error: 'Board unavailable' });
       }
-      json(res, 404, { error: 'Not found' });
-    } catch (e) {
-      if (e instanceof BoardError) return json(res, statuses[e.code] ?? 400, { error: e.code, message: e.message });
-      if (e instanceof ZodError || (e as NodeJS.ErrnoException).code === 'ERR_INVALID_URL') return json(res, 400, { error: 'Invalid argument' });
-      json(res, 500, { error: 'Board unavailable' });
     }
+    void (async () => {
+      try {
+        const { snapshot, catalog, defaults, board } = loadedBackend ?? await loadBackend();
+        if (req.method === 'POST') {
+          if (token && req.headers['x-sidecar-token'] !== token && q.get('token') !== token) {
+            return json(res, 401, { error: 'Invalid sidecar token' });
+          }
+          if (pathname === '/api/swarm/defaults') {
+            const saved = defaults.writeRoleDefaults(await body(req, board.BoardError));
+            return json(res, 200, { defaults: saved, source: 'file', error: null, builtin: defaults.BUILTIN_DEFAULTS });
+          }
+          if (pathname === '/api/swarm/catalog/refresh') {
+            return json(res, 200, await catalog.discoverCatalog({ ...options.catalogOptions, forceRefresh: true }));
+          }
+          if (pathname === '/api/swarm/board/post') {
+            const { root, result } = snapshot.postBoardMessage(await body(req, board.BoardError), r => hub.notify(r));
+            hub.notify(root);
+            return json(res, 200, result);
+          }
+          if (pathname === '/api/swarm/coordinator/run') {
+            const { root, result } = snapshot.triggerCoordinatorTurn(await body(req, board.BoardError), r => hub.notify(r));
+            hub.notify(root);
+            return json(res, 202, result);
+          }
+          const action = pathname === '/api/swarm/member' ? snapshot.switchSwarmMember
+            : pathname === '/api/swarm/member/add' ? snapshot.addSwarmMember
+            : pathname === '/api/swarm/member/remove' ? snapshot.removeSwarmMember : null;
+          if (action) {
+            const { root, result } = action(await body(req, board.BoardError));
+            hub.notify(root);
+            return json(res, 200, result);
+          }
+        }
+        if (req.method === 'GET') {
+          if (pathname === '/api/swarm/defaults') return json(res, 200, { ...defaults.readRoleDefaults(), builtin: defaults.BUILTIN_DEFAULTS });
+          if (pathname === '/api/swarm/catalog') {
+            const waitForRefresh = q.get('wait') === '1';
+            return json(res, 200, await catalog.discoverCatalog({ ...options.catalogOptions, waitForRefresh }));
+          }
+          const roots = q.has('repo_root') ? [q.get('repo_root')!] : q.getAll('workspace');
+          if (!roots.length && repoRoot) roots.push(repoRoot);
+          const selection = { roots, swarmId: q.get('swarm_id') ?? undefined };
+          if (pathname === '/api/swarm/events') { hub.subscribe(req, res, selection, snapshot.readView); return; }
+          if (pathname === '/api/swarm/diffs') return json(res, 200, await snapshot.readDiffs(selection, q));
+          const view = routes.get(pathname);
+          if (view) return json(res, 200, snapshot.readView(selection, view, q));
+        }
+        json(res, 404, { error: 'Not found' });
+      } catch (e) {
+        const b = loadedBackend ?? (backendPromise ? await backendPromise.catch(() => null) : null);
+        if (b && e instanceof b.board.BoardError) return json(res, statuses[e.code] ?? 400, { error: e.code, message: e.message });
+        if (b && e instanceof b.zod.ZodError) {
+          const message = e.issues[0]?.message || 'Invalid argument';
+          return json(res, 400, { error: 'Invalid argument', message });
+        }
+        if ((e as NodeJS.ErrnoException).code === 'ERR_INVALID_URL') return json(res, 400, { error: 'Invalid argument' });
+        json(res, 500, { error: 'Board unavailable' });
+      }
+    })();
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
   });
+  // Warm up SQLite/snapshot modules asynchronously right after TCP port is accepting connections.
+  if (options.lazyBackend) void loadBackend().catch(() => {});
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing TCP address');
   function close() {
@@ -103,8 +230,9 @@ if (import.meta.main) {
   for (const pipe of [process.stdout, process.stderr]) pipe.on('error', err => { if (err.code !== 'EPIPE') throw err; });
   const { values } = parseArgs({ options: { port: { type: 'string' }, 'repo-root': { type: 'string' } } });
   const port = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.X_SWARM_SIDECAR_PORT || values.port || 0);
-  const app = await createSidecarServer({ port, repoRoot: values['repo-root'] });
-  const stop = async () => { await app.close(); process.exitCode = 0; };
+  const app = await createSidecarServer({ port, repoRoot: values['repo-root'], lazyBackend: true });
+  let stopping = false;
+  const stop = async () => { if (stopping) return; stopping = true; await app.close(); process.exitCode = 0; };
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   console.log(`X-Swarm listening on ${app.url}`);

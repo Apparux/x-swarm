@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { DriverMode, DriverName, EffortLevel } from '../drivers/types.ts';
+import { DRIVER_CLI_EFFORTS, isEffortSupportedByDriver, type DriverMode, type DriverName, type EffortLevel } from '../drivers/types.ts';
 
 const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 export const now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -53,6 +53,26 @@ export type Member = {
   worktree_path: string | null;
   branch_name: string | null;
 };
+
+export function listMemberIds(db: DatabaseSync, swarmId: string): string[] {
+  return db.prepare('SELECT member_id FROM members WHERE swarm_id = ? ORDER BY rowid')
+    .all(swarmId).map(r => String(r.member_id));
+}
+
+export function extractMentions(content: string, knownMemberIds: readonly string[], excludeSender?: string, targetId?: string | null): string[] {
+  const known = new Set(knownMemberIds);
+  const found: string[] = [];
+  const push = (id: string | null | undefined) => {
+    if (!id || id === excludeSender || !known.has(id) || found.includes(id)) return;
+    found.push(id);
+  };
+  push(targetId);
+  // Match @member_id only when not preceded by an email/identifier character.
+  for (const match of content.matchAll(/(?<![a-zA-Z0-9._-])@([a-z0-9][a-z0-9_-]{0,31})(?![a-z0-9_-])/g)) {
+    push(match[1]);
+  }
+  return found;
+}
 
 export function getMember(db: DatabaseSync, swarmId: string, id: string) {
   const row = db.prepare('SELECT * FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, id);
@@ -202,11 +222,68 @@ export function switchMember(ctx: ToolContext, input: {
   if (prev.status === 'working') throw new BoardError('MEMBER_BUSY', `${member_id} is working`);
   const session_cleared = prev.driver !== driver;
   const model = input.model === undefined && !session_cleared ? prev.model : input.model ?? null;
-  const effort = input.effort === undefined ? prev.effort : input.effort;
+  const effort = input.effort === undefined ? (session_cleared ? null : prev.effort) : input.effort;
+  if (!isEffortSupportedByDriver(driver, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `${driver} does not support effort "${effort}" (supported: ${DRIVER_CLI_EFFORTS[driver].join(', ')})`,
+    );
+  }
   const { updated_at } = db.prepare(`UPDATE members SET driver = ?, model = ?, effort = ?, session_id = ?,
       updated_at = ${now} WHERE swarm_id = ? AND member_id = ? RETURNING updated_at`)
     .get(driver, model, effort, session_cleared ? null : prev.session_id, swarmId, member_id)!;
   const result = { member_id, previous_driver: prev.driver, driver, model, effort, session_cleared, updated_at };
   appendEvent(ctx, 'member_switched', result, { target_id: member_id });
   return result;
+}
+
+export function addMember(ctx: ToolContext, input: {
+  member_id: string; role: 'worker' | 'verifier'; driver: DriverName;
+  model?: string | null; effort?: EffortLevel | null; mode?: DriverMode;
+}) {
+  const { db, swarmId } = ctx;
+  const { member_id, role, driver } = input;
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(member_id) || member_id === 'coordinator') {
+    throw new BoardError('INVALID_ARGUMENT', `Invalid member_id: ${member_id}`);
+  }
+  if (db.prepare('SELECT 1 FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, member_id)) {
+    throw new BoardError('DUPLICATE_MEMBER', `Member already exists: ${member_id}`);
+  }
+  const mode: DriverMode = role === 'verifier'
+    ? (input.mode === 'verify' ? 'verify' : 'readonly')
+    : (input.mode ?? 'write');
+  const model = input.model?.trim() || null;
+  const effort = input.effort ?? null;
+  if (!isEffortSupportedByDriver(driver, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `${driver} does not support effort "${effort}" (supported: ${DRIVER_CLI_EFFORTS[driver].join(', ')})`,
+    );
+  }
+  const row = db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, model, effort, mode)
+    VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`)
+    .get(swarmId, member_id, role, driver, model, effort, mode) as Member;
+  db.prepare(`UPDATE swarms SET updated_at = ${now} WHERE id = ?`).run(swarmId);
+  appendEvent(ctx, 'message', {
+    content: `成员入队：${member_id}（${role} · ${driver}${model ? ' / ' + model : ''}${effort ? ' · ' + effort : ''}）`,
+    metadata: { action: 'member_added', member_id, role, driver, model, effort, mode },
+  }, { target_id: member_id });
+  return row;
+}
+
+export function removeMember(ctx: ToolContext, memberId: string) {
+  const { db, swarmId } = ctx;
+  const member = getMember(db, swarmId, memberId);
+  if (member.role === 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Cannot remove coordinator');
+  if (member.status === 'working') throw new BoardError('MEMBER_BUSY', `${memberId} is working`);
+  if (member.worktree_path !== null || member.branch_name !== null) {
+    throw new BoardError('UNMERGED_WORKTREE', `${memberId} still has an attached worktree or branch`);
+  }
+  db.prepare('DELETE FROM members WHERE swarm_id = ? AND member_id = ?').run(swarmId, memberId);
+  db.prepare(`UPDATE swarms SET updated_at = ${now} WHERE id = ?`).run(swarmId);
+  appendEvent(ctx, 'message', {
+    content: `成员移出：${memberId}`,
+    metadata: { action: 'member_removed', member_id: memberId },
+  }, { target_id: memberId });
+  return { removed: true, member_id: memberId };
 }

@@ -1,6 +1,21 @@
 export type DriverName = 'agy' | 'claude' | 'codex';
-export type DriverMode = 'write' | 'readonly';
-export type EffortLevel = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type DriverMode = 'write' | 'readonly' | 'verify';
+export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+export type EffortLevel = typeof EFFORT_LEVELS[number];
+
+export const DRIVER_CLI_EFFORTS: Record<DriverName, readonly EffortLevel[]> = {
+  agy: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  codex: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+};
+
+export function isEffortLevel(value: unknown): value is EffortLevel {
+  return typeof value === 'string' && (EFFORT_LEVELS as readonly string[]).includes(value);
+}
+
+export function isEffortSupportedByDriver(driver: DriverName, effort: EffortLevel | null | undefined): boolean {
+  return effort == null || DRIVER_CLI_EFFORTS[driver].includes(effort);
+}
 
 export interface McpBinding {
   serverScriptPath: string; // 绝对路径，指向 src/mcp/server.ts
@@ -9,6 +24,13 @@ export interface McpBinding {
   memberId: string;
   repoRoot: string;
   runtimeDir: string;       // <repoRoot>/.x-swarm/runtime/<member_id>
+  coordinator?: boolean;    // true 时挂载 --coordinator 全套主控工具
+}
+
+export interface LiveActivity {
+  text: string;
+  kind: 'tool' | 'thinking';
+  updated_at: string;
 }
 
 export interface AgentRunRequest {
@@ -20,6 +42,7 @@ export interface AgentRunRequest {
   resumeSessionId?: string | null;
   timeoutMs?: number;       // 默认 180_000 ms
   mcp: McpBinding;
+  onActivity?: (activity: LiveActivity) => void;
 }
 
 export interface AgentRunResult {
@@ -30,6 +53,7 @@ export interface AgentRunResult {
   rawStderr: string;
   exitCode: number;
   durationMs: number;
+  workspaceModified?: boolean;
 }
 
 export interface AgentDriver {
@@ -40,6 +64,11 @@ export interface AgentDriver {
 
 export const X_SWARM_TOOLS = [
   'board_read', 'board_post', 'blind_submit', 'blind_reveal', 'cast_verdict', 'get_worktree_diff', 'switch_member',
+] as const;
+
+export const X_SWARM_COORDINATOR_TOOLS = [
+  'swarm_init', 'swarm_status', 'add_member', 'remove_member',
+  'swarm_dispatch', 'swarm_blind_round', 'swarm_resume_feedback', 'swarm_wake_mentions', 'swarm_finish',
 ] as const;
 
 export function mcpEnv(binding: McpBinding) {

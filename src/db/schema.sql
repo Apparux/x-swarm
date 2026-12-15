@@ -17,8 +17,8 @@ CREATE TABLE IF NOT EXISTS members (
   role           TEXT NOT NULL CHECK (role IN ('coordinator', 'worker', 'verifier')),
   driver         TEXT NOT NULL CHECK (driver IN ('agy', 'claude', 'codex')),
   model          TEXT,
-  effort         TEXT CHECK (effort IS NULL OR effort IN ('none', 'low', 'medium', 'high', 'xhigh', 'max')),
-  mode           TEXT NOT NULL CHECK (mode IN ('write', 'readonly')),
+  effort         TEXT CHECK (effort IS NULL OR effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')),
+  mode           TEXT NOT NULL CHECK (mode IN ('write', 'readonly', 'verify')),
   status         TEXT NOT NULL DEFAULT 'waiting'
                  CHECK (status IN ('waiting', 'working', 'stopped', 'error')),
   session_id     TEXT,

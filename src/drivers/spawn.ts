@@ -1,15 +1,19 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DriverError, X_SWARM_TOOLS, mcpEnv } from './types.ts';
+import { DriverError, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS, mcpEnv } from './types.ts';
 import type { AgentDriver, AgentRunRequest, AgentRunResult, McpBinding } from './types.ts';
+import { extractActivityFromLine } from './activity.ts';
 
 export function writeMcpConfig(binding: McpBinding, agy = false) {
   const dir = agy ? join(binding.runtimeDir, '.agents') : binding.runtimeDir;
   mkdirSync(dir, { recursive: true });
   const path = join(dir, agy ? 'mcp_config.json' : 'mcp.json');
-  const tools = agy ? Object.fromEntries(X_SWARM_TOOLS.map(name => [name, { eager: true }])) : undefined;
-  const x_swarm = { command: 'node', args: [binding.serverScriptPath], env: mcpEnv(binding), tools };
+  const toolList = binding.coordinator ? [...X_SWARM_TOOLS, ...X_SWARM_COORDINATOR_TOOLS] : [...X_SWARM_TOOLS];
+  const tools = agy ? Object.fromEntries(toolList.map(name => [name, { eager: true }])) : undefined;
+  const args = binding.coordinator ? [binding.serverScriptPath, '--coordinator'] : [binding.serverScriptPath];
+  const env = binding.coordinator ? {} : mcpEnv(binding);
+  const x_swarm = { command: 'node', args, env, tools };
   writeFileSync(path, JSON.stringify({ mcpServers: { x_swarm } }));
   return path;
 }
@@ -17,12 +21,24 @@ export function writeMcpConfig(binding: McpBinding, agy = false) {
 type Output = Pick<AgentRunResult, 'rawStdout' | 'rawStderr' | 'durationMs' | 'exitCode'>;
 
 export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 180_000,
-                         env: NodeJS.ProcessEnv = process.env, detached = true): Promise<Output> {
+                         env: NodeJS.ProcessEnv = process.env, detached = true,
+                         onStdoutLine?: (line: string) => void): Promise<Output> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const child = spawn(cmd, args, { shell: false, detached, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let rawStdout = '', rawStderr = '';
-    child.stdout.setEncoding('utf8').on('data', chunk => { rawStdout += chunk; });
+    let rawStdout = '', rawStderr = '', lineBuf = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      rawStdout += chunk;
+      if (!onStdoutLine) return;
+      lineBuf += chunk;
+      let nl = lineBuf.indexOf('\n');
+      while (nl >= 0) {
+        const line = lineBuf.slice(0, nl);
+        lineBuf = lineBuf.slice(nl + 1);
+        try { onStdoutLine(line); } catch { /* Non-fatal live activity callback. */ }
+        nl = lineBuf.indexOf('\n');
+      }
+    });
     child.stderr.setEncoding('utf8').on('data', chunk => { rawStderr += chunk; });
     let failure: Error | undefined;
     child.once('error', error => { failure = error; });
@@ -47,6 +63,10 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
     }, timeoutMs);
 
     child.once('close', (exitCode, signal) => {
+      if (onStdoutLine && lineBuf.trim()) {
+        try { onStdoutLine(lineBuf); } catch { /* Non-fatal trailing line. */ }
+        lineBuf = '';
+      }
       clearTimeout(timer);
       if (grace) clearTimeout(grace);
       // 组长退出且管道关闭后，仍可能有关闭了 stdio 的子进程。
@@ -69,7 +89,13 @@ export function sessionId(value: unknown) {
 export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
   parse: (stdout: string) => { sessionId: string; text: string }): Promise<AgentRunResult> {
   const { args, spawnCwd } = driver.buildArgs(req);
-  const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs);
+  const onLine = req.onActivity
+    ? (line: string) => {
+        const act = extractActivityFromLine(driver.name, line);
+        if (act) req.onActivity!(act);
+      }
+    : undefined;
+  const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs, process.env, true, onLine);
   try {
     const parsed = parse(output.rawStdout);
     if (req.resumeSessionId && parsed.sessionId !== req.resumeSessionId) {

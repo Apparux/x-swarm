@@ -47,10 +47,8 @@ test('isolated global sync is real, discoverable and repeatable; uninstall remov
     for (const file of ['plugin.json', skill, 'rules/gatekeeper.md', logo]) assert.equal(read(join(plugin, file)), read(file));
     assert.deepEqual(JSON.parse(read(join(plugin, sidecar))).args, [resolve('src/sidecar/server.ts')]);
     assert.deepEqual(JSON.parse(agy('validate', plugin, '--strict', '--json')).findings, []);
-    const shortcut = read(join(config, skill));
-    assert.match(shortcut, /x-swarm-managed/);
-    assert.match(shortcut, /disable-model-invocation: true/);
-    assert.match(shortcut, /plugins\/x-swarm\/rules\/gatekeeper.md/);
+    // Plugin skill is exposed directly as /xswarm; never create a duplicate top-level shortcut copy.
+    assert.ok(!existsSync(join(config, skill)));
     assert.deepEqual(JSON.parse(read(join(plugin, 'mcp_config.json'))).mcpServers.control.args,
       [resolve('src/mcp/server.ts'), '--coordinator']);
     const hook = JSON.parse(read(join(plugin, 'hooks.json')))['xswarm-stop-audit'].Stop[0];
@@ -119,20 +117,29 @@ test('workspace symlink and sync can replace each other without following the li
     assert.ok(!existsSync(join(home, '.agents', skill)) && existsSync('plugin.json'));
   }));
 
-test('foreign short skill, installed extras and linked destinations survive install and uninstall', () =>
+test('legacy managed shortcut is auto-cleaned while foreign short skill, extras and linked destinations survive', async () => {
+  const { hash } = await import('node:crypto');
   sandbox((home, install) => {
     const config = join(home, '.gemini/config'), shortcut = join(config, skill), plugin = join(config, 'plugins/x-swarm');
+    // Seed a legacy x-swarm-managed shortcut and ensure install removes it cleanly.
+    mkdirSync(dirname(shortcut), { recursive: true });
+    const legacyBody = 'legacy xswarm shortcut';
+    writeFileSync(shortcut, `${legacyBody}\n<!-- x-swarm-managed ${hash('sha256', legacyBody)} -->\n`);
     install();
+    assert.ok(!existsSync(shortcut));
+    assert.ok(!existsSync(dirname(shortcut)));
+
     const rule = join(plugin, 'rules/gatekeeper.md');
     writeFileSync(rule, 'user rule');
     assert.throws(() => install(), /modified/);
     assert.equal(read(rule), 'user rule');
-    const custom = 'user skill\n' + read(shortcut);
+    mkdirSync(dirname(shortcut), { recursive: true });
+    const custom = 'user custom skill\n';
     writeFileSync(shortcut, custom);
     writeFileSync(join(plugin, 'user.md'), 'user file');
     const conflict = spawnSync(process.execPath, ['scripts/install-plugin.mjs'], { env: { ...process.env, HOME: home }, encoding: 'utf8' });
     assert.equal(conflict.status, 1);
-    assert.match(conflict.stderr, /unmanaged/);
+    assert.match(conflict.stderr, /modified/);
     install('--uninstall');
     assert.equal(read(shortcut), custom);
     assert.equal(read(rule), 'user rule');
@@ -140,4 +147,5 @@ test('foreign short skill, installed extras and linked destinations survive inst
     mkdirSync(join(home, '.agents'));
     symlinkSync(config, join(home, '.agents/plugins'));
     assert.throws(() => install('--scope', 'workspace', '--target', home), /real directory/);
-  }));
+  });
+});

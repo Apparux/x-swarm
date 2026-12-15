@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { extractActivityFromLine, readMemberActivity, writeMemberActivity, clearMemberActivity } from '../src/drivers/activity.ts';
 import { parseAgy } from '../src/drivers/agy.ts';
 import { parseClaude } from '../src/drivers/claude.ts';
 import { parseCodex } from '../src/drivers/codex.ts';
@@ -28,7 +29,7 @@ test('exact fresh and resume matrix in both permission modes, including isolated
     const suffix = ['--model', 'model', '--effort', 'high'];
     const claude = getDriver('claude').buildArgs(req);
     assert.deepEqual(claude, { spawnCwd: targetDir, args: [
-      '-p', '--output-format', 'json', '--permission-mode',
+      '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode',
       ...write ? ['bypassPermissions'] : ['dontAsk', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep,mcp__x_swarm__*'],
       '--mcp-config', config, '--strict-mcp-config', ...suffix,
       ...resumeSessionId ? ['--resume', 'sid'] : [], '--', prompt,
@@ -46,7 +47,7 @@ test('exact fresh and resume matrix in both permission modes, including isolated
     ] });
     const agy = getDriver('agy').buildArgs(req);
     assert.deepEqual(agy, { spawnCwd: runtimeDir, args: [
-      '-p', prompt, '--output-format', 'json', '--mode',
+      '-p', prompt, '--output-format', 'stream-json', '--mode',
       ...write ? ['auto', '--dangerously-skip-permissions', '--add-dir', targetDir] :
         ['plan', '--add-dir', targetDir, '--settings', '{"permissions":{"allow":["mcp(x_swarm/*)"],"deny":["write_file(*)","command(*)"]}}'],
       ...suffix, ...resumeSessionId ? ['--conversation', 'sid'] : [],
@@ -74,6 +75,68 @@ test('Claude and agy require successful JSON with a non-empty session', () => {
   assert.throws(() => parseAgy(JSON.stringify({ ...agy, status: 'ERROR', error: 'bad' })), /bad/);
   assert.throws(() => parseAgy('{"status":"SUCCESS","conversation_id":" "}'), /session/);
   for (const parse of [parseAgy, parseClaude, parseCodex]) assert.throws(() => parse('not JSON'));
+
+  // NDJSON stream-json parsing for Claude and agy
+  const claudeStream = [
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cs-1' }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: '/repo/src/db/board.ts' } }] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'cs-1', result: 'done' }),
+  ].join('\n');
+  assert.deepEqual(parseClaude(claudeStream), { sessionId: 'cs-1', text: 'done' });
+
+  const agyStream = [
+    JSON.stringify({ event: 'init', conversation_id: 'ag-1', init: { cwd: '/repo' } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' } } } }),
+    JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1', status: 'SUCCESS', response: 'ok\n' } }),
+  ].join('\n');
+  assert.deepEqual(parseAgy(agyStream), { sessionId: 'ag-1', text: 'ok' });
+});
+
+test('live activity extractors parse agy, claude, codex NDJSON and stream callbacks fire before exit', async t => {
+  const agyTool = extractActivityFromLine('agy', JSON.stringify({
+    event: 'step_update',
+    step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'edit_file', tool_info: { name: 'edit_file', parameters: { Path: '/a/b/src/app.ts' } } },
+  }));
+  assert.equal(agyTool?.text, 'Editing …/src/app.ts');
+  assert.equal(agyTool?.kind, 'tool');
+
+  const claudeThink = extractActivityFromLine('claude', JSON.stringify({
+    type: 'assistant',
+    message: { content: [{ type: 'thinking', thinking: '**检查锁竞争边界**\n更多细节' }] },
+  }));
+  assert.equal(claudeThink?.text, '检查锁竞争边界');
+  assert.equal(claudeThink?.kind, 'thinking');
+
+  const claudeMcp = extractActivityFromLine('claude', JSON.stringify({
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', name: 'mcp__x_swarm__board_post', input: {} }] },
+  }));
+  assert.equal(claudeMcp?.text, 'Calling board_post');
+
+  const codexCmd = extractActivityFromLine('codex', JSON.stringify({
+    type: 'item.started',
+    item: { type: 'command_execution', command: 'node --test tests/board.test.ts' },
+  }));
+  assert.equal(codexCmd?.text, 'Running node --test tests/board.test.ts');
+
+  // Verify live stdout line streaming & activity file persistence
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-act-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const runtimeDir = join(root, '.x-swarm/runtime/worker_a');
+  const seen: string[] = [];
+  const fakeScript = [
+    `console.log(JSON.stringify({type:'assistant',message:{content:[{type:'tool_use',name:'Read',input:{file_path:'/repo/src/index.ts'}}]}}));`,
+    `console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,session_id:'s-live',result:'ok'}));`,
+  ].join('');
+  await spawnCli(process.execPath, ['-e', fakeScript], root, 5000, process.env, true, line => {
+    const act = extractActivityFromLine('claude', line);
+    if (act) { seen.push(act.text); writeMemberActivity(runtimeDir, 'sw-1', act); }
+  });
+  assert.deepEqual(seen, ['Reading …/src/index.ts']);
+  assert.equal(readMemberActivity(root, 'sw-1', 'worker_a')?.text, 'Reading …/src/index.ts');
+  assert.equal(readMemberActivity(root, 'other-swarm', 'worker_a'), null);
+  clearMemberActivity(runtimeDir);
+  assert.equal(readMemberActivity(root, 'sw-1', 'worker_a'), null);
 });
 
 test('Codex first thread, last final answer, fallback and explicit event failures', () => {

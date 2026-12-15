@@ -3,26 +3,65 @@ import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { appendEvent, BoardError, getMember, getSwarm, immediate, now, requireActive } from '../db/board.ts';
+import { appendEvent, BoardError, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, requireActive } from '../db/board.ts';
+import type { AgentRunResult, DriverMode, DriverName, EffortLevel, LiveActivity } from '../drivers/types.ts';
+import { clearMemberActivity, writeMemberActivity } from '../drivers/activity.ts';
 import { getDriver } from '../drivers/index.ts';
 import { spawnCli } from '../drivers/spawn.ts';
-import { loadPreset } from './preset.ts';
-import { cleanupWorktree, createWorktree, resolveMemberTargetDir } from './worktree.ts';
+import { readRoleDefaults, resolveMemberAgent } from './defaults.ts';
+import { loadPreset, memberIdPattern } from './preset.ts';
+import { cleanupWorktree, createWorktree, resolveMemberTargetDir, snapshotWorktreeState } from './worktree.ts';
 
 export { SwarmHaltedError } from '../db/board.ts';
 
-export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string, presetPath?: string | URL) {
-  const preset = loadPreset(presetPath);
+export type DynamicMemberSpec = {
+  member_id: string; role: 'worker' | 'verifier'; driver?: DriverName;
+  model?: string | null; effort?: EffortLevel | null; mode?: DriverMode;
+};
+export type DynamicInitOptions = { dynamic?: boolean; members?: DynamicMemberSpec[]; defaultsPath?: string };
+
+export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string,
+                                presetOrOptions?: string | URL | DynamicInitOptions) {
+  let presetName: string;
+  let initialMembers: Array<{
+    member_id: string; role: 'coordinator' | 'worker' | 'verifier';
+    driver: DriverName; model: string | null; effort: EffortLevel | null; mode: DriverMode;
+  }>;
+  if (presetOrOptions && typeof presetOrOptions === 'object' && !(presetOrOptions instanceof URL)) {
+    const { defaults } = readRoleDefaults(presetOrOptions.defaultsPath);
+    presetName = 'dynamic';
+    initialMembers = [{ member_id: 'coordinator', role: 'coordinator', ...defaults.coordinator, mode: 'readonly' }];
+    const seen = new Set(['coordinator']);
+    let workerIndex = 0;
+    for (const m of presetOrOptions.members ?? []) {
+      if (!memberIdPattern.test(m.member_id) || seen.has(m.member_id)) {
+        throw new BoardError('INVALID_ARGUMENT', `Invalid or duplicate member_id: ${m.member_id}`);
+      }
+      seen.add(m.member_id);
+      const agent = resolveMemberAgent(defaults, m, m.role === 'worker' ? workerIndex++ : 0);
+      const mode: DriverMode = m.role === 'verifier'
+        ? (m.mode === 'verify' ? 'verify' : 'readonly')
+        : (m.mode ?? 'write');
+      initialMembers.push({ member_id: m.member_id, role: m.role, ...agent, mode });
+    }
+  } else {
+    const preset = loadPreset(presetOrOptions);
+    presetName = preset.name;
+    initialMembers = preset.members.map(m => ({
+      member_id: m.member_id, role: m.role, driver: m.driver,
+      model: m.model ?? null, effort: m.effort ?? null, mode: m.mode,
+    }));
+  }
   const root = realpathSync(repoRoot);
   const { rawStdout } = await spawnCli('git', ['-C', root, 'rev-parse', 'HEAD'], root);
   const swarmId = randomUUID();
   immediate(db, () => {
     db.prepare('INSERT INTO swarms (id, goal, preset_name, repo_root, base_commit) VALUES (?, ?, ?, ?, ?)')
-      .run(swarmId, goal, preset.name, root, rawStdout.trim());
+      .run(swarmId, goal, presetName, root, rawStdout.trim());
     const add = db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, model, effort, mode)
       VALUES (?, ?, ?, ?, ?, ?, ?)`);
-    for (const m of preset.members) {
-      add.run(swarmId, m.member_id, m.role, m.driver, m.model ?? null, m.effort ?? null, m.mode);
+    for (const m of initialMembers) {
+      add.run(swarmId, m.member_id, m.role, m.driver, m.model, m.effort, m.mode);
     }
   });
   return swarmId;
@@ -34,15 +73,46 @@ type Options = {
   keepWorktree?: boolean;
 };
 
+export type DispatchOptions = Options & {
+  readonly?: boolean;
+  resume?: boolean;
+  targetMemberId?: string;
+  wakeMentions?: boolean;
+  maxMentionHops?: number;
+  _mentionHop?: number;
+};
+
 function requireSession(session: string | null, id: string) {
   if (!session?.trim()) throw new BoardError('NO_SESSION', `No session to resume for ${id}`);
   return session;
 }
 
+function hasValidPreAuditApproval(db: DatabaseSync, swarmId: string) {
+  const row = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
+    FROM audit_verdicts WHERE swarm_id = ? AND stage = 'PRE_AUDIT'
+      AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
+    ORDER BY id DESC LIMIT 1`).get(swarmId);
+  return Number(row?.approval_id ?? 0) > 0;
+}
+
+function createActivityWriter(runtimeDir: string, swarmId: string) {
+  let lastWrite = 0;
+  let lastText = '';
+  clearMemberActivity(runtimeDir);
+  return (activity: LiveActivity) => {
+    const t = Date.now();
+    if (activity.text === lastText && t - lastWrite < 1500) return;
+    if (activity.kind === 'thinking' && t - lastWrite < 250) return;
+    lastWrite = t;
+    lastText = activity.text;
+    writeMemberActivity(runtimeDir, swarmId, activity);
+  };
+}
+
 export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId: string, prompt: string,
-                                     opts: Options & { readonly?: boolean; resume?: boolean } = {}) {
+                                     opts: DispatchOptions = {}): Promise<AgentRunResult> {
   const ids = [swarmId, memberId] as const;
-  const { swarm, member, resumeSessionId } = immediate(db, () => {
+  const { swarm, member, resumeSessionId, targetWorktreePath, lastEventId } = immediate(db, () => {
     const swarm = requireActive(db, swarmId);
     const member = getMember(db, ...ids);
     // runtime/<member_id> is shared by swarms in one repo. Never overwrite a live MCP binding.
@@ -50,15 +120,22 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       throw new BoardError('MEMBER_BUSY', `${memberId} is working`);
     }
     const resumeSessionId = opts.resume ? requireSession(member.session_id, memberId) : undefined;
+    let targetWorktreePath: string | null = null;
+    if (opts.targetMemberId) {
+      const target = getMember(db, swarmId, opts.targetMemberId);
+      if (!target.worktree_path) throw new BoardError('NO_WORKTREE', `Target member ${opts.targetMemberId} has no bound worktree`);
+      targetWorktreePath = target.worktree_path;
+    }
+    const lastEventId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM board_events WHERE swarm_id = ?').get(swarmId)?.n ?? 0);
     db.prepare(`UPDATE members SET status = 'working', updated_at = ${now} WHERE swarm_id = ? AND member_id = ?`)
       .run(...ids);
-    return { swarm, member, resumeSessionId };
+    return { swarm, member, resumeSessionId, targetWorktreePath, lastEventId };
   });
   const repoRoot = swarm.repo_root;
-  const mode = opts.readonly ? 'readonly' : member.mode;
+  const mode: DriverMode = opts.readonly ? (member.mode === 'verify' ? 'verify' : 'readonly') : member.mode;
   let keepWorktree = Boolean(opts.keepWorktree);
   let worktreeBound = Boolean(member.worktree_path);
-  let result;
+  let result: AgentRunResult | undefined;
   let runError: unknown;
   let cleanupError: unknown;
   try {
@@ -72,27 +149,45 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       worktreeBound = true;
       keepWorktree = Boolean(opts.keepWorktree);
     }
-    const targetDir = resolveMemberTargetDir({ ...member, mode }, repoRoot);
+    const targetDir = resolveMemberTargetDir({ ...member, mode }, repoRoot, targetWorktreePath);
+    const verifyBefore = mode === 'verify' ? await snapshotWorktreeState(targetDir) : null;
     const driver = getDriver(member.driver);
+    const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', memberId);
+    const onActivity = createActivityWriter(runtimeDir, swarmId);
     // A verdict may have halted the swarm while Git was running. Serialize launch with that verdict.
     const { pending } = immediate(db, () => {
       requireActive(db, swarmId);
       const pending = driver.run({
         prompt, mode, targetDir, model: member.model, effort: member.effort, resumeSessionId, timeoutMs: opts.timeoutMs,
+        onActivity,
         mcp: {
           serverScriptPath: fileURLToPath(new URL('../mcp/server.ts', import.meta.url)),
           dbPath: join(repoRoot, '.x-swarm', 'board.db'), swarmId, memberId, repoRoot,
-          runtimeDir: join(repoRoot, '.x-swarm', 'runtime', memberId),
+          runtimeDir,
         },
       });
       return { pending };
     });
     result = await pending;
-    return result;
+    if (verifyBefore !== null) {
+      const verifyAfter = await snapshotWorktreeState(targetDir);
+      if (verifyAfter !== verifyBefore) {
+        result.workspaceModified = true;
+        try {
+          immediate(db, () => {
+            appendEvent({ db, swarmId, callerId: memberId }, 'message', {
+              content: `[verify-guard] 警告：验证器 ${memberId} 在 ${targetDir} 运行测试期间产生了工作区变更，请检查并保持工作区干净。`,
+              metadata: { action: 'verify_workspace_modified', targetDir, targetMemberId: opts.targetMemberId ?? null },
+            }, { stage: 'FINAL_AUDIT' });
+          });
+        } catch { /* Non-fatal warning log. */ }
+      }
+    }
   } catch (error) {
     runError = error;
     throw error;
   } finally {
+    clearMemberActivity(join(repoRoot, '.x-swarm', 'runtime', memberId));
     try {
       if (mode === 'write' && !keepWorktree && member.worktree_path && member.branch_name) {
         await cleanupWorktree(repoRoot, member.worktree_path, member.branch_name);
@@ -115,6 +210,159 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     const errors = [runError, cleanupError, statusError].filter(error => error != null);
     if (errors.length > 1) throw new AggregateError(errors, `Dispatch finalization failed: ${memberId}`);
     if (runError == null && errors.length) throw errors[0];
+  }
+
+  const hop = opts._mentionHop ?? 0;
+  const maxHops = Math.min(4, Math.max(0, opts.maxMentionHops ?? 2));
+  if (opts.wakeMentions && hop < maxHops && getSwarm(db, swarmId).status === 'ACTIVE') {
+    const posted = db.prepare(`SELECT id FROM board_events
+      WHERE swarm_id = ? AND id > ? AND sender_id = ? AND event_type = 'message' ORDER BY id ASC`)
+      .all(swarmId, lastEventId, memberId);
+    for (const row of posted) {
+      if (getSwarm(db, swarmId).status !== 'ACTIVE') break;
+      await wakeMentionedMembers(db, swarmId, Number(row.id), {
+        timeoutMs: opts.timeoutMs,
+        keepWorktree: opts.keepWorktree ?? true,
+        wakeMentions: true,
+        maxMentionHops: maxHops,
+        _mentionHop: hop + 1,
+      });
+    }
+  }
+  return result!;
+}
+
+export async function wakeMentionedMembers(
+  db: DatabaseSync,
+  swarmId: string,
+  eventId: number,
+  opts: Options & {
+    includeCoordinator?: boolean;
+    wakeMentions?: boolean;
+    maxMentionHops?: number;
+    _mentionHop?: number;
+  } = {},
+): Promise<Array<{ member_id: string; resumed: boolean; result: AgentRunResult }>> {
+  const swarm = requireActive(db, swarmId);
+  const ev = db.prepare(`SELECT id, sender_id, target_id, stage, round, payload_json
+    FROM board_events WHERE swarm_id = ? AND id = ? AND event_type = 'message'`).get(swarmId, eventId);
+  if (!ev) return [];
+  let payload: { content?: string; mentions?: unknown } = {};
+  try { payload = JSON.parse(String(ev.payload_json)); } catch { return []; }
+  const content = typeof payload.content === 'string' ? payload.content : '';
+  const memberIds = listMemberIds(db, swarmId);
+  const explicit = Array.isArray(payload.mentions)
+    ? payload.mentions.filter((x): x is string => typeof x === 'string')
+    : [];
+  const targets = Array.from(new Set([
+    ...explicit,
+    ...extractMentions(content, memberIds, String(ev.sender_id), ev.target_id ? String(ev.target_id) : null),
+  ])).filter(id => id !== String(ev.sender_id) && memberIds.includes(id));
+
+  if (!targets.length) return [];
+  const preApproved = hasValidPreAuditApproval(db, swarmId);
+  const wakeable = targets.filter(id => {
+    const m = getMember(db, swarmId, id);
+    if (m.status === 'working') return false;
+    if (m.role === 'coordinator' && !opts.includeCoordinator) return false;
+    return true;
+  });
+  if (!wakeable.length) return [];
+
+  const prompt = `【消息板 @mention 唤醒 · event #${eventId} · ${ev.stage} R${ev.round}】\n`
+    + `发送者：${ev.sender_id}\n内容：\n${content}\n\n`
+    + `请先调用 x_swarm board_read 读取最新上下文，并按自身角色职责在消息板回应。`;
+
+  return finishAll(wakeable.map(async id => {
+    const m = getMember(db, swarmId, id);
+    const hasSession = Boolean(m.session_id?.trim());
+    if (m.role === 'coordinator') {
+      const result = await dispatchCoordinator(db, swarmId, prompt, {
+        resume: hasSession,
+        timeoutMs: opts.timeoutMs,
+      });
+      return { member_id: id, resumed: hasSession, result };
+    }
+    const forceReadonly = m.mode === 'write' && !preApproved;
+    const result = await dispatchMember(db, swarmId, id, prompt, {
+      timeoutMs: opts.timeoutMs,
+      keepWorktree: opts.keepWorktree ?? true,
+      readonly: forceReadonly,
+      resume: hasSession,
+      wakeMentions: opts.wakeMentions,
+      maxMentionHops: opts.maxMentionHops,
+      _mentionHop: opts._mentionHop,
+    });
+    return { member_id: id, resumed: hasSession, result };
+  }));
+}
+
+export async function dispatchCoordinator(
+  db: DatabaseSync,
+  swarmId: string,
+  prompt: string,
+  opts: { timeoutMs?: number; resume?: boolean; mode?: DriverMode } = {},
+): Promise<AgentRunResult> {
+  const ids = [swarmId, 'coordinator'] as const;
+  const { swarm, member, resumeSessionId } = immediate(db, () => {
+    const swarm = requireActive(db, swarmId);
+    const member = getMember(db, ...ids);
+    if (member.role !== 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Mismatched coordinator role');
+    if (db.prepare("SELECT 1 FROM members WHERE member_id = 'coordinator' AND status = 'working'").get()) {
+      throw new BoardError('MEMBER_BUSY', 'coordinator is working');
+    }
+    const resumeSessionId = opts.resume ? requireSession(member.session_id, 'coordinator') : undefined;
+    db.prepare(`UPDATE members SET status = 'working', updated_at = ${now} WHERE swarm_id = ? AND member_id = ?`)
+      .run(...ids);
+    return { swarm, member, resumeSessionId };
+  });
+  const repoRoot = swarm.repo_root;
+  // Default coordinator execution mode is 'verify': read repo + run git merge/test commands + full coordinator MCP, no direct business file edits.
+  const mode: DriverMode = opts.mode ?? 'verify';
+  let result: AgentRunResult | undefined;
+  let runError: unknown;
+  try {
+    const driver = getDriver(member.driver);
+    const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', 'coordinator');
+    const onActivity = createActivityWriter(runtimeDir, swarmId);
+    const { pending } = immediate(db, () => {
+      requireActive(db, swarmId);
+      const pending = driver.run({
+        prompt,
+        mode,
+        targetDir: repoRoot,
+        model: member.model,
+        effort: member.effort,
+        resumeSessionId,
+        timeoutMs: opts.timeoutMs,
+        onActivity,
+        mcp: {
+          serverScriptPath: fileURLToPath(new URL('../mcp/server.ts', import.meta.url)),
+          dbPath: join(repoRoot, '.x-swarm', 'board.db'),
+          swarmId,
+          memberId: 'coordinator',
+          repoRoot,
+          runtimeDir,
+          coordinator: true,
+        },
+      });
+      return { pending };
+    });
+    result = await pending;
+    return result;
+  } catch (error) {
+    runError = error;
+    throw error;
+  } finally {
+    clearMemberActivity(join(repoRoot, '.x-swarm', 'runtime', 'coordinator'));
+    const status = result ? 'waiting' : 'error';
+    try {
+      db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
+        WHERE swarm_id = ? AND member_id = ?`).run(status, result?.sessionId ?? null, ...ids);
+    } catch (statusError) {
+      if (runError) throw new AggregateError([runError, statusError], 'Coordinator finalization failed');
+      throw statusError;
+    }
   }
 }
 

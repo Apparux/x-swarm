@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -9,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { initRepo } from '../scripts/smoke-test.ts';
 import { appendEvent, getMember, immediate, openBoardDb } from '../src/db/board.ts';
+import { clearMemberActivity, writeMemberActivity } from '../src/drivers/activity.ts';
 import { initSwarm } from '../src/orchestrator/runner.ts';
 import { createSidecarServer } from '../src/sidecar/server.ts';
 
@@ -30,7 +32,7 @@ test('loopback only, browser assets, CSP, no HTML sinks, empty routes and invali
   const { server, url } = await serve(t, root);
   const address = server.address();
   assert.ok(address && typeof address !== 'string' && address.address === '127.0.0.1');
-  for (const path of ['/', '/preload.js', '/app.js', '/graph.js', '/styles.css']) {
+  for (const path of ['/', '/preload.js', '/bees.js', '/app.js', '/graph.js', '/styles.css']) {
     const res = await fetch(url + path);
     assert.equal(res.status, 200);
     const type = path === '/' ? 'html' : path.endsWith('.js') ? 'javascript' : 'css';
@@ -39,7 +41,22 @@ test('loopback only, browser assets, CSP, no HTML sinks, empty routes and invali
     assert.equal(res.headers.get('cache-control'), 'no-store');
     assert.equal(res.headers.get('access-control-allow-origin'), null);
     const text = await res.text();
-    if (path === '/') assert.match(text, /Content-Security-Policy.*script-src 'self'.*object-src 'none'/);
+    if (path === '/') {
+      assert.match(text, /Content-Security-Policy.*script-src 'self'.*object-src 'none'/);
+      assert.match(text, /id="empty-desc"/);
+      assert.doesNotMatch(text, /id="live"[^>]*>Offline</);
+      assert.doesNotMatch(text, /type="module"/);
+      assert.match(text, /<script src="\/graph\.js"><\/script>\s*<script src="\/app\.js"><\/script>/);
+    }
+    if (path === '/styles.css') {
+      assert.match(text, /var\(--muted-foreground\b/);
+      assert.doesNotMatch(text, /(?:^|[\s;{])--(muted|accent)\s*:/);
+    }
+    if (path === '/graph.js') {
+      assert.doesNotMatch(text, /var\(--muted\)/);
+      assert.doesNotMatch(text, /^\s*export\b/m);
+    }
+    if (path === '/app.js') assert.doesNotMatch(text, /^\s*import\b/m);
     if (path !== '/preload.js') assert.doesNotMatch(text, /innerHTML|outerHTML|insertAdjacentHTML/);
   }
   for (const route of ['', '/messages', '/raw']) {
@@ -51,6 +68,38 @@ test('loopback only, browser assets, CSP, no HTML sinks, empty routes and invali
   assert.equal((await fetch(url + '/api/swarm/messages?limit=501')).status, 400);
   assert.equal((await fetch(url + '/api/swarm/events', { headers: { Origin: 'https://foreign.invalid' } })).status, 403);
   assert.ok(!existsSync(join(root, '.x-swarm')));
+});
+
+function rawRequest(port: number, method: string, path: string, headers: Record<string, string>, body?: string) {
+  return new Promise<number>((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode ?? 0));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test('accepts loopback gateway Host/X-Forwarded-Host while rejecting non-loopback or unproxied cross-port origins', async t => {
+  const { root } = workspace(t);
+  const { server } = await serve(t, root);
+  const { port } = server.address() as { port: number };
+  const gw = port === 59999 ? 59998 : 59999;
+  const payload = JSON.stringify({ repo_root: root, member_id: 'worker_a', driver: 'agy' });
+  assert.equal(await rawRequest(port, 'GET', '/api/swarm', { Host: `127.0.0.1:${gw}` }), 200);
+  assert.equal(await rawRequest(port, 'POST', '/api/swarm/member', {
+    ...token, Host: `LOCALHOST:${gw}`, Origin: `http://localhost:${gw}`,
+  }, payload), 404);
+  assert.equal(await rawRequest(port, 'POST', '/api/swarm/member', {
+    ...token, Host: `127.0.0.1:${port}`, 'X-Forwarded-Host': `127.0.0.1:${gw}`, Origin: `http://127.0.0.1:${gw}`,
+  }, payload), 404);
+  assert.equal(await rawRequest(port, 'GET', '/api/swarm', { Host: `evil.invalid:${port}` }), 403);
+  assert.equal(await rawRequest(port, 'GET', '/api/swarm', { Host: '127.0.0.1:99999' }), 403);
+  assert.equal(await rawRequest(port, 'POST', '/api/swarm/member', {
+    ...token, Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${gw}`,
+  }, payload), 403);
 });
 
 test('multiple workspaces, pagination, capped Raw, same-origin/token checks and HTTP switch status codes', async t => {
@@ -86,6 +135,13 @@ test('multiple workspaces, pagination, capped Raw, same-origin/token checks and 
   }
   assert.equal((await post('{')).status, 400);
   assert.equal((await post({ ...input, effort: 'bad' })).status, 400);
+  assert.equal((await post({ ...input, driver: 'claude', effort: 'none' })).status, 400);
+  assert.equal((await post({ ...input, driver: 'codex', effort: 'none' })).status, 400);
+  assert.equal((await post({ ...input, driver: 'codex', effort: 'ultra' })).status, 200);
+  assert.equal(getMember(db, swarmId, 'worker_a').effort, 'ultra');
+  // Cross-vendor switch without explicit effort clears previous driver's incompatible effort.
+  assert.equal((await post({ ...input, driver: 'claude', effort: undefined })).status, 200);
+  assert.equal(getMember(db, swarmId, 'worker_a').effort, null);
   assert.equal((await post({ ...input, member_id: 'unknown' })).status, 404);
   assert.equal((await post({ ...input, swarm_id: 'unknown' })).status, 404);
   assert.equal((await post('中'.repeat(3000))).status, 413);
@@ -97,6 +153,66 @@ test('multiple workspaces, pagination, capped Raw, same-origin/token checks and 
     db.prepare('UPDATE swarms SET status=?').run(status);
     assert.equal((await post(input)).status, 409);
   }
+});
+
+test('defaults GET/POST and dynamic member add/remove rotate worker_pool and broadcast SSE updates', { timeout: 6000 }, async t => {
+  const { root, open } = workspace(t);
+  const prevEnv = process.env.X_SWARM_DEFAULTS_PATH;
+  const defaultsPath = join(root, 'custom-defaults.json');
+  process.env.X_SWARM_DEFAULTS_PATH = defaultsPath;
+  t.after(() => { if (prevEnv === undefined) delete process.env.X_SWARM_DEFAULTS_PATH; else process.env.X_SWARM_DEFAULTS_PATH = prevEnv; });
+  await initRepo(root);
+  const db = open();
+  const swarmId = await initSwarm(db, root, 'dynamic-http', { dynamic: true });
+  const { url } = await serve(t, root);
+  const initial = await (await fetch(url + '/api/swarm/defaults')).json();
+  assert.equal(initial.source, 'builtin');
+  assert.equal((await fetch(url + '/api/swarm/defaults', { method: 'POST', body: '{}' })).status, 401);
+  const custom = {
+    coordinator: { driver: 'agy', model: 'gemini-4-neon-xhigh', effort: null },
+    worker_pool: [
+      { driver: 'claude', model: 'opus', effort: 'high' },
+      { driver: 'agy', model: 'gemini-4-neon-high', effort: null },
+    ],
+    verifier: { driver: 'codex', model: 'gpt-6.1-sol', effort: 'high' },
+  };
+  const saved = await fetch(url + '/api/swarm/defaults', { method: 'POST', headers: token, body: JSON.stringify(custom) });
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).source, 'file');
+  // Cross-vendor invalid effort in defaults returns 400 with descriptive message.
+  const badDefaults = await fetch(url + '/api/swarm/defaults', {
+    method: 'POST', headers: token,
+    body: JSON.stringify({ ...custom, verifier: { driver: 'claude', model: 'opus', effort: 'none' } }),
+  });
+  assert.equal(badDefaults.status, 400);
+  assert.match((await badDefaults.json()).message, /claude does not support effort/);
+  // Catalog GET and authenticated POST refresh.
+  const catRes = await fetch(url + '/api/swarm/catalog');
+  assert.equal(catRes.status, 200);
+  const cat = await catRes.json();
+  assert.ok(cat.drivers.agy && cat.drivers.claude && cat.drivers.codex);
+  assert.equal((await fetch(url + '/api/swarm/catalog/refresh', { method: 'POST', body: '{}' })).status, 401);
+  const client = await stream(url);
+  assert.equal((await client.next('snapshot')).members.length, 1);
+  const addApi = await fetch(url + '/api/swarm/member/add', { method: 'POST', headers: token,
+    body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'api', role: 'worker' }) });
+  assert.equal(addApi.status, 200);
+  assert.equal((await addApi.json()).driver, 'claude');
+  assert.equal((await client.next('update')).swarm.members.length, 2);
+  const addUi = await fetch(url + '/api/swarm/member/add', { method: 'POST', headers: token,
+    body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'ui', role: 'worker' }) });
+  assert.equal(addUi.status, 200);
+  assert.equal((await addUi.json()).driver, 'agy');
+  assert.equal((await client.next('update')).swarm.members.length, 3);
+  assert.equal((await fetch(url + '/api/swarm/member/add', { method: 'POST', headers: token,
+    body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'api', role: 'worker' }) })).status, 409);
+  assert.equal((await fetch(url + '/api/swarm/member/remove', { method: 'POST', headers: token,
+    body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'coordinator' }) })).status, 403);
+  const rmUi = await fetch(url + '/api/swarm/member/remove', { method: 'POST', headers: token,
+    body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'ui' }) });
+  assert.equal(rmUi.status, 200);
+  assert.equal((await client.next('update')).swarm.members.length, 2);
+  await client.cancel();
 });
 
 test('member POST rejects an unbound or missing coordinator without changing the board', async t => {
@@ -167,6 +283,16 @@ test('SSE sees workspace creation, live WAL and plan within two seconds, then br
   assert.equal((await update('member_switched', 500)).counts.events, 2);
   assert.equal((await second.next('update')).reason, 'member_switched');
   assert.equal(getMember(db, swarmId, 'worker_a').driver, 'agy');
+  // Live activity.json changes trigger SSE updates and surface on working members without breaking plan_change
+  db.prepare("UPDATE members SET status='working' WHERE swarm_id=? AND member_id='worker_a'").run(swarmId);
+  await update('db_change');
+  await second.next('update');
+  const rtDir = join(root, '.x-swarm/runtime/worker_a');
+  writeMemberActivity(rtDir, swarmId, { text: 'Running node --test', kind: 'tool', updated_at: new Date().toISOString() });
+  const withAct = await update('db_change');
+  await second.next('update');
+  assert.equal(withAct.members.find((m: any) => m.member_id === 'worker_a')?.activity?.text, 'Running node --test');
+  clearMemberActivity(rtDir);
   await Promise.all([client.cancel(), second.cancel()]);
   for (let i = 0; i < 50 && hub.connections; i++) await delay(10);
   assert.equal(hub.connections, 0);

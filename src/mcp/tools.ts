@@ -1,10 +1,10 @@
 import { z } from 'zod';
 import {
-  appendEvent, BoardError, castVerdict, getMember, getSwarm, immediate, readBoard,
+  appendEvent, BoardError, castVerdict, extractMentions, getMember, getSwarm, immediate, listMemberIds, readBoard,
   requireActive, reveal, switchMember, type ToolContext,
 } from '../db/board.ts';
 import type { X_SWARM_TOOLS } from '../drivers/types.ts';
-import { driverSchema, effortSchema } from '../orchestrator/preset.ts';
+import { driverSchema, effortSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 import { getWorktreeDiff } from '../orchestrator/worktree.ts';
 
 export type { ToolContext };
@@ -37,7 +37,7 @@ export const schemas = {
   get_worktree_diff: z.object({ member_id: nonempty, max_bytes: z.int().min(1024).max(262144).default(65536) }),
   switch_member: z.object({
     member_id: nonempty, driver: driverSchema, model: z.string().nullish(), effort: effortSchema.nullish(),
-  }),
+  }).superRefine(refineDriverEffort),
 } satisfies Record<ToolName, z.ZodObject>;
 
 export async function callTool(ctx: ToolContext, name: string, args: unknown) {
@@ -63,8 +63,10 @@ export async function callTool(ctx: ToolContext, name: string, args: unknown) {
     switch (name) {
       case 'board_post': {
         const { content, metadata, target_id, stage, round } = schemas.board_post.parse(args);
-        const event = appendEvent(ctx, 'message', { content, metadata }, { target_id, stage, round });
-        return { ...event, swarm_id: swarmId, sender_id: callerId, target_id: target_id ?? null, stage, round };
+        const mentions = extractMentions(content, listMemberIds(db, swarmId), callerId, target_id);
+        const payload = mentions.length ? { content, metadata, mentions } : { content, metadata };
+        const event = appendEvent(ctx, 'message', payload, { target_id: target_id ?? (mentions.length === 1 ? mentions[0] : undefined), stage, round });
+        return { ...event, swarm_id: swarmId, sender_id: callerId, target_id: target_id ?? (mentions.length === 1 ? mentions[0] : null), mentions, stage, round };
       }
       case 'blind_submit': {
         const { content, metadata, blind_group, stage, round } = schemas.blind_submit.parse(args);

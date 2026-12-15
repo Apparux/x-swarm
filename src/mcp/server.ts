@@ -6,10 +6,9 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { BoardError, getMember, getSwarm, immediate, now, openBoardDb, requireActive, type ToolContext } from '../db/board.ts';
+import { addMember, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
 import { X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
-import { loadPreset, memberIdPattern } from '../orchestrator/preset.ts';
-import { dispatchBlindRound, dispatchMember, initSwarm, resumeWithUserFeedback } from '../orchestrator/runner.ts';
+import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 import { callTool, schemas } from './tools.ts';
 
 function bindMember() {
@@ -27,13 +26,36 @@ const server = new Server({ name: 'x_swarm', version: '1.0.0' }, { capabilities:
 const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo_root/.x-swarm/board.db 已有 ACTIVE Swarm 时调用；严禁普通对话自行 swarm_init 或拉起外部 CLI 消耗配额。';
 const text = z.string().trim().min(1);
 const location = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required'), swarm_id: text.optional() });
+const dynamicMember = z.object({
+  member_id: text.regex(memberIdPattern),
+  role: z.enum(['worker', 'verifier']),
+  driver: driverSchema.optional(),
+  model: z.string().nullish(),
+  effort: effortSchema.nullish(),
+  mode: modeSchema.optional(),
+}).superRefine(refineDriverEffort);
 const control = {
-  swarm_init: z.object({ goal: text, preset_path: text.default('presets/default-ultra.yaml') }),
+  swarm_init: z.object({
+    goal: text,
+    preset_path: text.optional(),
+    dynamic: z.boolean().optional(),
+    members: z.array(dynamicMember).optional(),
+  }),
   swarm_status: z.object({}),
-  swarm_dispatch: z.object({ member_id: text, prompt: text, readonly: z.boolean().optional(),
-    resume: z.boolean().optional(), keepWorktree: z.literal(true).default(true) }),
+  add_member: dynamicMember,
+  remove_member: z.object({ member_id: text }),
+  swarm_dispatch: z.object({
+    member_id: text,
+    prompt: text,
+    readonly: z.boolean().optional(),
+    resume: z.boolean().optional(),
+    target_member_id: text.optional(),
+    wake_mentions: z.boolean().optional(),
+    keepWorktree: z.literal(true).default(true),
+  }),
   swarm_blind_round: z.object({ blind_group: text, prompts: z.record(z.string().regex(memberIdPattern), text) }),
   swarm_resume_feedback: z.object({ member_ids: z.array(text).min(1), summary: text, user_verbatim: z.string().min(1) }),
+  swarm_wake_mentions: z.object({ event_id: z.int().min(1), wake_mentions: z.boolean().optional() }),
   swarm_finish: z.object({}),
 };
 const descriptions = {
@@ -44,24 +66,29 @@ const descriptions = {
   cast_verdict: 'Verifier or coordinator: record a review verdict with a reason.',
   get_worktree_diff: 'Inspect one member’s diff and untracked paths relative to the swarm base.',
   switch_member: 'Coordinator: change an idle member’s driver or settings.',
-  swarm_init: 'Create a swarm using a plugin-relative or absolute preset path.',
+  swarm_init: 'Create a swarm dynamically (dynamic=true / members=[...]) using role defaults, or from a preset / roster.yaml path.',
   swarm_status: 'Inspect swarm and members. Omit swarm_id to select the latest swarm.',
-  swarm_dispatch: 'Dispatch one member. Keep write worktrees for review and integration.',
+  add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode), inheriting configured role defaults when omitted.',
+  remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
+  swarm_dispatch: 'Dispatch one member. Supports target_member_id for verifiers to inspect/test a worker worktree, and wake_mentions to auto-resume @mentioned members.',
   swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID. Reveal separately.',
   swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback.',
+  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically.',
   swarm_finish: 'After both approvals, verify integration, remove clean worktrees and mark COMPLETED.',
 };
 const all = { ...schemas, ...control,
   cast_verdict: member ? schemas.cast_verdict : schemas.cast_verdict.extend({ finding_ref: text }),
 };
 const names = member ? X_SWARM_TOOLS : Object.keys(all) as (keyof typeof all)[];
-server.setRequestHandler(ListToolsRequestSchema, () => ({
-  tools: names.map(name => {
+let cachedTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> | null = null;
+server.setRequestHandler(ListToolsRequestSchema, () => {
+  cachedTools ??= names.map(name => {
     const input = member ? all[name] : all[name].extend(location.shape);
     return { name, description: (member ? '' : guard) + descriptions[name],
       inputSchema: { ...z.toJSONSchema(input, { target: 'draft-7', io: 'input' }), type: 'object' as const } };
-  }),
-}));
+  });
+  return { tools: cachedTools };
+});
 
 function requireApproval({ db, swarmId }: ToolContext, stage: string, after = 0) {
   const row = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
@@ -136,7 +163,8 @@ function finish(ctx: ToolContext) {
   return { swarm_id: swarmId, status: 'COMPLETED' };
 }
 
-const resultText = ({ driver, text, durationMs }: AgentRunResult) => ({ driver, text, durationMs });
+const resultText = ({ driver, text, durationMs, workspaceModified }: AgentRunResult) =>
+  workspaceModified ? { driver, text, durationMs, workspace_modified: true } : { driver, text, durationMs };
 async function coordinate(name: string, args: unknown) {
   if (!Object.hasOwn(all, name)) throw new BoardError('UNKNOWN_TOOL', `Unknown tool: ${name}`);
   const { repo_root, swarm_id } = location.parse(args);
@@ -150,8 +178,14 @@ async function coordinate(name: string, args: unknown) {
     if (name === 'swarm_init') {
       const existing = db.prepare(`SELECT id FROM swarms WHERE status = 'ACTIVE' ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
       if (existing) throw new BoardError('SWARM_ALREADY_ACTIVE', '请先续办或完结现有 Swarm', { swarm_id: existing.id });
-      const { goal, preset_path } = control.swarm_init.parse(args);
-      const preset = resolve(fileURLToPath(new URL('../../', import.meta.url)), preset_path);
+      const { goal, preset_path, dynamic, members } = control.swarm_init.parse(args);
+      const { initSwarm } = await import('../orchestrator/runner.ts');
+      if (dynamic || members !== undefined) {
+        return { swarm_id: await initSwarm(db, root, goal, { dynamic: true, members }), status: 'ACTIVE' };
+      }
+      const { resolveRosterPath } = await import('../orchestrator/coordinator.ts');
+      const discovered = resolveRosterPath(root, preset_path);
+      const preset = discovered ?? resolve(fileURLToPath(new URL('../../', import.meta.url)), 'presets/default-ultra.yaml');
       if (!loadPreset(preset).members.some(m => m.member_id === 'coordinator' && m.role === 'coordinator')) {
         throw new BoardError('INVALID_ARGUMENT', 'Preset must bind coordinator to the coordinator role');
       }
@@ -170,6 +204,23 @@ async function coordinate(name: string, args: unknown) {
       return { ...swarm, swarm_id: swarmId, members };
     }
     if (name === 'swarm_finish') return finish(ctx);
+    if (name === 'add_member') {
+      const spec = control.add_member.parse(args);
+      const { readRoleDefaults, resolveMemberAgent } = await import('../orchestrator/defaults.ts');
+      return immediate(db, () => {
+        requireActive(db, swarmId);
+        const workerCount = Number(db.prepare("SELECT count(*) n FROM members WHERE swarm_id = ? AND role = 'worker'").get(swarmId)?.n ?? 0);
+        const agent = resolveMemberAgent(readRoleDefaults().defaults, spec, workerCount);
+        return addMember(ctx, { member_id: spec.member_id, role: spec.role, mode: spec.mode, ...agent });
+      });
+    }
+    if (name === 'remove_member') {
+      const { member_id } = control.remove_member.parse(args);
+      return immediate(db, () => {
+        requireActive(db, swarmId);
+        return removeMember(ctx, member_id);
+      });
+    }
     if (name === 'cast_verdict') z.object({ finding_ref: text }).parse(args);
     if (Object.hasOwn(schemas, name)) return await callTool(ctx, name, args);
     requireActive(db, swarmId);
@@ -179,21 +230,34 @@ async function coordinate(name: string, args: unknown) {
       if (!readonly && m.mode === 'write') requireApproval(ctx, 'PRE_AUDIT');
     };
     const opts = { keepWorktree: true };
+    const runner = await import('../orchestrator/runner.ts');
     if (name === 'swarm_dispatch') {
-      const { member_id, prompt, ...options } = control.swarm_dispatch.parse(args);
+      const { member_id, prompt, target_member_id, wake_mentions, ...options } = control.swarm_dispatch.parse(args);
       check(member_id, options.readonly);
-      return resultText(await dispatchMember(db, swarmId, member_id, prompt, options));
+      return resultText(await runner.dispatchMember(db, swarmId, member_id, prompt, {
+        ...options,
+        targetMemberId: target_member_id,
+        wakeMentions: wake_mentions,
+      }));
+    }
+    if (name === 'swarm_wake_mentions') {
+      const { event_id, wake_mentions } = control.swarm_wake_mentions.parse(args);
+      const woken = await runner.wakeMentionedMembers(db, swarmId, event_id, {
+        keepWorktree: true,
+        wakeMentions: wake_mentions,
+      });
+      return { event_id, woken: woken.map(w => ({ member_id: w.member_id, resumed: w.resumed, ...resultText(w.result) })) };
     }
     if (name === 'swarm_blind_round') {
       const { blind_group, prompts } = control.swarm_blind_round.parse(args);
       const ids = Object.keys(prompts);
       if (ids.length < 2) throw new BoardError('INVALID_ARGUMENT', 'Blind round requires at least two members');
       for (const id of ids) check(id, true);
-      return (await dispatchBlindRound(db, swarmId, blind_group, prompts, opts)).map(resultText);
+      return (await runner.dispatchBlindRound(db, swarmId, blind_group, prompts, opts)).map(resultText);
     }
     const { member_ids, summary, user_verbatim } = control.swarm_resume_feedback.parse(args);
     for (const id of member_ids) check(id);
-    return (await resumeWithUserFeedback(db, swarmId, member_ids, summary, user_verbatim, opts)).map(resultText);
+    return (await runner.resumeWithUserFeedback(db, swarmId, member_ids, summary, user_verbatim, opts)).map(resultText);
   } finally { db.close(); }
 }
 

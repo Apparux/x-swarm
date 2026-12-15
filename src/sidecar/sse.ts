@@ -1,7 +1,19 @@
+import { lstatSync, watch as watchFs, type FSWatcher } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readView, type Selection } from './snapshot.ts';
+import { join } from 'node:path';
+import type { Selection } from './snapshot.ts';
 
-type Watch = { clients: Set<ServerResponse>; lastVersion: string; timer: NodeJS.Timeout; heartbeat: NodeJS.Timeout };
+type ReadViewFn = typeof import('./snapshot.ts').readView;
+type Watch = {
+  clients: Set<ServerResponse>;
+  lastVersion: string;
+  timer: NodeJS.Timeout;
+  heartbeat: NodeJS.Timeout;
+  debounce: NodeJS.Timeout | null;
+  watchedDir: string | null;
+  watcher: FSWatcher | null;
+};
+
 const frame = (event: string, value: unknown) => `event: ${event}\ndata: ${JSON.stringify(value)}\n\n`;
 const fingerprint = (s: { repo_root: string | null; reason?: string | null; version?: string }) =>
   JSON.stringify([s.repo_root, s.reason]) + ':' + s.version;
@@ -15,17 +27,69 @@ function send(res: ServerResponse, message: string) {
   else res.write(message);
 }
 
+function closeWatcher(w: Watch) {
+  if (w.debounce) {
+    clearTimeout(w.debounce);
+    w.debounce = null;
+  }
+  if (w.watcher) {
+    try { w.watcher.close(); } catch { /* ignore */ }
+    w.watcher = null;
+    w.watchedDir = null;
+  }
+}
+
 export function createHub() {
   const watches = new Map<string, Watch>();
   let count = 0;
+  let readViewFn: ReadViewFn | null = null;
+
+  function ensureFsWatch(key: string, w: Watch, repoRoot: string | null) {
+    const dir = repoRoot ? join(repoRoot, '.x-swarm') : null;
+    if (!dir) {
+      closeWatcher(w);
+      return;
+    }
+    if (w.watchedDir === dir && w.watcher) return;
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (!info?.isDirectory()) return;
+    closeWatcher(w);
+    const trigger = () => {
+      if (!watches.has(key) || w.debounce) return;
+      w.debounce = setTimeout(() => {
+        w.debounce = null;
+        if (watches.has(key)) refresh(key);
+      }, 45);
+    };
+    try {
+      w.watcher = watchFs(dir, { persistent: false, recursive: process.platform === 'darwin' || process.platform === 'win32' }, trigger);
+      w.watcher.on('error', () => closeWatcher(w));
+      w.watchedDir = dir;
+    } catch {
+      try {
+        w.watcher = watchFs(dir, { persistent: false }, trigger);
+        w.watcher.on('error', () => closeWatcher(w));
+        w.watchedDir = dir;
+      } catch {
+        w.watcher = null;
+        w.watchedDir = null;
+      }
+    }
+  }
 
   function refresh(key: string, writtenRoot?: string) {
-    const w = watches.get(key)!;
+    const w = watches.get(key);
+    if (!w || !readViewFn) return;
+    if (writtenRoot && w.debounce) {
+      clearTimeout(w.debounce);
+      w.debounce = null;
+    }
     try {
       const selection: Selection = JSON.parse(key);
-      const probe = readView(selection, writtenRoot ? 'snapshot' : 'version');
+      const probe = readViewFn(selection, writtenRoot ? 'snapshot' : 'version');
+      ensureFsWatch(key, w, probe.repo_root ?? null);
       if (writtenRoot ? probe.repo_root !== writtenRoot : fingerprint(probe) === w.lastVersion) return;
-      const swarm = writtenRoot ? probe : readView(selection);
+      const swarm = writtenRoot ? probe : readViewFn(selection);
       const next = fingerprint(swarm);
       const reason = writtenRoot ? 'member_switched' : boardVersion(next) === boardVersion(w.lastVersion) ? 'plan_change' : 'db_change';
       const message = frame('update', { reason, swarm });
@@ -37,14 +101,17 @@ export function createHub() {
     }
   }
 
-  function subscribe(req: IncomingMessage, res: ServerResponse, selection: Selection) {
+  function subscribe(req: IncomingMessage, res: ServerResponse, selection: Selection, readView: ReadViewFn) {
+    readViewFn = readView;
     if (count >= 32) return res.writeHead(503).end();
     const key = JSON.stringify(selection), snapshot = readView(selection);
     if (!watches.has(key)) {
       const clients = new Set<ServerResponse>();
       const timer = setInterval(() => refresh(key), 1000);
       const heartbeat = setInterval(() => { for (const client of clients) send(client, ping); }, 20_000);
-      watches.set(key, { clients, lastVersion: fingerprint(snapshot), timer, heartbeat });
+      const w: Watch = { clients, lastVersion: fingerprint(snapshot), timer, heartbeat, debounce: null, watchedDir: null, watcher: null };
+      watches.set(key, w);
+      ensureFsWatch(key, w, snapshot.repo_root ?? null);
     }
     const watch = watches.get(key)!;
     watch.clients.add(res);
@@ -55,6 +122,7 @@ export function createHub() {
       if (!watch.clients.size) {
         clearInterval(watch.timer);
         clearInterval(watch.heartbeat);
+        closeWatcher(watch);
         watches.delete(key);
       }
     }
@@ -73,6 +141,7 @@ export function createHub() {
       for (const watch of watches.values()) {
         clearInterval(watch.timer);
         clearInterval(watch.heartbeat);
+        closeWatcher(watch);
         for (const res of watch.clients) res.end();
         watch.clients.clear();
       }

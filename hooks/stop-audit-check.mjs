@@ -36,8 +36,9 @@ function inspect(path) {
     const finalId = approval.get(swarm.id, 'FINAL_AUDIT')?.approval_id ?? 0;
     const counts = db.prepare(`SELECT
       (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'FINAL_AUDIT') AS final_total,
-      (SELECT COUNT(*) FROM members WHERE swarm_id = ? AND worktree_path IS NOT NULL) AS open_worktrees`)
-      .get(swarm.id, swarm.id);
+      (SELECT COUNT(*) FROM members WHERE swarm_id = ? AND worktree_path IS NOT NULL) AS open_worktrees,
+      (SELECT GROUP_CONCAT(member_id, ' / ') FROM members WHERE swarm_id = ? AND role = 'verifier') AS verifiers`)
+      .get(swarm.id, swarm.id, swarm.id);
     return { swarm, counts: { ...counts, pre_approved: preId > 0, final_approved: preId > 0 && finalId > preId } };
   } finally { db.close(); }
 }
@@ -57,8 +58,9 @@ function stop({ cwd, workspacePaths, terminationReason }) {
   }
 
   const missing = {};
-  if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = '缺主控 PRE_AUDIT APPROVE：派 v1 只读预审，主控逐条 cast_verdict，验证修复后批准';
-  if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺有效预审之后的主控 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 v1 复核真实 Diff 和测试，主控逐条 cast_verdict，闭环后批准`;
+  const verifierLabel = counts.verifiers || '只读 Verifier';
+  if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = `缺主控 PRE_AUDIT APPROVE：派 ${verifierLabel} 只读预审，主控逐条 cast_verdict，验证修复后批准`;
+  if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺有效预审之后的主控 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 ${verifierLabel} 复核真实 Diff 与测试回归，主控逐条 cast_verdict，闭环后批准`;
   if (counts.open_worktrees) missing.OPEN_WORKTREES = `残留 ${counts.open_worktrees} 个 Worktree：确认已提交且合入目标分支，回归通过再 swarm_finish，禁止强删`;
   if (!Object.keys(missing).length) missing.SWARM_NOT_COMPLETED = '审查已通过但仍 ACTIVE：确认合入与回归结果，调用 swarm_finish 标记 COMPLETED';
   const key = `${swarm.id}:${Object.keys(missing).join(',')}`;
