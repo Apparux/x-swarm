@@ -99,6 +99,25 @@ test('multiple workspaces, pagination, capped Raw, same-origin/token checks and 
   }
 });
 
+test('member POST rejects an unbound or missing coordinator without changing the board', async t => {
+  const { root, open } = workspace(t);
+  await initRepo(root);
+  const db = open(), swarmId = await initSwarm(db, root, 'roles', 'presets/default-ultra.yaml');
+  const { url } = await serve(t, root);
+  const before = getMember(db, swarmId, 'worker_a');
+  const body = JSON.stringify({ repo_root: root, member_id: 'worker_a', driver: 'codex' });
+  for (const [sql, status, error] of [
+    ["UPDATE members SET role='worker'", 403, 'FORBIDDEN_ROLE'], ['DELETE FROM members', 404, 'UNKNOWN_MEMBER'],
+  ] as const) {
+    db.exec(`${sql} WHERE member_id='coordinator'`);
+    const response = await fetch(url + '/api/swarm/member', { method: 'POST', headers: token, body });
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).error, error);
+    assert.deepEqual(getMember(db, swarmId, 'worker_a'), before);
+    assert.equal(db.prepare('SELECT count(*) n FROM board_events').get()?.n, 0);
+  }
+});
+
 async function stream(url: string) {
   const res = await fetch(url + '/api/swarm/events');
   assert.equal(res.status, 200);
@@ -184,17 +203,48 @@ test('instance-wide cap rejects stream 33, shutdown releases all watches', async
 
 const helper = '/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper';
 const loader = join(homedir(), '.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js');
+async function launch(t: TestContext, runtime = process.execPath) {
+  const args = runtime === helper ? ['--import=' + pathToFileURL(loader).href] : [];
+  const child = spawn(runtime, [...args, resolve('src/sidecar/server.ts'), '--port', '0'], {
+    cwd: 'sidecars/xswarm_board', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: token['X-Sidecar-Token'] },
+  });
+  const exited = once(child, 'exit');
+  t.after(() => { if (child.exitCode === null && !child.killed) child.kill('SIGTERM'); });
+  const [line] = await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw Error('Startup failed'); })]);
+  const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+/)![0];
+  return { child, exited, url };
+}
+
+test('WAL writer contention returns 503 and never holds SIGTERM for two seconds', { timeout: 8000 }, async t => {
+  const { root, open } = workspace(t);
+  await initRepo(root);
+  const db = open(), swarmId = await initSwarm(db, root, 'busy', 'presets/default-ultra.yaml');
+  const before = getMember(db, swarmId, 'worker_a');
+  const { child, exited, url } = await launch(t);
+  const client = await stream(url);
+  await client.next('snapshot');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const post = fetch(url + '/api/swarm/member', { method: 'POST', headers: token,
+      body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'worker_a', driver: 'agy' }) });
+    await delay(75); // Let the request reach the child's synchronous BEGIN before signalling it.
+    const start = performance.now();
+    child.kill('SIGTERM');
+    const response = await post;
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'DATABASE_BUSY');
+    assert.deepEqual(await exited, [0, null]);
+    assert.ok(performance.now() - start < 2000);
+  } finally { db.exec('ROLLBACK'); }
+  assert.deepEqual(getMember(db, swarmId, 'worker_a'), before);
+  assert.equal(db.prepare('SELECT count(*) n FROM board_events').get()?.n, 0);
+});
+
 for (const runtime of [process.execPath, ...(existsSync(helper) ? [helper] : [])]) {
   const host = runtime === helper;
   test(`${host ? 'Antigravity Helper + preload' : 'Node'} serves from sidecar cwd and exits with an open stream`, { timeout: 8000 }, async t => {
-    const args = host ? ['--import=' + pathToFileURL(loader).href] : [];
-    const child = spawn(runtime, [...args, resolve('src/sidecar/server.ts'), '--port', '0'], {
-      cwd: 'sidecars/xswarm_board', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ANTIGRAVITY_SIDECAR_WEB_PORT: '0' },
-    });
-    const exited = once(child, 'exit');
-    t.after(() => { if (child.exitCode === null && !child.killed) child.kill('SIGTERM'); });
-    const [line] = await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw Error('Startup failed'); })]);
-    const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+/)![0];
+    const { child, exited, url } = await launch(t, runtime);
     const script = await fetch(url + '/preload.js');
     assert.equal(script.status, 200);
     if (host) assert.match(await script.text(), /getWorkspaceUris/);

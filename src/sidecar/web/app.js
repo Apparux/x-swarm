@@ -13,13 +13,17 @@ const small = text => el('small', text);
 const badge = text => styled('span', 'badge', text);
 const dot = m => styled('span', `dot ${m.status}`, m.status);
 const tabs = [...document.querySelectorAll('[role=tab]')];
-const params = new URLSearchParams(location.search), host = window.sidecar;
-let state, board, selected = 0, watch, messageRequest, messageRetry, rawRequest, focusMember;
+const params = new URLSearchParams(window.__ANTIGRAVITY_SIDECAR_SEARCH__ || location.search), host = window.sidecar;
+let state, board, selected = 0, watch, messageRetry, rawRequest, focusMember;
+let messagesGen = 0, messagesLoading = false, messagesDirty = false, messagesForceFull = false;
 
 const html = document.documentElement, dark = matchMedia('(prefers-color-scheme: dark)');
 function theme() {
-  const [r, g, b] = getComputedStyle(document.body).backgroundColor.match(/\d+/g) ?? [];
-  const isDark = getComputedStyle(html).getPropertyValue('--background') ? .299*r + .587*g + .114*b < 145 : dark.matches;
+  const bg = getComputedStyle(document.body).backgroundColor;
+  const scale = bg.startsWith('color(') ? 1 : 255;
+  const channels = scale === 1 ? bg.slice(bg.indexOf(' ') + 1) : bg;
+  const [r, g, b] = (channels.match(/[\d.]+/g) ?? []).map(n => Number(n) / scale);
+  const isDark = getComputedStyle(html).getPropertyValue('--background') ? .2126*r + .7152*g + .0722*b < .5 : dark.matches;
   html.dataset.theme = isDark ? 'dark' : 'light';
 }
 new MutationObserver(theme).observe(html, { attributes: true, attributeFilter: ['style'] });
@@ -96,13 +100,18 @@ function connect(uris) {
   subscribe();
 }
 
+function resetMessages() {
+  messagesGen++;
+  clearTimeout(messageRetry);
+  board = messageRetry = null;
+  messagesLoading = messagesDirty = messagesForceFull = false;
+}
 function apply(data) {
   const reset = !data || data.repo_root !== state?.repo_root || data.swarm?.id !== state?.swarm?.id;
-  if (!reset && board && data.version === state.version) return;
-  const changed = reset || !board || ['events', 'verdicts', 'blind_locked'].some(k => state.counts[k] !== data.counts[k]);
+  if (!reset && data.version === state.version && data.reason === state.reason) return;
   if (reset) {
-    clearTimeout(messageRetry);
-    board = messageRequest = focusMember = null;
+    resetMessages();
+    focusMember = null;
     for (const id of ['overview', 'feed', 'graph']) $(id).replaceChildren();
     $('latest').hidden = true;
     $('notice').textContent = '';
@@ -110,6 +119,12 @@ function apply(data) {
     $('stage').value = $('type').value = '';
     $('follow').checked = true;
     closeRaw();
+  }
+  if (data?.swarm) {
+    if (reset || state.counts.blind_locked !== data.counts.blind_locked) messagesForceFull = true;
+    if (messagesForceFull || state.counts.events !== data.counts.events || state.counts.verdicts !== data.counts.verdicts) {
+      messagesDirty = true;
+    }
   }
   state = data;
   $('repo').textContent = data?.repo_root?.split('/').pop() || '未选工作区';
@@ -124,42 +139,48 @@ function apply(data) {
   if (data?.swarm) {
     renderOverview();
     renderMembers();
-    if (changed) loadMessages();
   }
   show(selected);
 }
 function query() { return new URLSearchParams({ repo_root: state.repo_root, swarm_id: state.swarm.id }); }
 async function loadMessages(attempt = 0) {
-  clearTimeout(messageRetry);
-  const ticket = messageRequest = {}, q = query(), events = [];
+  if (!messagesDirty || messagesLoading || messageRetry || (selected !== 1 && selected !== 3)) return;
+  const gen = messagesGen, full = !board || messagesForceFull, q = query(), events = [];
+  messagesLoading = true;
+  messagesDirty = messagesForceFull = false;
   q.set('limit', '500');
+  q.set('after_id', full ? 0 : board.next_after_id);
   try {
     let page;
     do {
       page = await request('/messages?' + q);
-      if (ticket !== messageRequest || page.empty) return;
+      if (gen !== messagesGen || page.empty) return;
       events.push(...page.events);
       q.set('after_id', page.next_after_id);
     } while (page.truncated);
-    board = { ...page, events };
+    board = { ...page, events: full ? events : board.events.concat(events) };
     if ($('notice').textContent.startsWith('读板失败：')) $('notice').replaceChildren();
-    const stages = new Set([...events, ...page.verdicts].map(e => e.stage));
+    const stages = new Set([...board.events, ...board.verdicts].map(e => e.stage));
     const prev = $('stage').value;
     $('stage').replaceChildren(new Option('全部阶段', ''), ...Array.from(stages, s => new Option(s, s)));
     if (stages.has(prev)) $('stage').value = prev;
-    show(selected);
   } catch (e) {
-    if (ticket !== messageRequest) return;
-    board = null;
-    show(selected);
+    if (gen !== messagesGen) return;
+    messagesDirty = true;
+    messagesForceFull ||= full;
     if (attempt < 2 && (!e.status || e.status >= 500)) {
-      messageRetry = setTimeout(() => loadMessages(attempt + 1), 500 * (attempt + 1));
+      messageRetry = setTimeout(() => { messageRetry = null; loadMessages(attempt + 1); }, 500 * (attempt + 1));
     } else {
       const retry = el('button', '重试');
       retry.onclick = () => loadMessages();
       $('notice').replaceChildren(`读板失败：${e.message} `, retry);
     }
+    return;
+  } finally {
+    if (gen === messagesGen) messagesLoading = false;
   }
+  // Publish this complete page set before consuming any coalesced updates.
+  show(selected);
 }
 function show(index) {
   selected = index;
@@ -174,6 +195,7 @@ function show(index) {
     $('graph').replaceChildren('读取关系…');
     if (board) drawGraph($('graph'), state.members, board, focusMember, id => { focusMember = id; });
   }
+  loadMessages();
 }
 tabs.forEach((tab, i) => {
   tab.onclick = () => { window.scrollTo(0, 0); show(i); };
@@ -284,7 +306,13 @@ function renderMembers() {
     const reason = state.swarm.status !== 'ACTIVE' ? `Swarm ${state.swarm.status}` : m.status === 'working' ? '成员工作中' : '';
     fields.disabled = !!reason;
     hint.textContent = reason ? `${reason}，暂不可切换` : '';
-    driver.onchange = () => { hint.textContent = driver.value !== m.driver ? '换厂商将清空旧会话' : ''; };
+    let modelEdited = false;
+    model.oninput = () => { modelEdited = true; };
+    driver.onchange = () => {
+      const switched = driver.value !== m.driver;
+      if (!modelEdited) model.value = switched ? '' : m.model ?? '';
+      hint.textContent = switched ? '换厂商将清空旧会话与旧模型（留空使用默认值）' : '';
+    };
     form.onsubmit = async e => {
       e.preventDefault();
       const repo_root = state.repo_root, swarm_id = state.swarm.id;
@@ -319,7 +347,7 @@ $('raw').onclick = async () => {
   $('drawer').hidden = false;
   $('copy').textContent = '复制';
   try {
-    const raw = await request('/raw?' + (state?.swarm ? query() : watch.query.slice(1)));
+    const raw = await request('/raw?' + (state?.swarm ? query() : watch?.query.slice(1) ?? ''));
     if (ticket === rawRequest) $('json').textContent = JSON.stringify(raw, null, 2);
   } catch (e) { if (ticket === rawRequest) $('json').textContent = e.message; }
 };
@@ -333,7 +361,6 @@ else {
   host.getWorkspaceUris().then(uris => { if (!watch) connect(uris); });
 }
 window.addEventListener('pagehide', () => {
-  messageRequest = null;
-  clearTimeout(messageRetry);
+  resetMessages();
   watch?.stop();
 });

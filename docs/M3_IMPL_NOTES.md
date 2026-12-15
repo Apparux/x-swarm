@@ -32,3 +32,11 @@
 - 目录发现 Sidecar，sync 只复制轻壳并重写入口，依赖源码目录保持可用。未安装到真实用户 HOME 或重启 Antigravity；Desktop 内胶囊、宿主工作区推送与主题切换仍需按规格 §9.4 人工验收。
 - 保持 M1 内核、表结构和 M2 Hook 不变。只读使用一致快照，无 WAL 时走 immutable；热切复用 M1 schema 与事务。开牌前以 worker 名单提示预期成员，开牌后以 `blind_revealed.expected_members` 为准。`plan.json` 只描述目标与分工，不存运行状态。
 - SSE 按工作区候选和可选 Swarm ID 共享探测，最后一条连接关闭即停。仅推概览，消息计数或锁态变化时重读分页，Raw 不随流推送。无前端构建链、额外数据库或常驻监听进程。
+
+## 5. 第 1 轮返工（基线 `7ae3125`）
+
+- **CR-01 / CR-03**：Sidecar 直接打开已有库，不初始化 schema 或切换日志模式；读写等锁上限 500 ms，忙态返回 503。写事务内核验主控绑定，角色错 403、成员缺失 404，拒绝时不改成员和事件。真实文件 WAL 持锁时 POST 返回 `DATABASE_BUSY`，SIGTERM 后子进程在 2 秒内以 0 退出。
+- **CR-02 / CR-04**：换厂商清空未编辑模型，切回恢复，保留手输值；仅最新 Swarm 读取不早于建队时间的计划，概览和 Raw 同步降级，保留版本探测。
+- **CR-05**：只在 Board / Graph 读消息，同队单轮分页、合并在途更新、按游标续读；换队作废旧响应，锁数变化全量重读。Chrome 实测 Overview / Members 零消息请求，首轮游标 `0 → 500`，追加从 `502` 续读，开牌从 `0` 重读。
+- **G-01 / G-02 / P-01 / P-02**：Chrome 实测浅色 `color(srgb …)`、深色 Display-P3、宿主查询串与工作区未就绪时的 Raw。删去热切对计划软链的无关检查（读侧仍拒绝）及图谱 `user_feedback` 死分支。
+- **最终验收**：`npx tsc --noEmit` 退出 0；`node --test tests/*.test.ts` **59/59**（新增 7 条），0 失败、0 跳过；`agy plugin validate . --strict --json` 退出 0，`sidecars: 1`、`findings: []`。`wc -l` 核心 **9 文件 / 1,033 行**（`snapshot.ts` 221、`app.js` 366，其他行数同 §1），净增 42 行，无新增依赖，未改 M1、M2 Hook 或规格。

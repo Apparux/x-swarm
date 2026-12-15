@@ -19,7 +19,7 @@ function preload() {
 }
 
 const statuses: Record<string, number> = { INVALID_ARGUMENT: 400, UNKNOWN_SWARM: 404, UNKNOWN_MEMBER: 404,
-  MEMBER_BUSY: 409, SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413 };
+  FORBIDDEN_ROLE: 403, MEMBER_BUSY: 409, SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413, DATABASE_BUSY: 503 };
 function json(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 }

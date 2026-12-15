@@ -21,7 +21,7 @@ export function drawGraph(container, members, board, selected, onSelect) {
     const key = `${from}:${to}:${!!verdict}`;
     edges.set(key, { from, to, verdict, count: (edges.get(key)?.count ?? 0) + 1 });
   }
-  for (const e of board.events) if (e.event_type === 'message' || e.event_type === 'user_feedback') add(e.sender_id, e.target_id);
+  for (const e of board.events) if (e.event_type === 'message') add(e.sender_id, e.target_id);
   for (const v of board.verdicts) add(v.reviewer_id, v.target_member_id, v.verdict);
   const graph = svg('svg', { viewBox: `0 0 336 ${Math.max(90, y - 62)}`, 'aria-label': '成员协作关系' });
   const arrow = svg('marker', { id: 'arrow', markerWidth: 6, markerHeight: 6, refX: 5, refY: 3, orient: 'auto' });

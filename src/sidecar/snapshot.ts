@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { BoardError, immediate, openBoardDb, requireActive, switchMember } from '../db/board.ts';
+import { BoardError, getMember, immediate, requireActive, switchMember } from '../db/board.ts';
 import { schemas } from '../mcp/tools.ts';
 import { memberIdPattern } from '../orchestrator/preset.ts';
 
@@ -11,6 +11,15 @@ export type Selection = { roots: string[]; swarmId?: string };
 type Row = Record<string, SQLOutputValue>;
 const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
 const invalid = (message: string) => new BoardError('INVALID_ARGUMENT', message);
+
+function boardError(e: unknown) {
+  if (e instanceof BoardError) return e;
+  const code = (e as { errcode?: number })?.errcode;
+  if (code === 5 || code === 6 || (e instanceof Error && /database is locked|database table is locked/i.test(e.message))) {
+    return new BoardError('DATABASE_BUSY', 'Board is busy, please retry');
+  }
+  return e;
+}
 
 // Resolve again on every probe: a workspace can acquire its first board while the pane is open.
 function locate(roots: string[], write = false) {
@@ -30,7 +39,6 @@ function locate(roots: string[], write = false) {
     if ([wal, shm, journal].some(s => s && (!s.isFile() || s.nlink !== 1))) throw invalid('Unsafe SQLite file');
     // A read-only SQLite connection can still create a missing WAL index. Wait for the writer.
     if (!write && wal && !shm) continue;
-    if (write && stat(plan)?.isSymbolicLink()) throw invalid('Unsafe plan');
     return { root, file, plan, wal };
   }
   return { root: first, file: null };
@@ -42,11 +50,11 @@ const planSchema = z.strictObject({
   threads: z.array(z.strictObject({ id: text, title: text, goal: text.optional(), tasks: z.array(member) })).min(1).max(6),
 });
 const missing = { status: 'missing', error: null, updated_at: null, data: null, raw: null };
-function readPlan(path: string) {
+function readPlan(path: string, createdAt: number) {
   let raw = null, updated_at = null;
   try {
     const info = stat(path);
-    if (!info) return missing;
+    if (!info || (Number.isFinite(createdAt) && info.mtimeMs < createdAt)) return missing;
     if (!info.isFile() || info.nlink !== 1) throw invalid('Unsafe plan');
     updated_at = info.mtime.toISOString();
     const bytes = Buffer.alloc(65537);
@@ -61,7 +69,7 @@ function readPlan(path: string) {
 }
 
 const latest = 'ORDER BY updated_at DESC, rowid DESC LIMIT 1';
-const revision = `SELECT id, repo_root, status, updated_at,
+const revision = `SELECT id, repo_root, status, updated_at, (SELECT id FROM swarms ${latest}) latest_id,
   (SELECT max(id) FROM board_events WHERE swarm_id=s.id) event_id,
   (SELECT count(*) FROM board_events WHERE swarm_id=s.id AND blind_locked=1) locked,
   (SELECT max(id) FROM audit_verdicts WHERE swarm_id=s.id) verdict_id,
@@ -86,13 +94,13 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
   if (!file) return empty(repo_root ? 'NO_BOARD' : 'NO_WORKSPACE');
   const db = new DatabaseSync(wal ? file : `${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
   try {
-    db.exec('PRAGMA busy_timeout = 2000; BEGIN');
+    db.exec('PRAGMA busy_timeout = 500; BEGIN');
     const rev = swarmId === undefined ? db.prepare(`${revision} ${latest}`).get() : db.prepare(`${revision} WHERE id=?`).get(swarmId);
     if (!rev || rev.repo_root !== repo_root) return empty('NO_SWARM');
-    const id = String(rev.id);
+    const id = String(rev.id), isLatest = rev.latest_id === rev.id;
     let planRev = 'missing:0:0';
     try {
-      const info = stat(plan);
+      const info = isLatest && stat(plan);
       if (info) planRev = `${info.mtimeMs}:${info.size}:${info.ino}`;
     } catch { planRev = 'invalid:0:0'; }
     const membersRev = [rev.updated_at, rev.locked, rev.members_rev, rev.bindings].join('/');
@@ -101,7 +109,7 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
     if (view === 'version') return base;
     if (view === 'messages') return { empty: false, repo_root, swarm_id: id, version, ...messages(db, id, params, after, limit) };
     const swarm = db.prepare('SELECT * FROM swarms WHERE id=?').get(id)!;
-    const { raw, ...overview } = readPlan(plan);
+    const { raw, ...overview } = isLatest ? readPlan(plan, Date.parse(String(swarm.created_at))) : missing;
     if (view === 'raw') {
       const events = db.prepare('SELECT * FROM board_events WHERE swarm_id=? ORDER BY id DESC LIMIT 501').all(id);
       for (const row of events) if (row.blind_locked) row.payload_json = JSON.stringify({ locked: true, content_bytes: decode(row).content_bytes });
@@ -119,7 +127,7 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
       ...progress(db, id, swarm, members.filter(m => m.worktree_path !== null).length) };
   } catch (e) {
     if (e instanceof Error && e.message === 'no such table: swarms') return empty('NO_SWARM');
-    throw e;
+    throw boardError(e);
   } finally { db.close(); }
 }
 
@@ -192,15 +200,22 @@ export function switchSwarmMember(input: unknown) {
   const { repo_root, swarm_id } = z.object({ repo_root: text, swarm_id: text.optional() }).parse(input);
   const { root, file } = locate([repo_root], true);
   if (!file) throw new BoardError('UNKNOWN_SWARM', 'Missing board or repository');
-  const db = openBoardDb(file);
+  const db = new DatabaseSync(file);
   try {
+    db.exec('PRAGMA busy_timeout = 500; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;');
     return immediate(db, () => {
       const swarmId = swarm_id ?? db.prepare(`SELECT id FROM swarms ${latest}`).get()?.id;
       if (typeof swarmId !== 'string') throw new BoardError('UNKNOWN_SWARM', 'No swarm');
       if (requireActive(db, swarmId).repo_root !== root) throw invalid('Mismatched repository');
+      if (getMember(db, swarmId, 'coordinator').role !== 'coordinator') {
+        throw new BoardError('FORBIDDEN_ROLE', 'Mismatched coordinator binding');
+      }
       const result = switchMember({ db, swarmId, callerId: 'coordinator' }, parsed);
       const notice = result.member_id === 'coordinator' ? '已更新台账；主控当前会话模型需在 Antigravity 客户端切换或重启后生效' : null;
       return { root, result: { ...result, notice } };
     });
+  } catch (e) {
+    if (e instanceof Error && e.message === 'no such table: swarms') throw new BoardError('UNKNOWN_SWARM', 'No swarm');
+    throw boardError(e);
   } finally { db.close(); }
 }

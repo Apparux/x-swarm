@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ZodError } from 'zod';
@@ -145,6 +146,53 @@ test('plan accepts 65536 bytes, rejects oversized, invalid fields, invalid JSON 
   assert.doesNotMatch(JSON.stringify(readView({ roots: [root] }, 'raw')), /base\\n/);
 });
 
+test('switch does not initialize an existing file with no board schema', async t => {
+  const root = tmp(t), file = join(root, '.x-swarm/board.db');
+  await initRepo(root);
+  mkdirSync(join(root, '.x-swarm'));
+  writeFileSync(file, '');
+  assert.throws(() => switchSwarmMember({ repo_root: root, member_id: 'worker_a', driver: 'agy' }), { code: 'UNKNOWN_SWARM' });
+  assert.equal(readFileSync(file).length, 0);
+});
+
+test('only the latest swarm can read a plan written since its creation, including Raw', async t => {
+  const { root, db, swarmId, snapshot, selection } = await setup(t);
+  const path = join(root, '.x-swarm/plan.json');
+  const plan = (title: string) => JSON.stringify({ goal: { title }, tasks: {}, threads: [{ id: 't', title, tasks: [] }] });
+  db.exec("UPDATE swarms SET created_at='2020-01-01T00:00:00Z'");
+  writeFileSync(path, plan('A'));
+  const old = new Date('2021-01-01T00:00:00Z');
+  utimesSync(path, old, old);
+  assert.equal(snapshot().plan.data?.goal.title, 'A');
+  await initSwarm(db, root, 'Goal B');
+  const fresh = snapshot();
+  assert.equal(fresh.plan.status, 'missing');
+  assert.equal(fresh.swarm!.goal, 'Goal B');
+  const raw = readView(selection, 'raw');
+  assert.ok('tables' in raw && raw.tables && raw.plan.status === 'missing' && raw.plan.raw === null);
+  writeFileSync(path, plan('B'));
+  const current = snapshot();
+  assert.notEqual(current.version, fresh.version);
+  assert.equal(current.plan.data?.goal.title, 'B');
+  for (const view of ['snapshot', 'raw'] as const) {
+    const pinned = readView({ ...selection, swarmId }, view);
+    assert.ok(!pinned.empty && 'plan' in pinned && pinned.plan?.status === 'missing');
+    if ('tables' in pinned && pinned.tables) assert.equal(pinned.plan.raw, null);
+  }
+});
+
+test('switch requires the bound coordinator and leaves the target and events intact on rejection', async t => {
+  const { db, root, swarmId } = await setup(t);
+  const before = getMember(db, swarmId, 'worker_a');
+  const change = () => switchSwarmMember({ repo_root: root, swarm_id: swarmId, member_id: 'worker_a', driver: 'agy' });
+  db.exec("UPDATE members SET role='worker' WHERE member_id='coordinator'");
+  assert.throws(change, { code: 'FORBIDDEN_ROLE' });
+  db.exec("DELETE FROM members WHERE member_id='coordinator'");
+  assert.throws(change, { code: 'UNKNOWN_MEMBER' });
+  assert.deepEqual(getMember(db, swarmId, 'worker_a'), before);
+  assert.equal(db.prepare('SELECT count(*) n FROM board_events').get()?.n, 0);
+});
+
 test('switch reuses member schema, transactional busy check, driver/session rules and coordinator notice', async t => {
   const { db, root, swarmId } = await setup(t);
   const input = { repo_root: root, member_id: 'worker_a', driver: 'claude', model: 'opus' };
@@ -166,4 +214,98 @@ test('switch reuses member schema, transactional busy check, driver/session rule
   for (const view of ['snapshot', 'messages', 'raw', 'version'] as const) {
     assert.ok(readView({ roots: [root], swarmId }, view).empty);
   }
+});
+
+// Run the pane's own handlers with an inert DOM. SVG layout is outside these two tests.
+function pane(request: (url: string, body?: string) => unknown) {
+  const controls: Record<string, any>[] = [], elements = new Map();
+  function createElement(tag: string) {
+    const children: unknown[] = [];
+    const node = { tag, children, firstChild: {}, textContent: '', value: '', setAttribute() {},
+      append(...items: unknown[]) { children.push(...items); }, replaceChildren(...items: unknown[]) { children.splice(0, children.length, ...items); },
+      hasChildNodes: () => children.length > 0 };
+    controls.push(node);
+    return node;
+  }
+  const document = { documentElement: { dataset: {} }, createElement, querySelectorAll: () => [], querySelector() {},
+    getElementById(id: string) {
+      if (!elements.has(id)) elements.set(id, createElement(id));
+      return elements.get(id);
+    } };
+  class Observer { observe() {} }
+  const source = readFileSync('src/sidecar/web/app.js', 'utf8').replace(/^import .*graph\.js';/, '');
+  const ui = runInNewContext(`${source}\n({apply, show, get board() { return board; }})`, {
+    document, URLSearchParams, location: { search: '' }, clearTimeout, setTimeout, Option: class {},
+    MutationObserver: Observer, ResizeObserver: Observer, matchMedia: () => ({}), requestAnimationFrame() {}, drawGraph() {},
+    getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.98 0.98 0.98)', getPropertyValue: () => 'white' }),
+    window: { addEventListener() {}, sidecar: { onWorkspaceChange() {}, getWorkspaceUris: () => new Promise(() => {}) } },
+    fetch: (url: string, init: RequestInit) => ({ ok: true, json: () => request(url, init.body as string) }),
+  });
+  return { ui, controls };
+}
+
+test('Members submits null across drivers until the model is edited, then preserves the edit', async t => {
+  const { snapshot } = await setup(t);
+  const models: unknown[] = [];
+  const { ui, controls } = pane((_, body) => { models.push(JSON.parse(body!).model); return {}; });
+  const state = snapshot();
+  ui.apply({ ...state, members: state.members.filter(m => m.member_id === 'worker_a') });
+  const driver = controls.find(c => c.ariaLabel === 'driver')!, model = controls.find(c => c.ariaLabel === 'model')!;
+  const form = controls.find(c => c.tag === 'form')!;
+  const change = (name: string) => { driver.value = name; driver.onchange(); };
+  change('codex');
+  assert.equal(model.value, '');
+  change('claude');
+  assert.equal(model.value, 'opus');
+  change('codex');
+  await form.onsubmit({ preventDefault() {} });
+  model.value = 'new-model';
+  model.oninput();
+  change('agy');
+  await form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(models, [null, 'new-model']);
+});
+
+test('Board finishes delayed pages, coalesces updates, resumes by cursor and rereads locked drafts on reveal', async t => {
+  const { ctx, selection, snapshot } = await setup(t);
+  const cursors: number[] = [], release = Promise.withResolvers<void>(), appended = Promise.withResolvers<void>();
+  const tick = () => new Promise<void>(done => setImmediate(done));
+  const { ui } = pane(async url => {
+    const q = new URL(url, 'http://localhost').searchParams;
+    cursors.push(Number(q.get('after_id')));
+    if (cursors.length === 1) q.set('limit', '1');
+    const page = readView(selection, 'messages', q);
+    if (cursors.length === 2) await release.promise;
+    if (cursors.length === 3) await appended.promise;
+    return page;
+  });
+  appendEvent(ctx, 'blind_draft', { content: 'draft' }, { blind_group: 'g' });
+  appendEvent(ctx, 'message', { content: 'second' });
+  ui.apply(snapshot());
+  ui.show(2);
+  assert.deepEqual(cursors, []);
+  ui.show(1);
+  await tick();
+  for (const content of ['third', 'fourth']) {
+    appendEvent(ctx, 'message', { content });
+    ui.apply(snapshot());
+  }
+  assert.deepEqual(cursors, [0, 1]);
+  release.resolve();
+  await tick();
+  assert.equal(ui.board.events.length, 2);
+  assert.deepEqual(cursors, [0, 1, 2]);
+  appended.resolve();
+  await tick();
+  assert.equal(ui.board.events.length, 4);
+  assert.ok(ui.board.events[0].payload.locked);
+  ui.show(0);
+  reveal(ctx, 'g', ['coordinator']);
+  ui.apply(snapshot());
+  assert.deepEqual(cursors, [0, 1, 2]);
+  ui.show(3);
+  await tick();
+  assert.deepEqual(cursors, [0, 1, 2, 0]);
+  assert.equal(ui.board.events[0].payload.content, 'draft');
+  assert.equal(ui.board.blind_groups[0].locked, false);
 });
