@@ -7,6 +7,8 @@ import { loadPreset } from '../src/orchestrator/preset.ts';
 
 const read = (path: string) => readFileSync(path, 'utf8');
 const skill = 'skills/xswarm/SKILL.md';
+const sidecar = 'sidecars/xswarm_board/sidecar.json';
+const logo = 'assets/logo.svg';
 function sandbox(run: (home: string, install: (...args: string[]) => string, agy: (...args: string[]) => string) => void) {
   const home = realpathSync(mkdtempSync('/tmp/x-swarm-install-'));
   const options = { env: { ...process.env, HOME: home }, encoding: 'utf8', stdio: 'pipe' } as const;
@@ -24,7 +26,12 @@ test('real agy strict discovery, explicit invocation only, targeted rule and val
     const { components, findings } = JSON.parse(agy('validate', '.', '--strict', '--json'));
     const { hooks, mcpServers, rules, skills } = components;
     assert.deepEqual({ hooks, mcpServers, rules, skills }, { hooks: 1, mcpServers: 1, rules: 1, skills: 1 });
-    assert.ok(findings.every((f: { severity: string }) => f.severity === 'note'));
+    assert.equal(components.sidecars, 1);
+    assert.deepEqual(findings, []);
+    const manifest = JSON.parse(read(sidecar));
+    assert.equal(manifest.ui_config.views[0].entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
+    assert.equal(resolve(dirname(sidecar), manifest.args[0]), resolve('src/sidecar/server.ts'));
+    assert.ok(!('agent_permissions' in manifest));
     assert.match(read(skill).split('---')[1], /^disable-model-invocation: true$/m);
     assert.match(read('rules/gatekeeper.md').split('---')[1], /^trigger: model_decision$/m);
     assert.equal(loadPreset('presets/default-ultra.yaml').name, 'default-ultra');
@@ -37,7 +44,9 @@ test('isolated global sync is real, discoverable and repeatable; uninstall remov
     install();
     assert.ok(lstatSync(plugin).isDirectory());
     assert.ok(!existsSync(join(plugin, 'node_modules')));
-    for (const file of ['plugin.json', skill, 'rules/gatekeeper.md']) assert.equal(read(join(plugin, file)), read(file));
+    for (const file of ['plugin.json', skill, 'rules/gatekeeper.md', logo]) assert.equal(read(join(plugin, file)), read(file));
+    assert.deepEqual(JSON.parse(read(join(plugin, sidecar))).args, [resolve('src/sidecar/server.ts')]);
+    assert.deepEqual(JSON.parse(agy('validate', plugin, '--strict', '--json')).findings, []);
     const shortcut = read(join(config, skill));
     assert.match(shortcut, /x-swarm-managed/);
     assert.match(shortcut, /disable-model-invocation: true/);
@@ -100,6 +109,8 @@ test('workspace symlink and sync can replace each other without following the li
     install(...scope, '--mode', 'symlink');
     assert.ok(lstatSync(plugin).isSymbolicLink());
     assert.equal(realpathSync(plugin), realpathSync('.'));
+    assert.deepEqual(JSON.parse(read(join(plugin, sidecar))).args, ['../../src/sidecar/server.ts']);
+    assert.equal(read(join(plugin, logo)), read(logo));
     install(...scope);
     assert.ok(lstatSync(plugin).isDirectory());
     install(...scope, '--mode', 'symlink');

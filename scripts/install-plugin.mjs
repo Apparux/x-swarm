@@ -14,7 +14,8 @@ const ownLink = path => stat(path)?.isSymbolicLink() && realpathSync(path) === r
 const fingerprint = data => hash('sha256', data);
 const marked = body => `${body}\n<!-- x-swarm-managed ${fingerprint(body)} -->\n`;
 const skill = 'skills/xswarm/SKILL.md';
-const files = ['plugin.json', skill, 'rules/gatekeeper.md', 'hooks.json', 'mcp_config.json'];
+const sidecar = 'sidecars/xswarm_board/sidecar.json';
+const files = ['plugin.json', skill, 'rules/gatekeeper.md', 'hooks.json', 'mcp_config.json', 'assets/logo.svg', sidecar];
 
 function checkDirectories(paths) {
   for (const path of paths) {
@@ -55,7 +56,8 @@ function install() {
   if (!uninstall && ((short && !ownedShort) || (entry && !managed && !linked))) {
     throw new Error(`Refusing to overwrite unmanaged ${short && !ownedShort ? shortcut : plugin}`);
   }
-  const dirs = ['skills/xswarm', 'skills', 'rules'].map(name => join(plugin, name));
+  const dirs = ['skills/xswarm', 'skills', 'rules', 'assets', 'sidecars/xswarm_board', 'sidecars']
+    .map(name => join(plugin, name));
   const owned = [];
   if (managed) {
     checkDirectories(dirs);
@@ -102,6 +104,10 @@ function install() {
         const config = JSON.parse(data);
         config.mcpServers.control.args[0] = join(source, 'src/mcp/server.ts');
         config.mcpServers.control.env.X_SWARM_PLUGIN_ROOT = resolve(source);
+        data = JSON.stringify(config, null, 2);
+      } else if (file === sidecar) {
+        const config = JSON.parse(data);
+        config.args[0] = join(source, 'src/sidecar/server.ts');
         data = JSON.stringify(config, null, 2);
       } else if (file === 'hooks.json') {
         const hooks = JSON.parse(data);

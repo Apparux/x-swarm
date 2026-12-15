@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["../../src/sidecar/server.ts"],
+  "restart_policy": "always",
+  "display_name": "X-Swarm",
+  "description": "Live view of the x-swarm board, blind drafts, audit verdicts, roster and collaboration graph.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "X-Swarm",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "X-Swarm"
+      }
+    ]
+  }
+}

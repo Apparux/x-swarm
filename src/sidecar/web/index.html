@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'">
+  <title>X-Swarm</title>
+  <link rel="icon" href="data:,">
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="row"><strong class="brand">X-Swarm</strong><small id="repo"></small><small id="live">Offline</small>
+      <button id="raw" aria-expanded="false" aria-controls="drawer">Raw</button></div>
+    <div class="row"><h1 id="title">协作看板</h1><span id="status" class="badge"></span></div>
+    <nav role="tablist" aria-label="看板视图">
+      <button role="tab" aria-controls="overview">Overview <b></b></button>
+      <button role="tab" aria-controls="board">Board <b></b></button>
+      <button role="tab" aria-controls="members">Members <b></b></button>
+      <button role="tab" aria-controls="graph">Graph <b></b></button>
+    </nav>
+  </header>
+  <aside id="drawer" hidden>
+    <div class="row"><strong>Raw · 只读快照</strong><button id="copy">复制</button><button id="close">关闭</button></div>
+    <pre id="json" tabindex="0"></pre>
+  </aside>
+  <main>
+    <output id="notice" role="status"></output>
+    <article id="empty"><h2>等待工作区</h2>请在当前仓库启动 <code>/xswarm</code>，建队后这里将自动更新。</article>
+    <section role="tabpanel" id="overview" hidden></section>
+    <section role="tabpanel" id="board" hidden>
+      <div class="row filters">
+        <select id="stage" aria-label="阶段"><option value="">全部阶段</option></select>
+        <select id="type" aria-label="类型"><option value="">全部类型</option><option>消息</option><option>盲思</option><option>裁决</option></select>
+        <label><input type="checkbox" id="follow" checked> Follow</label>
+      </div>
+      <div id="feed"></div><button id="latest" hidden>↓ 最新</button>
+    </section>
+    <section role="tabpanel" id="members" hidden></section>
+    <section role="tabpanel" id="graph" hidden></section>
+  </main>
+  <datalist id="models">
+    <option>opus</option><option>gemini-4-neon-high</option><option>gemini-4-neon-xhigh</option>
+    <option>gpt-6.1-sol</option><option>claude-opus-5-5-high</option>
+  </datalist>
+</body>
+</html>
