@@ -1,0 +1,380 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { ZodError } from 'zod';
+import { initRepo } from '../scripts/smoke-test.ts';
+import { appendEvent, castVerdict, getMember, openBoardDb, reveal, SwarmHaltedError } from '../src/db/board.ts';
+import { initSwarm } from '../src/orchestrator/runner.ts';
+import { readView, switchSwarmMember } from '../src/sidecar/snapshot.ts';
+
+function tmp(t: TestContext) {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm #?-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  return root;
+}
+async function setup(t: TestContext) {
+  const root = tmp(t), file = join(root, '.x-swarm/board.db');
+  await initRepo(root);
+  const db = openBoardDb(file);
+  t.after(() => { if (db.isOpen) db.close(); });
+  const swarmId = await initSwarm(db, root, 'test', 'presets/default-ultra.yaml');
+  const selection = { roots: [root] };
+  const snapshot = () => {
+    const s = readView(selection);
+    assert.ok('stage' in s && s.stage && s.circuit_breaker);
+    return s;
+  };
+  return { root, file, db, swarmId, selection, snapshot, ctx: { db, swarmId, callerId: 'coordinator' } };
+}
+
+test('missing and linked paths stay empty; never create SQLite side files for a closed WAL board', async t => {
+  const { root, file, db, selection } = await setup(t);
+  db.close();
+  assert.equal(readView(selection).empty, false);
+  for (const suffix of ['-wal', '-shm']) assert.ok(!existsSync(file + suffix));
+  writeFileSync(file + '-wal', '');
+  for (const view of ['version', 'snapshot'] as const) assert.ok(readView(selection, view).empty);
+  assert.ok(!existsSync(file + '-shm'));
+  const other = tmp(t);
+  for (const roots of [[], [join(other, 'missing')], [other]]) assert.equal(readView({ roots }).empty, true);
+  assert.deepEqual(readdirSync(other), []);
+  mkdirSync(join(other, '.git'));
+  symlinkSync(join(root, '.x-swarm'), join(other, '.x-swarm'));
+  assert.equal(readView({ roots: [other] }).empty, true);
+  const linked = tmp(t);
+  mkdirSync(join(linked, '.git'));
+  mkdirSync(join(linked, '.x-swarm'));
+  symlinkSync(file, join(linked, '.x-swarm/board.db'));
+  assert.equal(readView({ roots: [linked] }).empty, true);
+  assert.throws(() => switchSwarmMember({ repo_root: linked, driver: 'agy', member_id: 'worker_a' }));
+  assert.throws(() => readView({ roots: ['../outside'] }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('latest swarm and pinned selection; M2 gate ordering, revocation, worktrees and completion', async t => {
+  const { db, ctx, root, selection, snapshot } = await setup(t);
+  const current = () => snapshot().stage!.current;
+  assert.equal(current(), 'INIT');
+  appendEvent(ctx, 'blind_draft', { content: 'A' }, { blind_group: 'g' });
+  assert.equal(current(), 'DESIGN_BLIND');
+  const vote = (verdict: 'APPROVE' | 'ACCEPT_FIX', stage = 'PRE_AUDIT', callerId = 'coordinator') =>
+    castVerdict({ ...ctx, callerId }, { stage, verdict, round: 1, reason: 'review', target_member_id: 'worker_a' });
+  vote('APPROVE', 'PRE_AUDIT', 'v1');
+  assert.equal(current(), 'PRE_AUDIT');
+  vote('APPROVE');
+  assert.equal(current(), 'EXECUTION');
+  vote('ACCEPT_FIX');
+  assert.equal(current(), 'PRE_AUDIT');
+  db.exec("UPDATE members SET worktree_path='tree' WHERE member_id='worker_a'");
+  assert.equal(snapshot().stage!.open_worktrees, 1);
+  assert.equal(current(), 'EXECUTION');
+  db.exec('UPDATE members SET worktree_path=NULL');
+  vote('APPROVE', 'FINAL_AUDIT');
+  vote('APPROVE');
+  assert.equal(current(), 'FINAL_AUDIT');
+  vote('APPROVE', 'FINAL_AUDIT');
+  assert.equal(current(), 'READY_TO_FINISH');
+  db.exec("UPDATE swarms SET status='COMPLETED'");
+  assert.equal(current(), 'COMPLETED');
+  await initSwarm(db, root, 'next');
+  db.exec("UPDATE swarms SET updated_at='same'");
+  assert.equal(current(), 'INIT');
+  const pinned = readView({ ...selection, swarmId: ctx.swarmId });
+  assert.ok('stage' in pinned && pinned.stage?.current === 'COMPLETED');
+});
+
+test('breaker counts distinct ACCEPT_FIX rounds and blocks switching when halted', async t => {
+  const { ctx, snapshot, root } = await setup(t);
+  for (const round of [1, 1, 2, 3]) castVerdict(ctx, {
+    stage: 'PRE_AUDIT', round, verdict: 'ACCEPT_FIX', target_member_id: 'worker_a', reason: 'fix',
+  });
+  const breaker = snapshot().circuit_breaker!;
+  assert.ok(breaker.halted && breaker.halted_reason);
+  assert.deepEqual(breaker.stages[0].rounds, [1, 2, 3]);
+  assert.equal(breaker.stages[0].accept_fix_rounds, breaker.limit);
+  assert.throws(() => switchSwarmMember({ repo_root: root, member_id: 'worker_a', driver: 'agy' }), SwarmHaltedError);
+});
+
+test('blind payload and metadata stay out of pages, grouped drafts and Raw until reveal', async t => {
+  const { ctx, selection } = await setup(t);
+  const group = 'design-r1', workers = ['worker_a', 'worker_b'];
+  const draft = (callerId: string, content: string) => appendEvent({ ...ctx, callerId }, 'blind_draft',
+    { content, metadata: { secret: 'hidden' } }, { blind_group: group, stage: 'DESIGN_BLIND' });
+  draft(workers[0], '蓝图');
+  for (const view of ['messages', 'raw'] as const) {
+    const data = readView(selection, view);
+    assert.doesNotMatch(JSON.stringify(data), /蓝图|hidden/);
+    if ('tables' in data && data.tables) {
+      assert.deepEqual(JSON.parse(String(data.tables.board_events[0].payload_json)), { locked: true, content_bytes: 6 });
+    } else {
+      assert.ok('events' in data && data.events);
+      assert.deepEqual(data.events[0].payload, { locked: true, blind_group: group, content_bytes: 6 });
+      assert.equal(data.blind_groups[0].drafts[0].content, null);
+      assert.deepEqual(data.blind_groups[0].expected_members, workers);
+    }
+  }
+  draft(workers[1], 'B');
+  reveal(ctx, group, workers);
+  const data = readView(selection, 'messages', new URLSearchParams('limit=1&after_id=1'));
+  assert.ok('events' in data && data.truncated && data.blind_groups);
+  assert.equal(data.next_after_id, 2);
+  const [pair] = data.blind_groups;
+  assert.ok(pair.revealed_at && !pair.locked);
+  assert.deepEqual(pair.drafts.map(d => d.content), ['蓝图', 'B']);
+});
+
+test('plan accepts 65536 bytes, rejects oversized, invalid fields, invalid JSON and links', async t => {
+  const { root, snapshot } = await setup(t);
+  const path = join(root, '.x-swarm/plan.json');
+  const plan = { goal: { title: '目标' }, tasks: { worker_a: 'A' }, threads: [{ id: 'a', title: '设计', tasks: ['worker_a'] }] };
+  const raw = JSON.stringify(plan);
+  const exact = raw + ' '.repeat(65536 - Buffer.byteLength(raw));
+  assert.equal(snapshot().plan.status, 'missing');
+  writeFileSync(path, exact);
+  assert.deepEqual(snapshot().plan.data, plan);
+  writeFileSync(path, exact + ' ');
+  assert.equal(snapshot().plan.status, 'too_large');
+  for (const text of ['{', JSON.stringify({ ...plan, threads: [] }), JSON.stringify({ ...plan, status: 'working' })]) {
+    writeFileSync(path, text);
+    assert.equal(snapshot().plan.status, 'invalid');
+    assert.equal(snapshot().plan.data, null);
+  }
+  rmSync(path);
+  symlinkSync(join(root, 'base.txt'), path);
+  assert.equal(snapshot().plan.status, 'invalid');
+  assert.doesNotMatch(JSON.stringify(readView({ roots: [root] }, 'raw')), /base\\n/);
+});
+
+test('switch does not initialize an existing file with no board schema', async t => {
+  const root = tmp(t), file = join(root, '.x-swarm/board.db');
+  await initRepo(root);
+  mkdirSync(join(root, '.x-swarm'));
+  writeFileSync(file, '');
+  assert.throws(() => switchSwarmMember({ repo_root: root, member_id: 'worker_a', driver: 'agy' }), { code: 'UNKNOWN_SWARM' });
+  assert.equal(readFileSync(file).length, 0);
+});
+
+test('only the latest swarm can read a plan written since its creation, including Raw', async t => {
+  const { root, db, swarmId, snapshot, selection } = await setup(t);
+  const path = join(root, '.x-swarm/plan.json');
+  const plan = (title: string) => JSON.stringify({ goal: { title }, tasks: {}, threads: [{ id: 't', title, tasks: [] }] });
+  db.exec("UPDATE swarms SET created_at='2020-01-01T00:00:00Z'");
+  writeFileSync(path, plan('A'));
+  const old = new Date('2021-01-01T00:00:00Z');
+  utimesSync(path, old, old);
+  assert.equal(snapshot().plan.data?.goal.title, 'A');
+  await initSwarm(db, root, 'Goal B');
+  const fresh = snapshot();
+  assert.equal(fresh.plan.status, 'missing');
+  assert.equal(fresh.swarm!.goal, 'Goal B');
+  const raw = readView(selection, 'raw');
+  assert.ok('tables' in raw && raw.tables && raw.plan.status === 'missing' && raw.plan.raw === null);
+  writeFileSync(path, plan('B'));
+  const current = snapshot();
+  assert.notEqual(current.version, fresh.version);
+  assert.equal(current.plan.data?.goal.title, 'B');
+  for (const view of ['snapshot', 'raw'] as const) {
+    const pinned = readView({ ...selection, swarmId }, view);
+    assert.ok(!pinned.empty && 'plan' in pinned && pinned.plan?.status === 'missing');
+    if ('tables' in pinned && pinned.tables) assert.equal(pinned.plan.raw, null);
+  }
+});
+
+test('switch requires the bound coordinator and leaves the target and events intact on rejection', async t => {
+  const { db, root, swarmId } = await setup(t);
+  const before = getMember(db, swarmId, 'worker_a');
+  const change = () => switchSwarmMember({ repo_root: root, swarm_id: swarmId, member_id: 'worker_a', driver: 'agy' });
+  db.exec("UPDATE members SET role='worker' WHERE member_id='coordinator'");
+  assert.throws(change, { code: 'FORBIDDEN_ROLE' });
+  db.exec("DELETE FROM members WHERE member_id='coordinator'");
+  assert.throws(change, { code: 'UNKNOWN_MEMBER' });
+  assert.deepEqual(getMember(db, swarmId, 'worker_a'), before);
+  assert.equal(db.prepare('SELECT count(*) n FROM board_events').get()?.n, 0);
+});
+
+test('switch reuses member schema, transactional busy check, driver/session rules and coordinator notice', async t => {
+  const { db, root, swarmId } = await setup(t);
+  const input = { repo_root: root, member_id: 'worker_a', driver: 'claude', model: 'opus' };
+  const session = () => getMember(db, swarmId, 'worker_a').session_id;
+  db.exec("UPDATE members SET session_id='abc'");
+  for (const extra of [{ driver: 'invalid' }, { effort: 'invalid' }]) {
+    assert.throws(() => switchSwarmMember({ ...input, ...extra }), ZodError);
+  }
+  assert.equal(switchSwarmMember(input).result.session_cleared, false);
+  assert.equal(session(), 'abc');
+  assert.equal(switchSwarmMember({ ...input, driver: 'agy' }).result.session_cleared, true);
+  assert.equal(session(), null);
+  assert.match(switchSwarmMember({ ...input, member_id: 'coordinator' }).result.notice!, /台账/);
+  db.exec("UPDATE members SET status='working'");
+  assert.throws(() => switchSwarmMember(input), { code: 'MEMBER_BUSY' });
+  assert.equal(db.prepare("SELECT count(*) n FROM board_events WHERE event_type='member_switched'").get()?.n, 3);
+  db.exec("UPDATE swarms SET repo_root='/other'");
+  assert.throws(() => switchSwarmMember(input), { code: 'INVALID_ARGUMENT' });
+  for (const view of ['snapshot', 'messages', 'raw', 'version'] as const) {
+    assert.ok(readView({ roots: [root], swarmId }, view).empty);
+  }
+});
+
+// Run the pane's own handlers with an inert DOM. SVG layout is outside these tests.
+function pane(request: (url: string, body?: string) => unknown) {
+  const controls: Record<string, any>[] = [], elements = new Map();
+  function createElement(tag: string) {
+    const children: unknown[] = [];
+    const node = { tag, children, firstChild: {}, textContent: '', value: '', setAttribute() {},
+      append(...items: unknown[]) { children.push(...items); }, replaceChildren(...items: unknown[]) { children.splice(0, children.length, ...items); },
+      hasChildNodes: () => children.length > 0 };
+    controls.push(node);
+    return node;
+  }
+  const document = { documentElement: { dataset: {} }, createElement, querySelectorAll: () => [], querySelector() {},
+    getElementById(id: string) {
+      if (!elements.has(id)) elements.set(id, createElement(id));
+      return elements.get(id);
+    } };
+  class Observer { observe() {} }
+  const source = readFileSync('src/sidecar/web/app.js', 'utf8').replace(/^import .*graph\.js';/, '');
+  const ui = runInNewContext(`${source}\n({apply, show, get board() { return board; }})`, {
+    document, URLSearchParams, location: { search: '' }, clearTimeout, setTimeout, Option: class {},
+    MutationObserver: Observer, ResizeObserver: Observer, matchMedia: () => ({}), requestAnimationFrame() {}, drawGraph() {},
+    getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.98 0.98 0.98)', getPropertyValue: () => 'white' }),
+    window: { addEventListener() {}, sidecar: { onWorkspaceChange() {}, getWorkspaceUris: () => new Promise(() => {}) } },
+    fetch: (url: string, init: RequestInit) => ({ ok: true, json: () => request(url, init.body as string) }),
+  });
+  return { ui, controls };
+}
+
+test('Members submits null across drivers until the model is edited, then preserves the edit', async t => {
+  const { snapshot } = await setup(t);
+  const models: unknown[] = [];
+  const { ui, controls } = pane((_, body) => { models.push(JSON.parse(body!).model); return {}; });
+  const state = snapshot();
+  ui.apply({ ...state, members: state.members.filter(m => m.member_id === 'worker_a') });
+  const driver = controls.find(c => c.ariaLabel === 'driver')!, model = controls.find(c => c.ariaLabel === 'model')!;
+  const form = controls.find(c => c.tag === 'form')!;
+  const change = (name: string) => { driver.value = name; driver.onchange(); };
+  change('codex');
+  assert.equal(model.value, '');
+  change('claude');
+  assert.equal(model.value, 'opus');
+  change('codex');
+  await form.onsubmit({ preventDefault() {} });
+  model.value = 'new-model';
+  model.oninput();
+  change('agy');
+  await form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(models, [null, 'new-model']);
+});
+
+const tick = () => new Promise<void>(done => setImmediate(done));
+
+test('Board finishes delayed pages, coalesces updates, resumes by cursor and rereads locked drafts on reveal', async t => {
+  const { ctx, selection, snapshot } = await setup(t);
+  const cursors: number[] = [], release = Promise.withResolvers<void>(), appended = Promise.withResolvers<void>();
+  const { ui } = pane(async url => {
+    const q = new URL(url, 'http://localhost').searchParams;
+    cursors.push(Number(q.get('after_id')));
+    if (cursors.length === 1) q.set('limit', '1');
+    const page = readView(selection, 'messages', q);
+    if (cursors.length === 2) await release.promise;
+    if (cursors.length === 3) await appended.promise;
+    return page;
+  });
+  appendEvent(ctx, 'blind_draft', { content: 'draft' }, { blind_group: 'g' });
+  appendEvent(ctx, 'message', { content: 'second' });
+  ui.apply(snapshot());
+  ui.show(2);
+  assert.deepEqual(cursors, []);
+  ui.show(1);
+  await tick();
+  for (const content of ['third', 'fourth']) {
+    appendEvent(ctx, 'message', { content });
+    ui.apply(snapshot());
+  }
+  assert.deepEqual(cursors, [0, 1]);
+  release.resolve();
+  await tick();
+  assert.equal(ui.board.events.length, 2);
+  assert.deepEqual(cursors, [0, 1, 2]);
+  appended.resolve();
+  await tick();
+  assert.equal(ui.board.events.length, 4);
+  assert.ok(ui.board.events[0].payload.locked);
+  ui.show(0);
+  reveal(ctx, 'g', ['coordinator']);
+  ui.apply(snapshot());
+  assert.deepEqual(cursors, [0, 1, 2]);
+  ui.show(3);
+  await tick();
+  assert.deepEqual(cursors, [0, 1, 2, 0]);
+  assert.equal(ui.board.events[0].payload.content, 'draft');
+  assert.equal(ui.board.blind_groups[0].locked, false);
+});
+
+test('Board retries an empty reveal page from zero without another update and ignores stale empty pages', async t => {
+  const { ctx, db, root, selection, snapshot } = await setup(t);
+  const workers = ['worker_a', 'worker_b'], cursors: number[] = [];
+  const empty = { empty: true, reason: 'NO_BOARD' }, stale = Promise.withResolvers<typeof empty>();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { ui, controls } = pane(url => {
+    const q = new URL(url, 'http://localhost').searchParams;
+    cursors.push(Number(q.get('after_id')));
+    if (cursors.length === 2) return empty; // First read after reveal.
+    if (cursors.length === 4) return stale.promise; // Old swarm's pending append.
+    return readView({ ...selection, swarmId: q.get('swarm_id')! }, 'messages', q);
+  });
+  for (const callerId of workers) appendEvent({ ...ctx, callerId }, 'blind_draft', { content: `draft-${callerId}` }, { blind_group: 'g' });
+  ui.apply(snapshot());
+  ui.show(1);
+  await tick();
+  assert.ok(ui.board.blind_groups[0].locked);
+  reveal(ctx, 'g', workers);
+  ui.apply(snapshot());
+  await tick();
+  assert.deepEqual(cursors, [0, 0]);
+  t.mock.timers.tick(500);
+  await tick();
+  assert.deepEqual(cursors, [0, 0, 0]);
+  assert.equal(ui.board.blind_groups[0].locked, false);
+  const feed = controls.find(c => c.tag === 'feed')!;
+  for (const id of workers) assert.ok(JSON.stringify(feed.children).includes(`draft-${id}`));
+
+  appendEvent(ctx, 'message', { content: 'old' });
+  ui.apply(snapshot());
+  await tick();
+  const next = await initSwarm(db, root, 'next');
+  ui.apply(snapshot());
+  await tick();
+  const current = ui.board;
+  assert.equal(current.swarm_id, next);
+  stale.resolve(empty);
+  await tick();
+  t.mock.timers.tick(2000);
+  await tick();
+  assert.deepEqual(cursors, [0, 0, 0, 3, 0]);
+  assert.equal(ui.board, current);
+});
+
+test('Board preserves expanded drafts on plan-only updates and renders new messages', async t => {
+  const { ctx, root, selection, snapshot } = await setup(t);
+  appendEvent(ctx, 'blind_draft', { content: 'x'.repeat(300) }, { blind_group: 'g' });
+  reveal(ctx, 'g', ['coordinator']);
+  const { ui, controls } = pane(url => readView(selection, 'messages', new URL(url, 'http://localhost').searchParams));
+  ui.apply(snapshot());
+  ui.show(1);
+  await tick();
+  const feed = controls.find(c => c.tag === 'feed')!, article = feed.children[0];
+  const details = controls.find(c => c.tag === 'details')!;
+  details.open = true;
+  writeFileSync(join(root, '.x-swarm/plan.json'), JSON.stringify({ goal: { title: 'Updated' }, tasks: {},
+    threads: [{ id: 't', title: 'Plan', tasks: ['worker_a'] }] }));
+  ui.apply(snapshot());
+  await tick();
+  assert.equal(controls.find(c => c.tag === 'title')!.textContent, 'Updated');
+  assert.equal(feed.children[0], article);
+  assert.ok(details.open);
+  appendEvent(ctx, 'message', { content: 'new message' });
+  ui.apply(snapshot());
+  await tick();
+  assert.match(JSON.stringify(feed.children), /new message/);
+});

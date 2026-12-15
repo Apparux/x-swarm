@@ -17,6 +17,14 @@ disable-model-invocation: true
    - 对 `coordinator` 传 `driver="agy", model="claude-opus-5-5-high", effort=null`。告知用户这只更新台账，MCP 无法热换主会话模型；要实际切换请在客户端换模型或用 `agy --model claude-opus-5-5-high` 重启再续办。
 3. `swarm_status` 复核后用 `board_post(stage="DESIGN_BLIND")` 公示编队。定向消息用 `target_id`，正文 @ 不派单。单条正文上限 64 KiB，大材料贴文件路径和摘要。读板按 `next_after_id` 续读，单条预览不足时从原游标提高 `max_bytes` 重读。
 
+建队后及目标、分工变更时，主控更新 `<repo_root>/.x-swarm/plan.json`（UTF-8，≤ 64 KiB）。只写：
+- `goal: {title, line?}` 与 `tasks: {成员 ID: 一句话职责}`；
+- `threads: [{id, title, goal?, tasks: [成员 ID]}]`，按交付成果分 1~6 条工作线。
+
+运行状态、阻塞、裁决与进度只看消息板，不写入计划，也不增设 narrator。
+仅在 Antigravity Desktop App 中且插件已启用运行时，建队或续办首次公示编队可附一次
+[X-Swarm](sidecar://x-swarm/xswarm_board/) 打开右侧看板；CLI 不输出。
+
 ## 1 · DESIGN_BLIND
 
 复杂或开放问题调用 `swarm_blind_round(blind_group="design-r<N>", prompts={worker_a: ..., worker_b: ...})`。逐份 Brief 要求只读、独立 `blind_submit(stage="DESIGN_BLIND", blind_group="design-r<N>", round=N, content=...)`，不经公开消息传草案。双方交齐后，调用 `blind_reveal`，传同组及完整 `expected_members=["worker_a","worker_b"]` 原子开牌；缺谁补谁，不缩短名单。开牌后从 `after_id=0` 重读。
