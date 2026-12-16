@@ -87,7 +87,17 @@ export function getMember(db: DatabaseSync, swarmId: string, id: string) {
 export function getSwarm(db: DatabaseSync, swarmId: string) {
   const row = db.prepare('SELECT * FROM swarms WHERE id = ?').get(swarmId);
   if (!row) throw new BoardError('UNKNOWN_SWARM', 'No such swarm');
-  return row as { repo_root: string; base_commit: string; status: string; halted_reason: string | null };
+  return row as {
+    id: string;
+    goal: string;
+    preset_name: string;
+    repo_root: string;
+    base_commit: string;
+    status: string;
+    halted_reason: string | null;
+    created_at: string;
+    updated_at: string;
+  };
 }
 
 export function requireActive(db: DatabaseSync, swarmId: string) {
