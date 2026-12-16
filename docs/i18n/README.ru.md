@@ -41,7 +41,7 @@
   - **Четырёхпозиционные вердикты и предохранитель на 3 раунда**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER` и `APPROVE`. Достижение 3 отдельных раундов `ACCEPT_FIX` на одном этапе автоматически переводит рой в состояние `HALTED` и блокирует дальнейшую отправку задач.
   - **Принудительная проверка через Stop-Hook**: `hooks/stop-audit-check.mjs` предотвращает преждевременное завершение работы при отсутствии `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, чистой интеграции worktree или вызова `swarm_finish`.
 - **Изолированные параллельные Git worktree**
-  - Каждый воркер в режиме `write` работает в собственной копии `.x-swarm/wt/<member_id>` на ветке `x-swarm/<swarm_id>/<member_id>`, что исключает конфликты файлов при параллельной разработке.
+  - Каждый воркер в режиме `write` работает в собственной копии `.x-swarm/wt/<swarm_id>/<member_id>` на ветке `x-swarm/<swarm_id>/<member_id>`, что исключает конфликты файлов при параллельной разработке.
   - `swarm_finish` проверяет оба одобрения аудита, чистоту состояния worktree и интеграцию через `git merge` / эквивалентный `git cherry-pick` перед удалением worktree и переводом статуса в `COMPLETED`.
 - **Нулевой расход токенов в простое и восстановление сессии по `@mention`**
   - Дочерние процессы агентов завершаются сразу после каждого хода (0 токенов в простое, никаких долгоживущих фоновых циклов).
@@ -108,7 +108,7 @@
 |---|---|---|
 | **1. `DESIGN_BLIND`** | Параллельные независимые предложения от воркеров разных вендоров | Черновики остаются в SQLite с флагом `blind_locked = 1`, пока не отчитаются все ожидаемые участники; атомарный `blind_reveal` раскрывает все черновики одновременно. |
 | **2. `PRE_AUDIT`** | Состязательная проверка плана до написания бизнес-кода | Координатор фиксирует отдельные решения `cast_verdict` (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Задачи в режиме `write` заблокированы, пока координатор не выдаст `PRE_AUDIT APPROVE`. |
-| **3. `EXECUTION`** | Параллельная разработка в изолированных Git worktree | По одному worktree на каждого воркера в режиме `write` (`.x-swarm/wt/<member_id>`). Обратная связь пользователя передаётся дословно через `swarm_resume_feedback` с использованием сохранённого `session_id`. |
+| **3. `EXECUTION`** | Параллельная разработка в изолированных Git worktree | По одному worktree на каждого воркера в режиме `write` (`.x-swarm/wt/<swarm_id>/<member_id>`). Обратная связь пользователя передаётся дословно через `swarm_resume_feedback` с использованием сохранённого `session_id`. |
 | **4. `FINAL_AUDIT`** | Инспекция реального diff (`V1`) + регрессионные тесты в целевом worktree (`V2`) | Верификаторы проверяют `get_worktree_diff` и/или запускают тесты в режиме `verify` (`target_member_id`). Требуется `FINAL_AUDIT APPROVE` от координатора строго после `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | Merge/cherry-pick в целевую ветку, прогон регрессии, очистка | `swarm_finish` проверяет интеграцию веток и чистоту рабочих копий перед удалением worktree/веток. Любой этап, достигший 3 отдельных раундов `ACCEPT_FIX`, останавливается (`HALTED`) для вмешательства человека. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # Удалить оставшиеся worktree x-swarm
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

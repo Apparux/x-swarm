@@ -41,7 +41,7 @@ Każdą rolę — **Coordinator**, **Workers** oraz **Verifiers** — można dow
   - **Czterostanowe werdykty i wyłącznik awaryjny po 3 rundach**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER` oraz `APPROVE`. Osiągnięcie 3 odrębnych rund `ACCEPT_FIX` na tym samym etapie automatycznie przełącza rój w stan `HALTED` i blokuje wszelkie dalsze zlecenia.
   - **Egzekwowanie przez Stop-Hook**: `hooks/stop-audit-check.mjs` zapobiega przedwczesnemu zakończeniu, gdy brakuje `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, czystej integracji drzewa roboczego lub `swarm_finish`.
 - **Izolowane równoległe drzewa robocze Git (`git worktree`)**
-  - Każdy worker `write` działa we własnej kopii roboczej `.x-swarm/wt/<member_id>` na gałęzi `x-swarm/<swarm_id>/<member_id>`, zapobiegając kolizjom plików podczas równoległego wykonywania zadań.
+  - Każdy worker `write` działa we własnej kopii roboczej `.x-swarm/wt/<swarm_id>/<member_id>` na gałęzi `x-swarm/<swarm_id>/<member_id>`, zapobiegając kolizjom plików podczas równoległego wykonywania zadań.
   - `swarm_finish` weryfikuje oba zatwierdzenia audytu, czysty stan drzewa roboczego oraz integrację przez `git merge` / równoważne `git cherry-pick` przed usunięciem drzew roboczych i oznaczeniem `COMPLETED`.
 - **Oczekiwanie w bezczynności bez tokenów i wznawianie sesji przez `@mention`**
   - Procesy potomne agentów kończą działanie natychmiast po każdej turze (0 tokenów w bezczynności, brak stale działających pętli demona).
@@ -108,7 +108,7 @@ Natywnie osadzona w pomocniczym panelu bocznym Antigravity (`AUX_PANE`) z aktual
 |---|---|---|
 | **1. `DESIGN_BLIND`** | Równoległe, niezależne propozycje od workerów różnych dostawców | Szkice pozostają zablokowane w SQLite (`blind_locked = 1`), dopóki każdy oczekiwany członek nie prześle propozycji; atomowe `blind_reveal` odblokowuje wszystkie szkice jednocześnie. |
 | **2. `PRE_AUDIT`** | Kontradyktoryjny przegląd planu przed napisaniem jakiegokolwiek kodu biznesowego | Coordinator rejestruje indywidualne decyzje `cast_verdict` (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Zlecenia zapisu pozostają zablokowane do czasu wydania `PRE_AUDIT APPROVE` przez coordinatora. |
-| **3. `EXECUTION`** | Równoległe kodowanie w izolowanych drzewach roboczych Git | Jedno drzewo robocze na workera z prawem zapisu (`.x-swarm/wt/<member_id>`). Uwagi użytkownika są przekazywane dosłownie przez `swarm_resume_feedback` z użyciem zapisanego `session_id`. |
+| **3. `EXECUTION`** | Równoległe kodowanie w izolowanych drzewach roboczych Git | Jedno drzewo robocze na workera z prawem zapisu (`.x-swarm/wt/<swarm_id>/<member_id>`). Uwagi użytkownika są przekazywane dosłownie przez `swarm_resume_feedback` z użyciem zapisanego `session_id`. |
 | **4. `FINAL_AUDIT`** | Rzeczywista inspekcja diffów (`V1`) + testy regresyjne w docelowym worktree (`V2`) | Weryfikatory sprawdzają `get_worktree_diff` i/lub uruchamiają testy w trybie `verify` (`target_member_id`). Wymaga `FINAL_AUDIT APPROVE` od coordinatora ściśle po `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | Merge/cherry-pick do gałęzi docelowej, uruchomienie regresji, sprzątanie | `swarm_finish` weryfikuje integrację gałęzi i czyste kopie robocze przed usunięciem worktree i gałęzi. Każdy etap osiągający 3 odrębne rundy `ACCEPT_FIX` zatrzymuje się (`HALTED`), oczekując na interwencję człowieka. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # Usuń wszelkie pozostałe worktree x-swarm
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

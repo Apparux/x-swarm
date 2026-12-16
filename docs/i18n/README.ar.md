@@ -41,7 +41,7 @@
   - **أحكام رباعية الحالات وقاطع دائرة من 3 جولات**: `ACCEPT_FIX` و`REJECT_OVERENGINEERING` و`DEFER` و`APPROVE`. الوصول إلى 3 جولات متميزة من `ACCEPT_FIX` في المرحلة نفسها يضع السرب تلقائيًا في حالة `HALTED` ويمنع جميع الإرسالات اللاحقة.
   - **الفرض عبر خطّاف التوقف (Stop-Hook)**: يمنع `hooks/stop-audit-check.mjs` الإنهاء المبكر عند غياب `PRE_AUDIT APPROVE` أو `FINAL_AUDIT APPROVE` أو دمج شجرة العمل النظيف أو `swarm_finish`.
 - **أشجار عمل Git متوازية ومعزولة**
-  - يعمل كل وكيل بوضع `write` في نسخة عمله الخاصة ضمن `.x-swarm/wt/<member_id>` على الفرع `x-swarm/<swarm_id>/<member_id>`، مما يمنع تضارب الملفات أثناء التنفيذ المتوازي.
+  - يعمل كل وكيل بوضع `write` في نسخة عمله الخاصة ضمن `.x-swarm/wt/<swarm_id>/<member_id>` على الفرع `x-swarm/<swarm_id>/<member_id>`، مما يمنع تضارب الملفات أثناء التنفيذ المتوازي.
   - يتحقق `swarm_finish` من كلتا موافقتي التدقيق، ونظافة حالة شجرة العمل، وتكامل `git merge` أو ما يكافئه عبر `git cherry-pick` قبل إزالة أشجار العمل ووسم المهمة بـ `COMPLETED`.
 - **انتظار خامل بدون استهلاك للتوكنز واستئناف الجلسات عبر `@mention`**
   - تنهي عمليات الوكلاء الفرعية تنفيذها فور انتهاء كل دورة (0 توكنز أثناء الخمول، دون حلقات daemon طويلة الأمد).
@@ -108,7 +108,7 @@
 |---|---|---|
 | **1. `DESIGN_BLIND`** | مقترحات مستقلة متوازية من وكلاء عبر المزوّدين | تبقى المسودات بحالة `blind_locked = 1` في SQLite حتى يقدّم كل عضو متوقّع مسودته؛ يفتح `blind_reveal` الذرّي جميع المسودات دفعة واحدة. |
 | **2. `PRE_AUDIT`** | مراجعة تنافسية للخطة قبل كتابة أي شيفرة عمل | يسجّل المنسّق قرارات `cast_verdict` الفردية (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). تبقى إرسالات الكتابة محظورة حتى يصدر المنسّق `PRE_AUDIT APPROVE`. |
-| **3. `EXECUTION`** | برمجة متوازية في أشجار عمل Git معزولة | شجرة عمل واحدة لكل وكيل كتابة (`.x-swarm/wt/<member_id>`). تُنقل ملاحظات المستخدم حرفيًا عبر `swarm_resume_feedback` باستخدام `session_id` المحفوظ. |
+| **3. `EXECUTION`** | برمجة متوازية في أشجار عمل Git معزولة | شجرة عمل واحدة لكل وكيل كتابة (`.x-swarm/wt/<swarm_id>/<member_id>`). تُنقل ملاحظات المستخدم حرفيًا عبر `swarm_resume_feedback` باستخدام `session_id` المحفوظ. |
 | **4. `FINAL_AUDIT`** | فحص الفروقات الحقيقية (`V1`) + اختبارات التراجع على شجرة العمل المستهدفة (`V2`) | يفحص المدقّقون `get_worktree_diff` و/أو يشغّلون الاختبارات في وضع `verify` (`target_member_id`). يتطلب `FINAL_AUDIT APPROVE` من المنسّق حصريًا بعد `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | الدمج أو cherry-pick إلى الفرع المستهدف، تشغيل اختبارات التراجع، التنظيف | يتحقق `swarm_finish` من تكامل الفرع ونظافة نسخ العمل قبل حذف أشجار العمل/الفروع. أي مرحلة تصل إلى 3 جولات متميزة من `ACCEPT_FIX` تتوقف (`HALTED`) للتدخل البشري. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # إزالة أي أشجار عمل متبقية خاصة بـ x-swarm
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

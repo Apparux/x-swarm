@@ -41,7 +41,7 @@
   - **פסיקות בארבעה מצבים ומפסק פחת (Circuit Breaker) של 3 סבבים**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER` ו-`APPROVE`. הגעה ל-3 סבבי `ACCEPT_FIX` מובחנים באותו שלב מעבירה אוטומטית את הנחיל למצב `HALTED` וחוסמת כל שיגור נוסף.
   - **אכיפה באמצעות Stop-Hook**: הקובץ `hooks/stop-audit-check.mjs` מונע סיום מוקדם כאשר חסרים `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, מיזוג נקי של עץ העבודה, או `swarm_finish`.
 - **עצי עבודה מבודדים ומקביליים ב-Git**
-  - כל worker במצב `write` פועל ב-checkout משלו בנתיב `.x-swarm/wt/<member_id>` על הענף `x-swarm/<swarm_id>/<member_id>`, מה שמונע התנגשויות קבצים בזמן הרצה מקבילית.
+  - כל worker במצב `write` פועל ב-checkout משלו בנתיב `.x-swarm/wt/<swarm_id>/<member_id>` על הענף `x-swarm/<swarm_id>/<member_id>`, מה שמונע התנגשויות קבצים בזמן הרצה מקבילית.
   - `swarm_finish` מאמת את שני אישורי הביקורת, מצב עץ עבודה נקי, ואינטגרציית `git merge` או `git cherry-pick` שקולה לפני מחיקת עצי העבודה וסימון המשימה כ-`COMPLETED`.
 - **המתנה ללא צריכת טוקנים וחידוש סשנים באמצעות `@mention`**
   - תהליכי סוכן משניים מסתיימים מיד בתום כל תור (0 טוקנים בהמתנה, ללא לולאות daemon ארוכות טווח).
@@ -108,7 +108,7 @@
 |---|---|---|
 | **1. `DESIGN_BLIND`** | הצעות עצמאיות מקביליות מ-workers חוצי-ספקים | הטיוטות נשארות בסטטוס `blind_locked = 1` ב-SQLite עד שכל החברים המצופים מגישים; `blind_reveal` אטומי פותח את כל הטיוטות יחד. |
 | **2. `PRE_AUDIT`** | סקירת תוכנית אדברסריאלית לפני כתיבת קוד עסקי כלשהו | המתאם מתעד החלטות `cast_verdict` פרטניות (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). משימות כתיבה נשארות חסומות עד שהמתאם מוציא `PRE_AUDIT APPROVE`. |
-| **3. `EXECUTION`** | קידוד מקבילי בעצי עבודה מבודדים ב-Git | עץ עבודה אחד לכל write worker (`.x-swarm/wt/<member_id>`). משוב המשתמש מועבר מילה במילה דרך `swarm_resume_feedback` באמצעות `session_id` השמור. |
+| **3. `EXECUTION`** | קידוד מקבילי בעצי עבודה מבודדים ב-Git | עץ עבודה אחד לכל write worker (`.x-swarm/wt/<swarm_id>/<member_id>`). משוב המשתמש מועבר מילה במילה דרך `swarm_resume_feedback` באמצעות `session_id` השמור. |
 | **4. `FINAL_AUDIT`** | בדיקת diff אמיתי (`V1`) + בדיקת רגרסיה על עץ העבודה היעד (`V2`) | המאמתים בודקים את `get_worktree_diff` ו/או מריצים בדיקות במצב `verify` (`target_member_id`). מחייב `FINAL_AUDIT APPROVE` מהמתאם אך ורק לאחר `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | מיזוג או cherry-pick לענף היעד, הרצת רגרסיה, ניקוי | `swarm_finish` מאמת שילוב ענפים ועצים נקיים לפני מחיקת עצי עבודה/ענפים. כל שלב שמגיע ל-3 סבבי `ACCEPT_FIX` מובחנים נעצר (`HALTED`) להתערבות אנושית. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # הסרת עצי עבודה של x-swarm שנותרו
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

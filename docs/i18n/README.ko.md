@@ -41,7 +41,7 @@
   - **4상태 판정 및 3라운드 자동 차단**: Coordinator가 항목별로 `ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER` / `APPROVE`를 기록합니다. 동일 단계에서 서로 다른 라운드의 `ACCEPT_FIX`가 누적 3회에 도달하면 자동으로 `HALTED` 상태로 전환되어 이후 모든 작업 배분을 차단합니다.
   - **Stop Hook 강제 게이트**: [hooks/stop-audit-check.mjs](../../hooks/stop-audit-check.mjs)가 `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, Worktree 정리, 또는 `swarm_finish` 호출 없이 조기 종료하는 것을 차단합니다.
 - **독립 Git Worktree 병렬 격리 및 안전한 병합**
-  - 각 `write` Worker는 전용 `.x-swarm/wt/<member_id>` 체크아웃과 `x-swarm/<swarm_id>/<member_id>` 브랜치에서 독립적으로 작업해 병렬 코딩 충돌을 원천 차단합니다.
+  - 각 `write` Worker는 전용 `.x-swarm/wt/<swarm_id>/<member_id>` 체크아웃과 `x-swarm/<swarm_id>/<member_id>` 브랜치에서 독립적으로 작업해 병렬 코딩 충돌을 원천 차단합니다.
   - `swarm_finish`는 두 단계의 감사 승인, 깨끗한 작업 공간 상태, 그리고 대상 브랜치로의 `git merge` 또는 패치 동등 `git cherry-pick` 반영 여부를 검증한 뒤에야 Worktree를 정리하고 `COMPLETED`로 표시합니다.
 - **제로 토큰 유휴 대기 및 `@mention` 세션 재개**
   - 서브 에이전트 프로세스는 한 턴이 끝나면 즉시 종료되며(유휴 토큰 소비 0, 상주 폴링 데몬 없음), 저장된 `session_id`(`agy --conversation` / `claude --resume` / `codex exec resume`)를 통해 이전 대화 맥락을 정확히 이어갑니다.
@@ -107,7 +107,7 @@ Antigravity 오른쪽 보조 창(`AUX_PANE`)에 네이티브로 내장되며 실
 |---|---|---|
 | **1. `DESIGN_BLIND`** | 크로스 벤더 Worker들의 병렬 블라인드 초안 작성 | 초안은 SQLite에 `blind_locked = 1` 상태로 잠금 유지되며 전원이 제출할 때까지 동료에게 비공개됩니다. 전원 완료 시 `blind_reveal`로 원자적 일괄 공개됩니다. |
 | **2. `PRE_AUDIT`** | 코드 작성 전 적대적 설계 사전 감사 | Coordinator가 제1원리에 따라 항목별로 `cast_verdict`(`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`)를 기록합니다. `PRE_AUDIT APPROVE`가 발급되기 전까지 쓰기 작업 배분이 차단됩니다. |
-| **3. `EXECUTION`** | 독립 Git Worktree에서의 병렬 구현 | 각 쓰기 Worker가 `.x-swarm/wt/<member_id>`를 단독 점유합니다. 사용자 추가 피드백은 `swarm_resume_feedback`을 통해 원문 그대로 전달되며 저장된 `session_id`로 세션을 이어갑니다. |
+| **3. `EXECUTION`** | 독립 Git Worktree에서의 병렬 구현 | 각 쓰기 Worker가 `.x-swarm/wt/<swarm_id>/<member_id>`를 단독 점유합니다. 사용자 추가 피드백은 `swarm_resume_feedback`을 통해 원문 그대로 전달되며 저장된 `session_id`로 세션을 이어갑니다. |
 | **4. `FINAL_AUDIT`** | 실제 Diff 검증(`V1`) + 대상 Worktree 회귀 테스트(`V2`) | Verifier가 `get_worktree_diff`를 검토하고 `verify` 모드(`target_member_id`)로 대상 Worktree에서 직접 테스트를 실행합니다. 유효한 `PRE_AUDIT APPROVE` 이후 Coordinator의 `FINAL_AUDIT APPROVE`가 필수입니다. |
 | **5. `COMPLETED`** | 대상 브랜치 병합, 회귀 검증 및 정리 | `swarm_finish`가 브랜치 병합 상태와 깨끗한 체크아웃을 확인한 뒤 Worktree와 브랜치를 제거합니다. 어느 단계든 서로 다른 라운드의 `ACCEPT_FIX`가 3회에 도달하면 `HALTED`로 전환되어 사용자 개입을 요청합니다. |
 
@@ -210,8 +210,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # 남아 있는 x-swarm worktree 제거
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

@@ -41,7 +41,7 @@ Setiap peran—**Coordinator**, **Workers**, dan **Verifiers**—dapat ditetapka
   - **Putusan Empat Status & Pemutus Sirkuit 3 Putaran**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER`, dan `APPROVE`. Mencapai 3 putaran `ACCEPT_FIX` yang berbeda pada tahap yang sama secara otomatis mengubah status swarm menjadi `HALTED` dan memblokir semua pengiriman tugas berikutnya.
   - **Penegakan Stop-Hook**: `hooks/stop-audit-check.mjs` mencegah penyelesaian prematur ketika `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, integrasi worktree yang bersih, atau `swarm_finish` belum terpenuhi.
 - **Git Worktree Paralel Terisolasi**
-  - Setiap worker `write` bekerja di checkout `.x-swarm/wt/<member_id>` miliknya sendiri pada cabang `x-swarm/<swarm_id>/<member_id>`, mencegah bentrokan berkas selama eksekusi paralel.
+  - Setiap worker `write` bekerja di checkout `.x-swarm/wt/<swarm_id>/<member_id>` miliknya sendiri pada cabang `x-swarm/<swarm_id>/<member_id>`, mencegah bentrokan berkas selama eksekusi paralel.
   - `swarm_finish` memverifikasi kedua persetujuan audit, status worktree yang bersih, serta integrasi `git merge` / `git cherry-pick` yang setara sebelum menghapus worktree dan menandai `COMPLETED`.
 - **Tunggu Idle Nol-Token & Pemulihan Sesi `@mention`**
   - Proses agen anak langsung keluar setelah setiap giliran (0 token idle, tanpa loop daemon yang berjalan terus-menerus).
@@ -108,7 +108,7 @@ Tertanam secara native di panel samping tambahan Antigravity (`AUX_PANE`) dengan
 |---|---|---|
 | **1. `DESIGN_BLIND`** | Proposal independen paralel dari worker lintas vendor | Draf tetap berstatus `blind_locked = 1` di SQLite hingga setiap anggota yang diharapkan mengirim; `blind_reveal` atomik membuka kunci semua draf sekaligus. |
 | **2. `PRE_AUDIT`** | Tinjauan rencana adversarial sebelum kode bisnis apa pun ditulis | Coordinator mencatat keputusan `cast_verdict` individual (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Pengiriman tugas `write` tetap diblokir hingga coordinator menerbitkan `PRE_AUDIT APPROVE`. |
-| **3. `EXECUTION`** | Pengkodean paralel di Git worktree terisolasi | Satu worktree untuk setiap worker mode write (`.x-swarm/wt/<member_id>`). Umpan balik pengguna diteruskan apa adanya melalui `swarm_resume_feedback` menggunakan `session_id` tersimpan. |
+| **3. `EXECUTION`** | Pengkodean paralel di Git worktree terisolasi | Satu worktree untuk setiap worker mode write (`.x-swarm/wt/<swarm_id>/<member_id>`). Umpan balik pengguna diteruskan apa adanya melalui `swarm_resume_feedback` menggunakan `session_id` tersimpan. |
 | **4. `FINAL_AUDIT`** | Inspeksi diff nyata (`V1`) + regresi uji worktree target (`V2`) | Verifier memeriksa `get_worktree_diff` dan/atau menjalankan pengujian dalam mode `verify` (`target_member_id`). Memerlukan `FINAL_AUDIT APPROVE` dari coordinator tepat setelah `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | Merge/cherry-pick ke cabang target, jalankan regresi, bersihkan | `swarm_finish` memverifikasi integrasi cabang dan checkout bersih sebelum menghapus worktree/cabang. Tahap mana pun yang mencapai 3 putaran `ACCEPT_FIX` berbeda akan berhenti (`HALTED`) untuk intervensi manusia. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # Hapus worktree x-swarm yang tersisa
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

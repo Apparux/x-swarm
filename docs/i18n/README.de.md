@@ -41,7 +41,7 @@ Jede Rolle – **Coordinator**, **Workers** und **Verifiers** – lässt sich fr
   - **Vierstufige Verdicts & 3-Runden-Circuit-Breaker**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER` und `APPROVE`. Das Erreichen von 3 verschiedenen `ACCEPT_FIX`-Runden in derselben Phase versetzt den Schwarm automatisch in den Zustand `HALTED` und blockiert alle weiteren Dispatches.
   - **Stop-Hook-Durchsetzung**: `hooks/stop-audit-check.mjs` verhindert einen vorzeitigen Abschluss, wenn `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, eine saubere Worktree-Integration oder `swarm_finish` fehlt.
 - **Isolierte parallele Git-Worktrees**
-  - Jeder `write`-Worker arbeitet in seinem eigenen Checkout unter `.x-swarm/wt/<member_id>` auf dem Branch `x-swarm/<swarm_id>/<member_id>`, wodurch Dateikollisionen bei paralleler Ausführung verhindert werden.
+  - Jeder `write`-Worker arbeitet in seinem eigenen Checkout unter `.x-swarm/wt/<swarm_id>/<member_id>` auf dem Branch `x-swarm/<swarm_id>/<member_id>`, wodurch Dateikollisionen bei paralleler Ausführung verhindert werden.
   - `swarm_finish` prüft beide Audit-Freigaben, einen sauberen Worktree-Status sowie die Integration via `git merge` / äquivalentem `git cherry-pick`, bevor Worktrees entfernt und der Status `COMPLETED` gesetzt wird.
 - **Zero-Token-Leerlauf & `@mention`-Session-Wiederaufnahme**
   - Kind-Agentenprozesse beenden sich nach jedem Turn sofort (0 Leerlauf-Tokens, keine dauerhaft laufenden Daemon-Schleifen).
@@ -108,7 +108,7 @@ Nativ in Antigravitys Side-Pane (`AUX_PANE`) eingebettet, mit Live-SSE-Updates, 
 |---|---|---|
 | **1. `DESIGN_BLIND`** | Parallele, unabhängige Entwürfe von herstellerübergreifenden Workern | Entwürfe bleiben in SQLite mit `blind_locked = 1` gesperrt, bis jedes erwartete Mitglied eingereicht hat; ein atomares `blind_reveal` schaltet alle Entwürfe gleichzeitig frei. |
 | **2. `PRE_AUDIT`** | Adversarielle Planprüfung, bevor Geschäftslogik geschrieben wird | Der Coordinator erfasst einzelne `cast_verdict`-Entscheidungen (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Schreib-Dispatches bleiben blockiert, bis der Coordinator `PRE_AUDIT APPROVE` erteilt. |
-| **3. `EXECUTION`** | Parallele Implementierung in isolierten Git-Worktrees | Ein Worktree pro Write-Worker (`.x-swarm/wt/<member_id>`). Benutzer-Feedback wird über `swarm_resume_feedback` unter Verwendung der gespeicherten `session_id` wortgetreu weitergeleitet. |
+| **3. `EXECUTION`** | Parallele Implementierung in isolierten Git-Worktrees | Ein Worktree pro Write-Worker (`.x-swarm/wt/<swarm_id>/<member_id>`). Benutzer-Feedback wird über `swarm_resume_feedback` unter Verwendung der gespeicherten `session_id` wortgetreu weitergeleitet. |
 | **4. `FINAL_AUDIT`** | Reale Diff-Prüfung (`V1`) + Test-Regression im Ziel-Worktree (`V2`) | Verifier prüfen `get_worktree_diff` und/oder führen Tests im Modus `verify` (`target_member_id`) aus. Erfordert `FINAL_AUDIT APPROVE` durch den Coordinator strikt nach `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | Merge/Cherry-Pick in den Ziel-Branch, Regressionstest, Bereinigung | `swarm_finish` verifiziert die Branch-Integration und saubere Checkouts, bevor Worktrees/Branches gelöscht werden. Jede Phase mit 3 verschiedenen `ACCEPT_FIX`-Runden hält (`HALTED`) für manuelles Eingreifen an. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # Verbliebene x-swarm-Worktrees entfernen
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

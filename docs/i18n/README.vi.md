@@ -41,7 +41,7 @@ Mọi vai trò—**Coordinator**, **Workers**, và **Verifiers**—đều có th
   - **Phán quyết bốn trạng thái & bộ ngắt mạch 3 vòng**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER`, và `APPROVE`. Đạt 3 vòng `ACCEPT_FIX` riêng biệt trong cùng một giai đoạn sẽ tự động chuyển swarm sang `HALTED` và chặn mọi điều phối tiếp theo.
   - **Cưỡng chế qua Stop-Hook**: `hooks/stop-audit-check.mjs` ngăn hoàn tất sớm khi thiếu `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, tích hợp worktree sạch hoặc `swarm_finish`.
 - **Git worktree song song cô lập**
-  - Mỗi worker chế độ `write` hoạt động trong bản checkout `.x-swarm/wt/<member_id>` riêng trên nhánh `x-swarm/<swarm_id>/<member_id>`, tránh xung đột tệp khi thực thi song song.
+  - Mỗi worker chế độ `write` hoạt động trong bản checkout `.x-swarm/wt/<swarm_id>/<member_id>` riêng trên nhánh `x-swarm/<swarm_id>/<member_id>`, tránh xung đột tệp khi thực thi song song.
   - `swarm_finish` xác minh cả hai phê duyệt kiểm toán, trạng thái worktree sạch và tích hợp `git merge` / `git cherry-pick` tương đương trước khi xóa worktree và đánh dấu `COMPLETED`.
 - **Chờ nhàn rỗi 0 token & khôi phục phiên qua `@mention`**
   - Tiến trình tác tử con thoát ngay sau mỗi lượt (0 token nhàn rỗi, không có vòng lặp daemon chạy dài).
@@ -108,7 +108,7 @@ Mọi vai trò—**Coordinator**, **Workers**, và **Verifiers**—đều có th
 |---|---|---|
 | **1. `DESIGN_BLIND`** | Đề xuất độc lập song song từ các worker xuyên nhà cung cấp | Bản nháp giữ trạng thái `blind_locked = 1` trong SQLite cho đến khi mọi thành viên dự kiến nộp bài; `blind_reveal` nguyên tử mở khóa tất cả bản nháp cùng lúc. |
 | **2. `PRE_AUDIT`** | Rà soát kế hoạch đối kháng trước khi viết bất kỳ mã nghiệp vụ nào | Coordinator ghi nhận từng quyết định `cast_verdict` (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Các lệnh điều phối `write` bị chặn cho đến khi coordinator ban hành `PRE_AUDIT APPROVE`. |
-| **3. `EXECUTION`** | Lập trình song song trong các Git worktree cô lập | Một worktree cho mỗi worker chế độ write (`.x-swarm/wt/<member_id>`). Phản hồi của người dùng được chuyển nguyên văn qua `swarm_resume_feedback` bằng `session_id` đã lưu. |
+| **3. `EXECUTION`** | Lập trình song song trong các Git worktree cô lập | Một worktree cho mỗi worker chế độ write (`.x-swarm/wt/<swarm_id>/<member_id>`). Phản hồi của người dùng được chuyển nguyên văn qua `swarm_resume_feedback` bằng `session_id` đã lưu. |
 | **4. `FINAL_AUDIT`** | Kiểm tra diff thực tế (`V1`) + chạy kiểm thử hồi quy trên worktree đích (`V2`) | Verifier kiểm tra `get_worktree_diff` và/hoặc chạy kiểm thử ở chế độ `verify` (`target_member_id`). Yêu cầu `FINAL_AUDIT APPROVE` từ coordinator sau `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | Merge/cherry-pick vào nhánh đích, chạy hồi quy, dọn dẹp | `swarm_finish` xác minh tích hợp nhánh và checkout sạch trước khi xóa worktree/nhánh. Bất kỳ giai đoạn nào chạm 3 vòng `ACCEPT_FIX` riêng biệt sẽ dừng (`HALTED`) để chờ con người can thiệp. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # Xóa mọi worktree x-swarm còn sót lại
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

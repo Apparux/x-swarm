@@ -41,7 +41,7 @@ Cada papel — **Coordinator**, **Workers** e **Verifiers** — pode ser atribu�
   - **Vereditos de quatro estados e disjuntor de 3 rodadas**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER` e `APPROVE`. Atingir 3 rodadas distintas com `ACCEPT_FIX` na mesma etapa coloca automaticamente o enxame em `HALTED` e bloqueia todos os despachos seguintes.
   - **Aplicação via Stop-Hook**: `hooks/stop-audit-check.mjs` impede a conclusão prematura quando `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, integração limpa de worktrees ou `swarm_finish` estiverem ausentes.
 - **Git Worktrees paralelos e isolados**
-  - Cada worker `write` opera em seu próprio checkout `.x-swarm/wt/<member_id>` na branch `x-swarm/<swarm_id>/<member_id>`, evitando colisões de arquivos durante a execução paralela.
+  - Cada worker `write` opera em seu próprio checkout `.x-swarm/wt/<swarm_id>/<member_id>` na branch `x-swarm/<swarm_id>/<member_id>`, evitando colisões de arquivos durante a execução paralela.
   - `swarm_finish` verifica ambas as aprovações de auditoria, o estado limpo dos worktrees e a integração via `git merge` ou `git cherry-pick` equivalente antes de remover os worktrees e marcar `COMPLETED`.
 - **Espera ociosa com zero tokens e retomada de sessão por `@mention`**
   - Processos filhos de agentes encerram imediatamente após cada turno (0 tokens ociosos, sem loops de daemon em execução contínua).
@@ -108,7 +108,7 @@ Integrado nativamente ao painel lateral auxiliar do Antigravity (`AUX_PANE`) com
 |---|---|---|
 | **1. `DESIGN_BLIND`** | Propostas independentes em paralelo de workers de diferentes fornecedores | Os rascunhos permanecem com `blind_locked = 1` no SQLite até que cada membro esperado envie sua proposta; `blind_reveal` atômico desbloqueia todos os rascunhos de uma só vez. |
 | **2. `PRE_AUDIT`** | Revisão adversarial do plano antes de qualquer código de negócio ser escrito | O coordinator registra decisões individuais de `cast_verdict` (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Despachos de escrita ficam bloqueados até que o coordinator emita `PRE_AUDIT APPROVE`. |
-| **3. `EXECUTION`** | Programação paralela em Git worktrees isolados | Um worktree por worker `write` (`.x-swarm/wt/<member_id>`). O feedback do usuário é repassado literalmente via `swarm_resume_feedback` usando o `session_id` salvo. |
+| **3. `EXECUTION`** | Programação paralela em Git worktrees isolados | Um worktree por worker `write` (`.x-swarm/wt/<swarm_id>/<member_id>`). O feedback do usuário é repassado literalmente via `swarm_resume_feedback` usando o `session_id` salvo. |
 | **4. `FINAL_AUDIT`** | Inspeção real do diff (`V1`) + regressão de testes no worktree alvo (`V2`) | Verifiers inspecionam `get_worktree_diff` e/ou executam testes em modo `verify` (`target_member_id`). Exige `FINAL_AUDIT APPROVE` do coordinator estritamente após `PRE_AUDIT APPROVE`. |
 | **5. `COMPLETED`** | Merge/cherry-pick para a branch alvo, execução de regressão e limpeza | `swarm_finish` verifica a integração das branches e checkouts limpos antes de excluir worktrees/branches. Qualquer etapa que atinja 3 rodadas distintas de `ACCEPT_FIX` é interrompida (`HALTED`) para intervenção humana. |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # Remover quaisquer worktrees restantes do x-swarm
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

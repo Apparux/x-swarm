@@ -41,7 +41,7 @@
   - **四态裁决 & 3 轮自动熔断**：主控逐条签发 `ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER` / `APPROVE`；同一阶段累计 3 个不同轮次的 `ACCEPT_FIX` 自动置 `HALTED` 并阻止一切后续派单。
   - **Stop Hook 强门禁**：[hooks/stop-audit-check.mjs](hooks/stop-audit-check.mjs) 拦截缺少 `PRE_AUDIT APPROVE`、`FINAL_AUDIT APPROVE`、未清理 Worktree 或未调用 `swarm_finish` 的提前收尾。
 - **独立 Git Worktree 并行隔离与安全合入**
-  - 每个 `write` 施工者独占 `.x-swarm/wt/<member_id>` 目录与 `x-swarm/<swarm_id>/<member_id>` 分支，并行编码零冲突。
+  - 每个 `write` 施工者独占 `.x-swarm/wt/<swarm_id>/<member_id>` 目录与 `x-swarm/<swarm_id>/<member_id>` 分支，并行编码零冲突。
   - `swarm_finish` 强校验两阶段主控批准、工作区干净，以及分支已 `git merge` 或补丁等价 `git cherry-pick` 到目标分支，确认无误后才清理 Worktree 并标记 `COMPLETED`。
 - **零 Token 空闲等待 & `@mention` 精准续聊**
   - 子代理单轮完成即退出进程（0 空闲 Token、无常驻轮询守护进程），通过 `session_id`（`agy --conversation` / `claude --resume` / `codex exec resume`）精准续接原上下文。
@@ -107,7 +107,7 @@
 |---|---|---|
 | **1. `DESIGN_BLIND`** | 跨厂商并行盲思独立起稿 | 草案在 SQLite 中保持 `blind_locked = 1`，全员交齐前同伴不可见；齐稿后原子 `blind_reveal` 开牌。 |
 | **2. `PRE_AUDIT`** | 写代码前进行对抗式方案预审 | 主控按第一性原理逐条 `cast_verdict`（`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`），未获主控 `PRE_AUDIT APPROVE` 前禁止派发写任务。 |
-| **3. `EXECUTION`** | 独立 Git Worktree 并行编码 | 每名写成员独占 `.x-swarm/wt/<member_id>`；用户补充意见通过 `swarm_resume_feedback` 逐字透传并沿用原 `session_id` 续聊。 |
+| **3. `EXECUTION`** | 独立 Git Worktree 并行编码 | 每名写成员独占 `.x-swarm/wt/<swarm_id>/<member_id>`；用户补充意见通过 `swarm_resume_feedback` 逐字透传并沿用原 `session_id` 续聊。 |
 | **4. `FINAL_AUDIT`** | 真实 Diff 审阅（V1）+ 测试回归（V2） | 验证器审阅 `get_worktree_diff`，并在 `verify` 模式下传 `target_member_id` 直接在目标 Worktree 跑测试；须在有效预审批准之后签发主控 `FINAL_AUDIT APPROVE`。 |
 | **5. `COMPLETED`** | 合入目标分支、跑回归并清理 | `swarm_finish` 校验两阶段批准、分支已合并且工作区干净后再清理 Worktree；任一阶段 `ACCEPT_FIX` 满 3 轮自动 `HALTED` 交还人工决策。 |
 
@@ -210,8 +210,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # 移除残留的 x-swarm worktree（如有）
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

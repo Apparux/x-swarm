@@ -41,7 +41,7 @@
   - **4 状態裁定 & 3 ラウンド自動遮断**：Coordinator は項目ごとに `ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER` / `APPROVE` を発行します。同一ステージで異なるラウンドの `ACCEPT_FIX` が累計 3 回に達すると自動的に `HALTED` 状態となり、以降のディスパッチをすべてブロックします。
   - **Stop Hook 強制ゲート**：[hooks/stop-audit-check.mjs](../../hooks/stop-audit-check.mjs) により、`PRE_AUDIT APPROVE`、`FINAL_AUDIT APPROVE`、Worktree のクリーンな統合、または `swarm_finish` を欠いたままの早期終了を阻止します。
 - **独立 Git Worktree による並列分離と安全な統合**
-  - 各 `write` 担当 Worker は専用の `.x-swarm/wt/<member_id>` 作業ツリーと `x-swarm/<swarm_id>/<member_id>` ブランチ上で作業し、並列コーディング時のファイル競合を排除します。
+  - 各 `write` 担当 Worker は専用の `.x-swarm/wt/<swarm_id>/<member_id>` 作業ツリーと `x-swarm/<swarm_id>/<member_id>` ブランチ上で作業し、並列コーディング時のファイル競合を排除します。
   - `swarm_finish` は両段階の監査承認、クリーンな Worktree 状態、およびターゲットブランチへの `git merge` またはパッチ等価な `git cherry-pick` の完了を検証したうえで Worktree を削除し、`COMPLETED` として確定します。
 - **ゼロトークン待機 & `@mention` セッション再開**
   - サブエージェントのプロセスは各ターン完了後に即座に終了します（アイドル時のトークン消費ゼロ、常駐ポーリングデーモン不要）。再開時は保存済みの `session_id`（`agy --conversation` / `claude --resume` / `codex exec resume`）で元のコンテキストを正確に引き継ぎます。
@@ -107,7 +107,7 @@ Antigravity の右サイドペイン（`AUX_PANE`）にネイティブ統合さ�
 |---|---|---|
 | **1. `DESIGN_BLIND`** | クロスベンダー Worker による並列ブラインド設計 | 設計案は SQLite 上で `blind_locked = 1` のまま保持され、全員が提出するまで他者から見えません。全員完了後、`blind_reveal` によりアトミックに一斉公開されます。 |
 | **2. `PRE_AUDIT`** | 実装前の対抗的プラン事前監査 | Coordinator が第一原理に基づき個別に `cast_verdict`（`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`）を記録します。`PRE_AUDIT APPROVE` が発行されるまで書き込みタスクのディスパッチは禁止されます。 |
-| **3. `EXECUTION`** | 独立 Git Worktree での並列コーディング | 各 `write` メンバーが `.x-swarm/wt/<member_id>` を専有します。ユーザーの追加フィードバックは `swarm_resume_feedback` 経由で原文のまま渡され、保存済みの `session_id` で会話が再開されます。 |
+| **3. `EXECUTION`** | 独立 Git Worktree での並列コーディング | 各 `write` メンバーが `.x-swarm/wt/<swarm_id>/<member_id>` を専有します。ユーザーの追加フィードバックは `swarm_resume_feedback` 経由で原文のまま渡され、保存済みの `session_id` で会話が再開されます。 |
 | **4. `FINAL_AUDIT`** | 実 Diff レビュー（V1）+ 対象 Worktree 回帰テスト（V2） | Verifier が `get_worktree_diff` を検査し、`verify` モードでは `target_member_id` を指定して対象 Worktree 上で直接テストを実行します。有効な `PRE_AUDIT APPROVE` の後に Coordinator の `FINAL_AUDIT APPROVE` が必要です。 |
 | **5. `COMPLETED`** | ターゲットブランチへの統合・回帰実行・クリーンアップ | `swarm_finish` が統合済みブランチとクリーンな状態を検証してから Worktree／ブランチを削除します。いずれかのステージで異なるラウンドの `ACCEPT_FIX` が 3 回に達すると `HALTED` となり、人の判断へ引き渡されます。 |
 
@@ -210,8 +210,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # 残存する x-swarm worktree を削除（存在する場合）
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

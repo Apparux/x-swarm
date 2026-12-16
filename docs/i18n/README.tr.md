@@ -41,7 +41,7 @@ Her rol — **Coordinator**, **Workers** ve **Verifiers** — yerel CLI yetenekl
   - **Dört Durumlu Kararlar ve 3 Turluk Devre Kesici**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER` ve `APPROVE`. Aynı aşamada 3 ayrı `ACCEPT_FIX` turuna ulaşılması sürüyü otomatik olarak `HALTED` durumuna geçirir ve sonraki tüm görev dağıtımlarını engeller.
   - **Stop-Hook Zorunluluğu**: `hooks/stop-audit-check.mjs`, `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, temiz worktree entegrasyonu veya `swarm_finish` eksik olduğunda erken tamamlanmayı engeller.
 - **İzole Paralel Git Worktree'leri**
-  - Her `write` çalışanı, paralel yürütme sırasında dosya çakışmalarını önlemek için `x-swarm/<swarm_id>/<member_id>` dalında kendi `.x-swarm/wt/<member_id>` kopyasında çalışır.
+  - Her `write` çalışanı, paralel yürütme sırasında dosya çakışmalarını önlemek için `x-swarm/<swarm_id>/<member_id>` dalında kendi `.x-swarm/wt/<swarm_id>/<member_id>` kopyasında çalışır.
   - `swarm_finish`, worktree'leri kaldırmadan ve durumu `COMPLETED` olarak işaretlemeden önce her iki denetim onayını, temiz worktree durumunu ve `git merge` / eşdeğer `git cherry-pick` entegrasyonunu doğrular.
 - **Boşta Sıfır Token Bekleme ve `@mention` ile Oturum Sürdürme**
   - Alt ajan süreçleri her turdan hemen sonra sonlanır (boşta 0 token, uzun süre çalışan arka plan döngüleri yok).
@@ -108,7 +108,7 @@ Antigravity'nin yardımcı yan bölmesine (`AUX_PANE`) yerleşik olarak entegre 
 |---|---|---|
 | **1. `DESIGN_BLIND`** | Çapraz sağlayıcılı çalışanlardan paralel bağımsız öneriler | Beklenen her üye gönderim yapana kadar taslaklar SQLite'ta `blind_locked = 1` olarak kalır; atomik `blind_reveal` tüm taslakların kilidini aynı anda açar. |
 | **2. `PRE_AUDIT`** | Herhangi bir iş kodu yazılmadan önce çekişmeli plan incelemesi | Koordinatör tekil `cast_verdict` kararlarını kaydeder (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Koordinatör `PRE_AUDIT APPROVE` verene kadar yazma (`write`) görevlendirmeleri engelli kalır. |
-| **3. `EXECUTION`** | İzole Git worktree'lerinde paralel kodlama | Her `write` çalışanı için bir worktree (`.x-swarm/wt/<member_id>`). Kullanıcı geri bildirimi, kayıtlı `session_id` kullanılarak `swarm_resume_feedback` üzerinden kelimesi kelimesine aktarılır. |
+| **3. `EXECUTION`** | İzole Git worktree'lerinde paralel kodlama | Her `write` çalışanı için bir worktree (`.x-swarm/wt/<swarm_id>/<member_id>`). Kullanıcı geri bildirimi, kayıtlı `session_id` kullanılarak `swarm_resume_feedback` üzerinden kelimesi kelimesine aktarılır. |
 | **4. `FINAL_AUDIT`** | Gerçek diff incelemesi (`V1`) + hedef worktree test regresyonu (`V2`) | Doğrulayıcılar `get_worktree_diff` çıktısını inceler ve/veya `verify` modunda (`target_member_id`) testleri çalıştırır. Kesinlikle `PRE_AUDIT APPROVE` sonrasında koordinatörün `FINAL_AUDIT APPROVE` onayını gerektirir. |
 | **5. `COMPLETED`** | Hedef dala merge/cherry-pick, regresyon koşumu, temizlik | `swarm_finish`, worktree/dalları silmeden önce dal entegrasyonunu ve temiz çalışma kopyalarını doğrular. 3 ayrı `ACCEPT_FIX` turuna ulaşan herhangi bir aşama insan müdahalesi için durdurulur (`HALTED`). |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # Kalan x-swarm worktree'lerini kaldır
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 

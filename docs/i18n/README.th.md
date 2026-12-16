@@ -41,7 +41,7 @@
   - **คำตัดสินสี่สถานะและ Circuit Breaker 3 รอบ**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER` และ `APPROVE` หากเกิดรอบ `ACCEPT_FIX` ที่แตกต่างกันครบ 3 รอบในสเตจเดียวกัน ระบบจะปรับสถานะ swarm เป็น `HALTED` โดยอัตโนมัติและบล็อกการสั่งงานเพิ่มเติมทั้งหมด
   - **การบังคับใช้ผ่าน Stop-Hook**: `hooks/stop-audit-check.mjs` ป้องกันการจบงานก่อนกำหนดหากยังขาด `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, การรวม worktree ที่สะอาด หรือ `swarm_finish`
 - **Git Worktrees แบบขนานที่แยกจากกัน**
-  - Worker ในโหมด `write` แต่ละตัวทำงานใน checkout ของตนเองที่ `.x-swarm/wt/<member_id>` บน branch `x-swarm/<swarm_id>/<member_id>` เพื่อป้องกันการชนกันของไฟล์ระหว่างการทำงานแบบขนาน
+  - Worker ในโหมด `write` แต่ละตัวทำงานใน checkout ของตนเองที่ `.x-swarm/wt/<swarm_id>/<member_id>` บน branch `x-swarm/<swarm_id>/<member_id>` เพื่อป้องกันการชนกันของไฟล์ระหว่างการทำงานแบบขนาน
   - `swarm_finish` ตรวจสอบการอนุมัติการตรวจสอบทั้งสองขั้น สถานะ worktree ที่สะอาด และการรวมโค้ดผ่าน `git merge` หรือ `git cherry-pick` ที่เทียบเท่ากันก่อนลบ worktrees และทำเครื่องหมายเป็น `COMPLETED`
 - **การรอสถานะว่างแบบ Zero-Token และการปลุกเซสชันต่อด้วย `@mention`**
   - โปรเซสเอเจนต์ลูกจะปิดตัวลงทันทีหลังจบแต่ละเทิร์น (ใช้โทเค็นขณะว่างเป็น 0 ไม่มีลูป daemon ที่รันค้างไว้)
@@ -108,7 +108,7 @@
 |---|---|---|
 | **1. `DESIGN_BLIND`** | ข้อเสนออิสระแบบขนานจาก workers ข้ามผู้ให้บริการ | ร่างจะถูกตั้งเป็น `blind_locked = 1` ใน SQLite จนกว่าสมาชิกที่คาดหวังทั้งหมดจะส่งครบ จากนั้น `blind_reveal` แบบอะตอมมิกจะปลดล็อกร่างทั้งหมดพร้อมกัน |
 | **2. `PRE_AUDIT`** | การทบทวนแผนแบบ Adversarial ก่อนเขียนโค้ดธุรกิจใด ๆ | Coordinator บันทึกการตัดสิน `cast_verdict` รายรายการ (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`) การสั่งงานแบบ write จะถูกบล็อกจนกว่า coordinator จะออกคำสั่ง `PRE_AUDIT APPROVE` |
-| **3. `EXECUTION`** | การเขียนโค้ดแบบขนานใน Git worktrees ที่แยกจากกัน | หนึ่ง worktree ต่อ write worker หนึ่งคน (`.x-swarm/wt/<member_id>`) ฟีดแบ็กจากผู้ใช้จะถูกส่งต่อตามตัวอักษรผ่าน `swarm_resume_feedback` โดยใช้ `session_id` ที่บันทึกไว้ |
+| **3. `EXECUTION`** | การเขียนโค้ดแบบขนานใน Git worktrees ที่แยกจากกัน | หนึ่ง worktree ต่อ write worker หนึ่งคน (`.x-swarm/wt/<swarm_id>/<member_id>`) ฟีดแบ็กจากผู้ใช้จะถูกส่งต่อตามตัวอักษรผ่าน `swarm_resume_feedback` โดยใช้ `session_id` ที่บันทึกไว้ |
 | **4. `FINAL_AUDIT`** | การตรวจสอบ diff จริง (`V1`) + การทดสอบถดถอยบน worktree เป้าหมาย (`V2`) | Verifiers ตรวจสอบ `get_worktree_diff` และ/หรือรันการทดสอบในโหมด `verify` (`target_member_id`) ต้องได้รับ `FINAL_AUDIT APPROVE` จาก coordinator หลังจาก `PRE_AUDIT APPROVE` อย่างเคร่งครัด |
 | **5. `COMPLETED`** | Merge/cherry-pick เข้าสู่ branch เป้าหมาย รันการทดสอบถดถอย และเก็บกวาด | `swarm_finish` ตรวจสอบการรวม branch และสถานะ checkout ที่สะอาดก่อนลบ worktrees/branches หากสเตจใดถึงรอบ `ACCEPT_FIX` ที่ต่างกันครบ 3 รอบ จะหยุดชั่วคราว (`HALTED`) เพื่อรอการแทรกแซงจากมนุษย์ |
 
@@ -211,8 +211,8 @@ rm -rf ~/.gemini/config/skills/xswarm
 cd /path/to/your-git-repo
 
 # ลบ worktrees ของ x-swarm ที่หลงเหลืออยู่
-for wt in .x-swarm/wt/*; do
-  [ -e "$wt" ] && git worktree remove --force "$wt"
+git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
+  case "$wt" in */.x-swarm/wt/*) git worktree remove --force "$wt" ;; esac
 done
 git worktree prune
 
