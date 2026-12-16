@@ -1,9 +1,9 @@
-import { closeSync, constants, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, lstatSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from '../vendor/zod.mjs';
-import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
+import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
 import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
 import { schemas } from '../mcp/tools.ts';
 import { readRoleDefaults, resolveMemberAgent } from '../orchestrator/defaults.ts';
@@ -535,25 +535,67 @@ export function postBoardMessage(input: unknown, onWakeUpdate?: (root: string) =
   return { root, result };
 }
 
+function isProcessAlive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function assertCoordinatorIdle(db: DatabaseSync, repoRoot: string) {
+  const rows = db.prepare(`SELECT m.swarm_id FROM members m
+    JOIN swarms s ON s.id = m.swarm_id
+    WHERE m.member_id = 'coordinator' AND m.status = 'working' AND s.status = 'ACTIVE'`).all();
+  if (!rows.length) return;
+  const file = join(repoRoot, '.x-swarm', 'runtime', 'coordinator', 'run.pid');
+  let deadSwarmId: string | null = null;
+  try {
+    const info = stat(file);
+    if (info?.isFile() && info.nlink === 1) {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0
+          && parsed.pid !== process.pid && typeof parsed?.swarm_id === 'string' && !isProcessAlive(parsed.pid)) {
+        deadSwarmId = parsed.swarm_id;
+      }
+    }
+  } catch { /* Treat unreadable pid file conservatively as busy. */ }
+  let stillBusy = false;
+  for (const row of rows) {
+    const sid = String(row.swarm_id);
+    if (deadSwarmId && sid === deadSwarmId) {
+      db.prepare(`UPDATE members SET status = 'error', updated_at = ${now}
+        WHERE swarm_id = ? AND member_id = 'coordinator' AND status = 'working'`).run(sid);
+      try { rmSync(file, { force: true }); } catch { /* ignore */ }
+    } else {
+      stillBusy = true;
+    }
+  }
+  if (stillBusy) throw new BoardError('MEMBER_BUSY', 'coordinator is working');
+}
+
 const coordinatorRunInput = z.object({
   instruction: z.string().trim().min(1).optional(),
   resume: z.boolean().default(true),
-  mode: modeSchema.default('verify'),
+  mode: z.enum(['readonly', 'verify']).default('verify'),
 });
 
 export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string) => void) {
   const parsed = coordinatorRunInput.parse(input);
   const { root, result } = withWritableSwarm(input, ctx => {
-    const swarm = ctx.db.prepare('SELECT id, goal FROM swarms WHERE id = ?').get(ctx.swarmId)!;
+    const swarm = ctx.db.prepare('SELECT id, goal, repo_root FROM swarms WHERE id = ?').get(ctx.swarmId)!;
+    assertCoordinatorIdle(ctx.db, String(swarm.repo_root));
     const coord = getMember(ctx.db, ctx.swarmId, 'coordinator');
-    if (coord.status === 'working') throw new BoardError('MEMBER_BUSY', 'coordinator is working');
+    ctx.db.prepare(`UPDATE members SET status = 'working', updated_at = ${now}
+      WHERE swarm_id = ? AND member_id = 'coordinator'`).run(ctx.swarmId);
     return {
       swarm_id: ctx.swarmId,
       goal: String(swarm.goal),
       driver: coord.driver,
       model: coord.model,
       effort: coord.effort,
-      resumed: Boolean(parsed.resume && coord.session_id),
+      resumed: Boolean(parsed.resume && coord.session_id?.trim()),
       started: true,
     };
   });
@@ -561,6 +603,7 @@ export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string)
   const dbPath = join(root, '.x-swarm', 'board.db');
   trackBackground((async () => {
     let db: DatabaseSync | null = null;
+    let dispatched = false;
     try {
       const [{ buildCoordinatorPrompt }, { dispatchCoordinator }] = await Promise.all([
         import('../orchestrator/coordinator.ts'),
@@ -574,7 +617,9 @@ export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string)
       await dispatchCoordinator(db, result.swarm_id, prompt, {
         resume: result.resumed,
         mode: parsed.mode,
+        preReserved: true,
       });
+      dispatched = true;
     } catch (error) {
       if (db?.isOpen) {
         try {
@@ -587,6 +632,18 @@ export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string)
         } catch { /* ignore */ }
       }
     } finally {
+      if (!dispatched) {
+        try {
+          const resetDb = db?.isOpen ? db : openExistingBoardDb(dbPath);
+          const ownDb = resetDb !== db;
+          try {
+            resetDb.prepare(`UPDATE members SET status = 'error', updated_at = ${now}
+              WHERE swarm_id = ? AND member_id = 'coordinator' AND status = 'working'`).run(result.swarm_id);
+          } finally {
+            if (ownDb) resetDb.close();
+          }
+        } catch { /* ignore */ }
+      }
       try { if (db?.isOpen) db.close(); } catch { /* ignore */ }
       try { onUpdate?.(root); } catch { /* ignore */ }
     }

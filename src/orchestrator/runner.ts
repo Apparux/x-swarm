@@ -395,17 +395,23 @@ export async function dispatchCoordinator(
   db: DatabaseSync,
   swarmId: string,
   prompt: string,
-  opts: { timeoutMs?: number; resume?: boolean; mode?: DriverMode } = {},
+  opts: { timeoutMs?: number; resume?: boolean; mode?: DriverMode; preReserved?: boolean } = {},
 ): Promise<AgentRunResult> {
   const ids = [swarmId, 'coordinator'] as const;
   const { swarm, member, resumeSessionId } = immediate(db, () => {
     const swarm = requireActive(db, swarmId);
     const member = getMember(db, ...ids);
     if (member.role !== 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Mismatched coordinator role');
-    assertMemberIdle(db, swarm.repo_root, 'coordinator');
+    if (opts.preReserved) {
+      if (member.status !== 'working') throw new BoardError('MEMBER_BUSY', 'coordinator reservation lost');
+    } else {
+      assertMemberIdle(db, swarm.repo_root, 'coordinator');
+    }
     const resumeSessionId = opts.resume ? requireSession(member.session_id, 'coordinator') : undefined;
-    db.prepare(`UPDATE members SET status = 'working', updated_at = ${now} WHERE swarm_id = ? AND member_id = ?`)
-      .run(...ids);
+    if (!opts.preReserved) {
+      db.prepare(`UPDATE members SET status = 'working', updated_at = ${now} WHERE swarm_id = ? AND member_id = ?`)
+        .run(...ids);
+    }
     return { swarm, member, resumeSessionId };
   });
   const repoRoot = swarm.repo_root;

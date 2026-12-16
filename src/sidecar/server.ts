@@ -1,5 +1,7 @@
-import { readFileSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { isAbsolute, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import type { CatalogOptions } from '../drivers/catalog.ts';
@@ -64,8 +66,33 @@ function loadBackend(): Promise<Backend> {
 }
 
 const statuses: Record<string, number> = { INVALID_ARGUMENT: 400, UNKNOWN_SWARM: 404, UNKNOWN_MEMBER: 404,
-  FORBIDDEN_ROLE: 403, MEMBER_BUSY: 409, DUPLICATE_MEMBER: 409, UNMERGED_WORKTREE: 409,
+  FORBIDDEN_ROLE: 403, FORBIDDEN_REPO: 403, MEMBER_BUSY: 409, DUPLICATE_MEMBER: 409, UNMERGED_WORKTREE: 409,
   SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413, DATABASE_BUSY: 503 };
+function canonicalDir(path: string, allowRelative = false): string | null {
+  const trimmed = path.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+  if (!allowRelative && (!isAbsolute(trimmed) || trimmed.split('/').includes('..'))) return null;
+  try {
+    const resolved = realpathSync(allowRelative ? resolve(trimmed) : trimmed);
+    return statSync(resolved).isDirectory() ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+function assertAllowedRepoRoot(payload: unknown, allowedRaw: string | undefined, BoardErrorCtor: typeof import('../db/board.ts').BoardError) {
+  if (!payload || typeof payload !== 'object' || typeof (payload as { repo_root?: unknown }).repo_root !== 'string') {
+    throw new BoardErrorCtor('INVALID_ARGUMENT', 'Missing repo_root');
+  }
+  const requested = (payload as { repo_root: string }).repo_root;
+  if (!isAbsolute(requested) || requested.includes('\0') || requested.split('/').includes('..')) {
+    throw new BoardErrorCtor('INVALID_ARGUMENT', 'Invalid workspace path');
+  }
+  const expected = allowedRaw ? canonicalDir(allowedRaw, true) : null;
+  const actual = canonicalDir(requested, false);
+  if (!expected || !actual || actual !== expected) {
+    throw new BoardErrorCtor('FORBIDDEN_REPO', 'Repository outside allowed --repo-root');
+  }
+}
 function loopbackHost(value?: string) {
   const host = value?.trim().toLowerCase() ?? '';
   const match = /^(127\.0\.0\.1|localhost):(\d{1,5})$/.exec(host);
@@ -73,6 +100,7 @@ function loopbackHost(value?: string) {
   return port >= 1 && port <= 65535 ? host : null;
 }
 function json(res: ServerResponse, status: number, body: unknown) {
+  if (res.destroyed || res.closed || res.writableEnded) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 }
 async function body(req: IncomingMessage, BoardErrorCtor: typeof import('../db/board.ts').BoardError) {
@@ -90,10 +118,18 @@ async function body(req: IncomingMessage, BoardErrorCtor: typeof import('../db/b
   catch { throw new BoardErrorCtor('INVALID_ARGUMENT', 'Expected JSON'); }
 }
 
-export async function createSidecarServer(options: { port?: number; repoRoot?: string; token?: string; catalogOptions?: CatalogOptions; lazyBackend?: boolean } = {}) {
+export async function createSidecarServer(options: {
+  port?: number;
+  repoRoot?: string;
+  restrictRepoRoot?: boolean;
+  token?: string;
+  catalogOptions?: CatalogOptions;
+  lazyBackend?: boolean;
+} = {}) {
   const env = process.env;
   const port = options.port ?? Number(env.ANTIGRAVITY_SIDECAR_WEB_PORT || env.X_SWARM_SIDECAR_PORT || 0);
   const repoRoot = options.repoRoot ?? env.X_SWARM_REPO_ROOT;
+  const restrictRepoRoot = Boolean(options.restrictRepoRoot);
   const token = options.token ?? env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
   const hub = createHub();
   if (!options.lazyBackend) await loadBackend();
@@ -156,19 +192,27 @@ export async function createSidecarServer(options: { port?: number; repoRoot?: s
             return json(res, 401, { error: 'Invalid sidecar token' });
           }
           if (pathname === '/api/swarm/defaults') {
-            const saved = defaults.writeRoleDefaults(await body(req, board.BoardError));
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot && payload && typeof payload === 'object' && 'repo_root' in payload) {
+              assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            }
+            const saved = defaults.writeRoleDefaults(payload);
             return json(res, 200, { defaults: saved, source: 'file', error: null, builtin: defaults.BUILTIN_DEFAULTS });
           }
           if (pathname === '/api/swarm/catalog/refresh') {
             return json(res, 200, await catalog.discoverCatalog({ ...options.catalogOptions, forceRefresh: true }));
           }
           if (pathname === '/api/swarm/board/post') {
-            const { root, result } = snapshot.postBoardMessage(await body(req, board.BoardError), r => hub.notify(r));
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { root, result } = snapshot.postBoardMessage(payload, r => hub.notify(r));
             hub.notify(root);
             return json(res, 200, result);
           }
           if (pathname === '/api/swarm/coordinator/run') {
-            const { root, result } = snapshot.triggerCoordinatorTurn(await body(req, board.BoardError), r => hub.notify(r));
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { root, result } = snapshot.triggerCoordinatorTurn(payload, r => hub.notify(r));
             hub.notify(root);
             return json(res, 202, result);
           }
@@ -176,7 +220,9 @@ export async function createSidecarServer(options: { port?: number; repoRoot?: s
             : pathname === '/api/swarm/member/add' ? snapshot.addSwarmMember
             : pathname === '/api/swarm/member/remove' ? snapshot.removeSwarmMember : null;
           if (action) {
-            const { root, result } = action(await body(req, board.BoardError));
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { root, result } = action(payload);
             hub.notify(root);
             return json(res, 200, result);
           }
@@ -231,10 +277,20 @@ if (import.meta.main) {
   for (const pipe of [process.stdout, process.stderr]) pipe.on('error', err => { if (err.code !== 'EPIPE') throw err; });
   const { values } = parseArgs({ options: { port: { type: 'string' }, 'repo-root': { type: 'string' } } });
   const port = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.X_SWARM_SIDECAR_PORT || values.port || 0);
-  const app = await createSidecarServer({ port, repoRoot: values['repo-root'], lazyBackend: true });
+  const envToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim() || undefined;
+  const standaloneToken = envToken ? undefined : randomBytes(24).toString('hex');
+  const cliRepoRoot = values['repo-root'];
+  const app = await createSidecarServer({
+    port,
+    repoRoot: cliRepoRoot,
+    restrictRepoRoot: cliRepoRoot !== undefined,
+    token: envToken ?? standaloneToken,
+    lazyBackend: true,
+  });
   let stopping = false;
   const stop = async () => { if (stopping) return; stopping = true; await app.close(); process.exitCode = 0; };
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
-  console.log(`X-Swarm listening on ${app.url}`);
+  const listenUrl = standaloneToken ? `${app.url}/?token=${standaloneToken}` : app.url;
+  console.log(`X-Swarm listening on ${listenUrl}`);
 }

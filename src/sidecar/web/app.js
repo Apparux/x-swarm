@@ -111,6 +111,7 @@ let boardSearch = '';
 let memberSearch = '';
 const hiddenBoardAgents = new Set();
 const expandedMsgKeys = new Set();
+const diffDetailsOpen = new Map();
 let toastTimer = null;
 
 const builtinDefaults = {
@@ -331,10 +332,21 @@ function renderMarkdown(text, memberIds) {
 /* ------------------------------------------------------------------ */
 /* Transport: API, SSE & polling fallback                              */
 /* ------------------------------------------------------------------ */
+function readSidecarToken() {
+  const fromParams = params.get('token')?.trim();
+  if (fromParams) return fromParams;
+  try {
+    const fromLocation = new URLSearchParams(location?.search || '').get('token')?.trim();
+    if (fromLocation) return fromLocation;
+  } catch { /* ignore */ }
+  return null;
+}
+
 async function request(path, options) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (params.has('token')) headers['X-Sidecar-Token'] = params.get('token');
-  const response = await (host?.fetch ?? fetch)('/api/swarm' + path, { headers, ...options });
+  const headers = { 'Content-Type': 'application/json', ...(options?.headers ?? {}) };
+  const token = readSidecarToken();
+  if (token && !headers['X-Sidecar-Token']) headers['X-Sidecar-Token'] = token;
+  const response = await (host?.fetch ?? fetch)('/api/swarm' + path, { ...options, headers });
   const data = await response.json();
   if (!response.ok) throw Object.assign(new Error(data.message ?? data.error), { status: response.status });
   return data;
@@ -479,6 +491,37 @@ function resetMessages() {
   messagesLoading = messagesDirty = messagesForceFull = false;
 }
 
+function memberCoreSignature(m) {
+  return [
+    m.member_id, m.role, m.driver, m.model ?? '', m.effort ?? '', m.mode,
+    m.status, m.session_id ?? '', m.worktree_path ?? '', m.branch_name ?? '', m.updated_at ?? '',
+  ].join('\0');
+}
+
+function isActivityOnlyUpdate(prev, next) {
+  if (!prev?.swarm || !next?.swarm) return false;
+  if (prev.repo_root !== next.repo_root || prev.swarm.id !== next.swarm.id) return false;
+  if (prev.swarm.status !== next.swarm.status || prev.swarm.goal !== next.swarm.goal
+      || prev.swarm.halted_reason !== next.swarm.halted_reason) return false;
+  if (prev.counts?.events !== next.counts?.events
+      || prev.counts?.verdicts !== next.counts?.verdicts
+      || prev.counts?.blind_locked !== next.counts?.blind_locked
+      || prev.counts?.working !== next.counts?.working) return false;
+  if (prev.stage?.current !== next.stage?.current
+      || prev.stage?.pre_audit_approved !== next.stage?.pre_audit_approved
+      || prev.stage?.final_audit_approved !== next.stage?.final_audit_approved
+      || prev.stage?.open_worktrees !== next.stage?.open_worktrees) return false;
+  if (JSON.stringify(prev.plan ?? null) !== JSON.stringify(next.plan ?? null)) return false;
+  if (JSON.stringify(prev.circuit_breaker ?? null) !== JSON.stringify(next.circuit_breaker ?? null)) return false;
+  const a = prev.members ?? [];
+  const b = next.members ?? [];
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (memberCoreSignature(a[i]) !== memberCoreSignature(b[i])) return false;
+  }
+  return true;
+}
+
 function apply(data) {
   if (data && !hasFirstSnapshot) {
     hasFirstSnapshot = true;
@@ -487,12 +530,14 @@ function apply(data) {
   }
   const reset = !data || data.repo_root !== state?.repo_root || data.swarm?.id !== state?.swarm?.id;
   if (!reset && data.version === state.version && data.reason === state.reason) return;
+  const activityOnly = !reset && isActivityOnlyUpdate(state, data);
   if (reset) {
     resetMessages();
     diffsGen++;
     diffsData = null;
     diffsLoading = diffsDirty = false;
     diffsMaxBytes = 65536;
+    diffDetailsOpen.clear();
     rawData = null;
     rawRequest = null;
     focusMember = null;
@@ -509,14 +554,34 @@ function apply(data) {
     }
     $('latest').hidden = true;
     showToast('');
-    $('member-list').replaceChildren();
-    $('member-tools').replaceChildren();
+    const memberList = $('member-list');
+    const memberTools = $('member-tools');
+    cleanupEditors(memberList);
+    cleanupEditors(memberTools);
+    memberList.replaceChildren();
+    memberTools.replaceChildren();
+    memberTools._renderedKey = '';
+    memberTools._updateAutoHint = null;
     composerRenderedKey = '';
     $('stage').value = $('type').value = '';
     $('diff-member').value = '';
     $('follow').checked = true;
     $('json').textContent = '';
     $('raw-meta').textContent = '';
+  }
+  if (activityOnly) {
+    state = data;
+    dirtyOverview = true;
+    dirtyMembers = true;
+    if (!tabs.length) {
+      renderOverview();
+      renderMembers();
+    } else if (selected === 0) {
+      renderOverview();
+    } else if (selected === 2) {
+      renderMembers();
+    }
+    return;
   }
   if (data?.swarm) {
     if (reset || state.counts.blind_locked !== data.counts.blind_locked) messagesForceFull = true;
@@ -547,6 +612,11 @@ function apply(data) {
   }
 
   $('empty').hidden = !!data?.swarm;
+  if (data?.swarm && emptyRenderedKey) {
+    cleanupEditors($('empty-extra'));
+    $('empty-extra').replaceChildren();
+    emptyRenderedKey = '';
+  }
   if (watch) updateLive();
 
   const counts = [
@@ -1387,7 +1457,7 @@ function renderOverview() {
         'o2-alert-body',
         el('b', 'HALTED · 已触发熔断门禁'),
         el('p', breaker.halted_reason || '同阶段连续 3 轮未收敛，自动暂停执行。'),
-        small('请人工拍板重置、在 Members 中切换厂商重做，或授权清理。'),
+        small('当前 Swarm 已锁定；请人工检查消息板分歧与 Worktree 改动，决定新建 Swarm 继续或清理残留工作区。'),
       ),
     ));
   }
@@ -2154,6 +2224,8 @@ function buildMemberDrawer(m) {
       const repo_root = state.repo_root;
       const swarm_id = state.swarm.id;
       runBtn.disabled = true;
+      runInput.disabled = true;
+      runInput.blur?.();
       try {
         const payload = { repo_root, swarm_id, resume: true };
         if (runInput.value.trim()) payload.instruction = runInput.value.trim();
@@ -2163,9 +2235,10 @@ function buildMemberDrawer(m) {
           showToast(`已启动主控 ${res.driver}${res.resumed ? '（续接原会话）' : '（新会话）'}`);
         }
       } catch (error) {
+        const locked = state?.swarm?.status !== 'ACTIVE'
+          || state?.members?.find(x => x.member_id === m.member_id)?.status === 'working';
+        runInput.disabled = runBtn.disabled = Boolean(locked);
         if (repo_root === state?.repo_root && swarm_id === state?.swarm?.id) showToast(error.message);
-      } finally {
-        runBtn.disabled = !!reason;
       }
     };
     drawer.append(runForm);
@@ -2198,16 +2271,24 @@ function buildMemberDrawer(m) {
   return drawer;
 }
 
-function renderMembers() {
-  dirtyMembers = false;
+function renderMembers(leavingEl = null) {
   const panel = $('member-list');
-  if (!state?.swarm) return;
+  if (!state?.swarm) {
+    dirtyMembers = false;
+    return;
+  }
 
   // Preserve open drawer focus when member list refreshes during editing
-  const activeTag = document.activeElement?.tagName;
-  const editingInside = Boolean(panel.contains?.(document.activeElement) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeTag));
+  const active = document.activeElement;
+  const activeTag = active?.tagName;
+  const editingInside = Boolean(
+    active && active !== leavingEl
+    && panel.contains?.(active)
+    && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeTag),
+  );
   if (editingInside) return;
 
+  dirtyMembers = false;
   cleanupEditors(panel);
   const q = memberSearch.trim().toLowerCase();
   const beeApi = bees();
@@ -2314,10 +2395,25 @@ function renderMembers() {
   bees()?.snapBees?.();
 }
 
+const memberListNode = $('member-list');
+const flushMembersOnFocusOut = e => {
+  if (!dirtyMembers || !state?.swarm || (tabs.length && selected !== 2)) return;
+  const nextTarget = e?.relatedTarget;
+  if (nextTarget && memberListNode.contains?.(nextTarget)
+      && ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(nextTarget.tagName)) {
+    return;
+  }
+  renderMembers(e?.target ?? null);
+};
+if (memberListNode.addEventListener) memberListNode.addEventListener('focusout', flushMembersOnFocusOut);
+else memberListNode.onfocusout = flushMembersOnFocusOut;
+
 function renderMemberTools(force = false) {
   const tools = $('member-tools');
   if (!state?.swarm) {
     cleanupEditors(tools);
+    tools._renderedKey = '';
+    tools._updateAutoHint = null;
     tools.replaceChildren();
     return;
   }
@@ -2481,9 +2577,17 @@ function renderDiffLines(diffText) {
   return pre;
 }
 
+function snapshotDiffDetails(container) {
+  for (const child of container?.children ?? []) {
+    if (child?._diffMemberId) diffDetailsOpen.set(child._diffMemberId, Boolean(child.open));
+    if (child?.children) snapshotDiffDetails(child);
+  }
+}
+
 function renderDiffs() {
   const list = $('diff-list');
   if (!state?.swarm) return;
+  snapshotDiffDetails(list);
   if (!diffsData) {
     list.replaceChildren(styled('div', 'feed-empty', '正在读取 Worktree Diff…'));
     return;
@@ -2524,7 +2628,10 @@ function renderDiffs() {
         el('summary', `查看 Diff（${Math.ceil(item.total_bytes / 1024)} KiB${item.truncated ? ' · 已截断' : ''}）`),
         renderDiffLines(item.diff),
       );
-      details.open = diffsData.diffs.length === 1;
+      const defaultOpen = diffsData.diffs.length === 1;
+      details.open = diffDetailsOpen.has(item.member_id) ? diffDetailsOpen.get(item.member_id) : defaultOpen;
+      details._diffMemberId = item.member_id;
+      details.ontoggle = () => { diffDetailsOpen.set(item.member_id, Boolean(details.open)); };
       body.push(details);
       if (item.truncated && diffsMaxBytes < 262144) {
         const more = btn('展开更大 Diff (256 KiB)', 'ghost-btn');
