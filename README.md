@@ -26,7 +26,7 @@
 - **全角色跨厂商自由指定与热插拔（`agy` / `claude` / `codex`）**
   - 支持**动态按需编队**（`swarm_init(dynamic=true)` + `add_member` / `remove_member`）与 Worker 跨厂商轮换池，同时也兼容声明式编队配置（项目级 `.x-swarm/roster.yaml`、`roster.yaml` 或内置 `presets/full-roster.yaml`）。
   - 可在侧边栏或 MCP 中对任意空闲成员在线切换厂商、模型与思考强度（同厂商切换保留 `session_id`；跨厂商切换自动清空旧会话与不兼容的思考强度）。
-  - 主控（Coordinator）同样支持按任意厂商真实运行：既可通过独立启动器 `npm run coordinate` 以 `claude` / `codex` / `agy` 领队，也可在侧边栏 `Members` 页一键触发“由当前主控执行”。
+  - 主控（Coordinator）同样支持按任意厂商真实运行：既可通过独立启动器（源码仓 `npm run coordinate` 或插件目录 `node <plugin_dir>/src/orchestrator/coordinator.ts`）以 `claude` / `codex` / `agy` 领队，也可在侧边栏 `Members` 页一键触发“由当前主控执行”。
 - **本机 CLI 配置自动探测 & 按模型精确匹配思考强度**
   - 不再硬编码过时模型或三家混用同一套强度列表，直接读取本机真实环境：
     - **`agy`**：读取 `~/.gemini/antigravity-cli/settings.json` 与 `agy models`（带磁盘缓存与单飞后台异步刷新，不阻塞首屏），自动按模型族归组内嵌强度变体（如 `gemini-4-neon-*` 改选强度自动同步切换对应模型 ID），对无强度档位模型（如 Orchestrator 系列）自动禁用强度选择。
@@ -287,6 +287,16 @@ members:
 使用 `claude`、`codex` 或 `agy` 直接启动主控领队轮次：
 
 ```bash
+# 通过 `agy plugin install` 安装后直接以插件路径运行（全局默认目录）：
+node ~/.gemini/config/plugins/x-swarm/src/orchestrator/coordinator.ts \
+  --repo /path/to/your-git-repo \
+  --goal "实现功能 X 并补齐测试" \
+  --driver claude \
+  --preset presets/full-roster.yaml
+
+# （自定义或工作区安装可将前缀替换为 `<plugin_dir>/src/orchestrator/coordinator.ts`）
+
+# 或在克隆的源码仓库内运行：
 npm run coordinate -- \
   --repo /path/to/your-git-repo \
   --goal "实现功能 X 并补齐测试" \

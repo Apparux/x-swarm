@@ -26,7 +26,7 @@ Every role—**Coordinator**, **Workers**, and **Verifiers**—can be freely ass
 - **Cross-Vendor Hot-Swappable Roster (`agy` / `claude` / `codex`)**
   - Dynamically spawn named workers and verifiers on demand (`swarm_init(dynamic=true)` + `add_member` / `remove_member`) with a cross-vendor worker rotation pool, or load declarative YAML rosters (`.x-swarm/roster.yaml`, `roster.yaml`, or `presets/full-roster.yaml`).
   - Switch any idle member's vendor, model, or reasoning effort live via MCP or the Sidecar UI (same-vendor switches keep `session_id`; cross-vendor switches cleanly reset session state and incompatible effort settings).
-  - Run any vendor (`agy`, `claude`, or `codex`) as the **Coordinator** via the standalone CLI runner (`npm run coordinate`) or directly from the Sidecar `Members` pane.
+  - Run any vendor (`agy`, `claude`, or `codex`) as the **Coordinator** via the standalone CLI runner (`npm run coordinate` from the source repo, or `node <plugin_dir>/src/orchestrator/coordinator.ts` after `agy plugin install`) or directly from the Sidecar `Members` pane.
 - **Local CLI Auto-Discovery & Per-Model Reasoning Effort Matching**
   - Automatically probes local configurations without hardcoding stale models or exposing credentials:
     - **`agy`**: reads `~/.gemini/antigravity-cli/settings.json` + `agy models` (cached with single-flight background refresh), grouping embedded-effort variants by family (e.g., `gemini-4-neon-*`) and disabling effort controls for non-tiered models (e.g., Orchestrator variants).
@@ -288,6 +288,16 @@ members:
 Launch a standalone Coordinator turn using `claude`, `codex`, or `agy`:
 
 ```bash
+# When installed via `agy plugin install` (default global plugin directory):
+node ~/.gemini/config/plugins/x-swarm/src/orchestrator/coordinator.ts \
+  --repo /path/to/your-git-repo \
+  --goal "Implement feature X with tests" \
+  --driver claude \
+  --preset presets/full-roster.yaml
+
+# (For custom or workspace installs, use `node <plugin_dir>/src/orchestrator/coordinator.ts`)
+
+# Or from a cloned source repository:
 npm run coordinate -- \
   --repo /path/to/your-git-repo \
   --goal "Implement feature X with tests" \

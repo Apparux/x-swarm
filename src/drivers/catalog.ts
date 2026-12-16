@@ -1,14 +1,11 @@
 import { execFile } from 'node:child_process';
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import {
   DRIVER_CLI_EFFORTS, EFFORT_LEVELS, isEffortLevel,
   type DriverName, type EffortLevel,
 } from './types.ts';
-
-const execFileAsync = promisify(execFile);
 
 export interface ModelCapability {
   id: string;
@@ -134,6 +131,7 @@ function readSafeJson<T = Record<string, unknown>>(path: string, maxBytes = MAX_
 }
 
 function writeSafeJson(path: string, data: unknown) {
+  let tmp: string | null = null;
   try {
     const dir = dirname(path);
     const dirInfo = stat(dir);
@@ -141,10 +139,14 @@ function writeSafeJson(path: string, data: unknown) {
     mkdirSync(dir, { recursive: true });
     const existing = stat(path);
     if (existing && (!existing.isFile() || existing.nlink !== 1)) return;
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+    tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
     renameSync(tmp, path);
+    tmp = null;
   } catch {
+    if (tmp) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
     // Cache persistence is best-effort and never blocks catalog discovery.
   }
 }
@@ -160,8 +162,12 @@ function defaultCheckInstalled(bin: DriverName): boolean {
     if (!dir) continue;
     const candidate = join(dir, bin);
     try {
-      const info = lstatSync(candidate, { throwIfNoEntry: false });
-      if (info && (info.isFile() || info.isSymbolicLink())) { ok = true; break; }
+      const info = statSync(candidate, { throwIfNoEntry: false });
+      if (info?.isFile()) {
+        accessSync(candidate, constants.X_OK);
+        ok = true;
+        break;
+      }
     } catch { /* ignore */ }
   }
   if (installedCache.size > 32) installedCache.clear();
@@ -465,13 +471,27 @@ function discoverClaude(options: CatalogOptions, installed: boolean): DriverCapa
   };
 }
 
-async function runDefaultAgyModels(): Promise<string> {
-  const { stdout } = await execFileAsync('agy', ['models'], {
-    encoding: 'utf8',
-    timeout: 12000,
-    maxBuffer: 1024 * 1024,
+function runDefaultAgyModels(background = false): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile('agy', ['models'], {
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024,
+    }, (error, stdout) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    }, 12000);
+    if (background) {
+      child.unref();
+      (child.stdin as unknown as { unref?: () => void } | null)?.unref?.();
+      (child.stdout as unknown as { unref?: () => void } | null)?.unref?.();
+      (child.stderr as unknown as { unref?: () => void } | null)?.unref?.();
+      timer.unref();
+    }
   });
-  return stdout;
 }
 
 function readAgyCache(cachePath: string): AgyCacheEntry | null {
@@ -519,7 +539,8 @@ async function discoverAgy(options: CatalogOptions, installed: boolean): Promise
     || process.env.X_SWARM_AGY_MODELS_CACHE
     || join(homedir(), '.gemini/config/x-swarm/agy-models-cache.json');
   const ttlMs = options.agyCacheTtlMs ?? DEFAULT_AGY_TTL_MS;
-  const runner = options.runAgyModels ?? runDefaultAgyModels;
+  const foreground = Boolean(options.forceRefresh || options.waitForRefresh);
+  const runner = options.runAgyModels ?? (() => runDefaultAgyModels(!foreground));
 
   const settings = readSafeJson<{ model?: unknown; effort?: unknown }>(settingsPath, 256 * 1024);
   const rawSettingsModel = typeof settings?.model === 'string' && settings.model.trim() ? settings.model.trim() : null;

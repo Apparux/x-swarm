@@ -164,6 +164,7 @@ test('only the latest swarm can read a plan written since its creation, includin
   const old = new Date('2021-01-01T00:00:00Z');
   utimesSync(path, old, old);
   assert.equal(snapshot().plan.data?.goal.title, 'A');
+  db.prepare("UPDATE swarms SET status='COMPLETED' WHERE id=?").run(swarmId);
   await initSwarm(db, root, 'Goal B');
   const fresh = snapshot();
   assert.equal(fresh.plan.status, 'missing');
@@ -419,6 +420,7 @@ test('Board retries an empty reveal page from zero without another update and ig
   appendEvent(ctx, 'message', { content: 'old' });
   ui.apply(snapshot());
   await tick();
+  db.prepare("UPDATE swarms SET status='COMPLETED' WHERE id=?").run(ctx.swarmId);
   const next = await initSwarm(db, root, 'next');
   ui.apply(snapshot());
   await tick();
@@ -441,19 +443,22 @@ test('Board preserves expanded drafts on plan-only updates and renders new messa
   ui.show(1);
   await tick();
   const feed = controls.find(c => c.tag === 'feed')!, article = feed.children[0];
-  const details = controls.find(c => c.tag === 'details')!;
-  details.open = true;
+  const toggleBtn = controls.find(c => c.tag === 'button' && c.className === 'msg-more')!;
+  assert.equal(toggleBtn.children[0], '展开全文');
+  toggleBtn.onclick({});
+  assert.equal(toggleBtn.textContent, '收起');
   writeFileSync(join(root, '.x-swarm/plan.json'), JSON.stringify({ goal: { title: 'Updated' }, tasks: {},
     threads: [{ id: 't', title: 'Plan', tasks: ['worker_a'] }] }));
   ui.apply(snapshot());
   await tick();
   assert.equal(controls.find(c => c.tag === 'title')!.textContent, 'Updated');
   assert.equal(feed.children[0], article);
-  assert.ok(details.open);
+  assert.equal(toggleBtn.textContent, '收起');
   appendEvent(ctx, 'message', { content: 'new message' });
   ui.apply(snapshot());
   await tick();
   assert.match(JSON.stringify(feed.children), /new message/);
+  assert.match(JSON.stringify(feed.children[0]), /clamped open/);
 });
 
 test('bootstrap connects without workspace push, renders NO_WORKSPACE as standby, and accepts file://localhost URIs', async t => {

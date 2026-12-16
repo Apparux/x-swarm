@@ -1,9 +1,12 @@
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from '../vendor/zod.mjs';
 import { BoardError } from '../db/board.ts';
-import { DRIVER_CLI_EFFORTS, isEffortSupportedByDriver, type DriverName, type EffortLevel } from '../drivers/types.ts';
+import {
+  DRIVER_CLI_EFFORTS, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
+  type DriverName, type EffortLevel,
+} from '../drivers/types.ts';
 import { driverSchema, effortSchema, refineDriverEffort } from './preset.ts';
 
 export type AgentDefaults = { driver: DriverName; model: string | null; effort: EffortLevel | null };
@@ -69,8 +72,13 @@ export function writeRoleDefaults(input: unknown, customPath?: string): RoleDefa
     throw new BoardError('INVALID_ARGUMENT', 'Unsafe defaults file');
   }
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', { mode: 0o600 });
-  renameSync(tmp, path);
+  try {
+    writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
   return parsed;
 }
 
@@ -96,6 +104,12 @@ export function resolveMemberAgent(
     throw new BoardError(
       'INVALID_ARGUMENT',
       `${driver} does not support effort "${effort}" (supported: ${DRIVER_CLI_EFFORTS[driver].join(', ')})`,
+    );
+  }
+  if (hasAgyEmbeddedEffortConflict(driver, model, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `agy model "${model}" already embeds a reasoning effort tier; omit effort or set effort to null`,
     );
   }
   return { driver, model, effort };

@@ -58,6 +58,7 @@ let state = null;
 let board = null;
 let diffsData = null;
 let rawData = null;
+let rawVersion = null;
 let rawSlice = 'all';
 let selected = 0;
 let watch = null;
@@ -71,6 +72,7 @@ let seenEventIds = new Set();
 let boardInitialized = false;
 let transport = 'connecting';
 let hasFirstSnapshot = false;
+let bootError = null;
 let dirtyOverview = false;
 let dirtyMembers = false;
 let dirtyBoardChips = false;
@@ -89,6 +91,8 @@ let defaultsInFlight = false;
 let defaultsRetryTimer = null;
 let defaultsRetryAttempt = 0;
 let defaultsRev = 0;
+let defaultsEditorDirty = false;
+let activeDefaultsForm = null;
 let emptyRenderedKey = '';
 let composerRenderedKey = '';
 let catalog = null;
@@ -411,19 +415,28 @@ function connect(uris) {
       if (!data || typeof data !== 'object' || (!('empty' in data) && !('swarm' in data))) return;
       if (fromBoot && gotSnapshot) return;
       gotSnapshot = true;
+      bootError = null;
       apply(data);
-      if (poll || transport === 'connecting' || transport === 'reconnecting' || transport === 'offline') {
-        updateLive(poll ? 'Poll' : 'SSE');
+      if (poll) {
+        updateLive('Poll');
+      } else if (transport === 'connecting' || transport === 'reconnecting' || transport === 'offline') {
+        if (stream && stream.readyState === 1) updateLive('SSE');
       }
       if (!defaultsLoaded) loadDefaults();
       if (!catalogLoaded) loadCatalog();
-    } catch {
+    } catch (error) {
       if (current !== watch) return;
-      if (poll) updateLive('offline');
-      else if (fromBoot && !gotSnapshot && bootAttempts < 4) {
+      const errMsg = error?.message || '无法连接本地看板服务';
+      if (poll) {
+        updateLive('offline');
+        if (!gotSnapshot) showBootError(errMsg);
+      } else if (fromBoot && !gotSnapshot && bootAttempts < 4) {
         const waitMs = [500, 1200, 2500, 4000][bootAttempts++] ?? 4000;
         clearTimeout(bootRetry);
         bootRetry = setTimeout(() => { if (current === watch && !gotSnapshot) refresh(true); }, waitMs);
+      } else if (!gotSnapshot) {
+        updateLive('offline');
+        showBootError(errMsg);
       }
     } finally {
       pending = false;
@@ -431,6 +444,7 @@ function connect(uris) {
   }
 
   function subscribe() {
+    clearTimeout(reconnect);
     stream?.close();
     const source = stream = new EventSource('/api/swarm/events' + queryStr);
     for (const type of ['snapshot', 'update']) {
@@ -442,6 +456,7 @@ function connect(uris) {
         poll = retry = null;
         errors = 0;
         gotSnapshot = true;
+        bootError = null;
         const data = JSON.parse(e.data);
         apply(type === 'snapshot' ? data : data.swarm);
         updateLive('SSE');
@@ -468,14 +483,21 @@ function connect(uris) {
 
   function recover() {
     if (current !== watch) return;
-    if (!gotSnapshot || transport === 'offline' || transport === 'reconnecting') {
+    const streamClosed = !stream || stream.readyState === EventSource.CLOSED;
+    if (streamClosed) {
+      clearTimeout(reconnect);
+      if (!poll) errors = 0;
+      if (transport === 'SSE') updateLive('reconnecting');
+      subscribe();
+    }
+    if (!gotSnapshot || transport === 'offline' || transport === 'reconnecting' || streamClosed) {
       bootAttempts = 0;
-      refresh(true);
-      if (!stream || stream.readyState === EventSource.CLOSED) subscribe();
+      refresh(!gotSnapshot);
     }
   }
 
   const current = watch = { query: queryStr, stop, recover };
+  bootError = null;
   apply(null);
   updateLive('connecting');
   if (!defaultsLoaded) loadDefaults();
@@ -522,11 +544,26 @@ function isActivityOnlyUpdate(prev, next) {
   return true;
 }
 
+function showBootError(message) {
+  bootError = message || '无法连接本地看板服务';
+  addClass($('loading'), 'hidden');
+  removeClass($('shell'), 'hidden');
+  $('empty').hidden = false;
+  tabs.forEach(tab => {
+    const panel = $(tab.getAttribute('aria-controls'));
+    if (panel) panel.hidden = true;
+  });
+  renderEmpty();
+}
+
 function apply(data) {
-  if (data && !hasFirstSnapshot) {
-    hasFirstSnapshot = true;
-    addClass($('loading'), 'hidden');
-    removeClass($('shell'), 'hidden');
+  if (data) {
+    bootError = null;
+    if (!hasFirstSnapshot) {
+      hasFirstSnapshot = true;
+      addClass($('loading'), 'hidden');
+      removeClass($('shell'), 'hidden');
+    }
   }
   const reset = !data || data.repo_root !== state?.repo_root || data.swarm?.id !== state?.swarm?.id;
   if (!reset && data.version === state.version && data.reason === state.reason) return;
@@ -539,6 +576,7 @@ function apply(data) {
     diffsMaxBytes = 65536;
     diffDetailsOpen.clear();
     rawData = null;
+    rawVersion = null;
     rawRequest = null;
     focusMember = null;
     overviewMemberFilter = null;
@@ -1079,8 +1117,14 @@ async function loadDefaults() {
     if (res?.defaults) {
       defaultsLoaded = true;
       defaultsRetryAttempt = 0;
+      const editingDefaults = defaultsEditorDirty || Boolean(
+        activeDefaultsForm && document.activeElement
+        && activeDefaultsForm.contains?.(document.activeElement)
+        && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName),
+      );
       roleDefaults = res.defaults;
       defaultsSource = res.source ?? 'builtin';
+      if (editingDefaults) return;
       defaultsRev++;
       if (!state?.swarm) renderEmpty();
       else renderMemberTools();
@@ -1111,6 +1155,8 @@ function cleanupEditors(container) {
 function buildDefaultsEditor() {
   const draft = clone(roleDefaults);
   const form = styled('form', 'stack');
+  activeDefaultsForm = form;
+  defaultsEditorDirty = false;
   const poolBox = styled('div', 'pool-list');
   const statusText = styled(
     'p',
@@ -1127,7 +1173,13 @@ function buildDefaultsEditor() {
     for (const fn of boundRefreshers) fn();
   };
   catalogListeners.add(onCatalogUpdate);
-  form._cleanupCatalog = () => catalogListeners.delete(onCatalogUpdate);
+  form._cleanupCatalog = () => {
+    catalogListeners.delete(onCatalogUpdate);
+    if (activeDefaultsForm === form) {
+      activeDefaultsForm = null;
+      defaultsEditorDirty = false;
+    }
+  };
 
   function bindAgent(spec, prefix) {
     const ctl = createAgentControls({
@@ -1136,6 +1188,7 @@ function buildDefaultsEditor() {
       initialModel: spec.model,
       initialEffort: spec.effort,
       onChange: next => {
+        defaultsEditorDirty = true;
         spec.driver = next.driver;
         spec.model = next.model;
         spec.effort = next.effort;
@@ -1166,7 +1219,7 @@ function buildDefaultsEditor() {
       const del = btn('×', 'icon-btn btn-danger-ghost');
       del.title = '移除该轮换项';
       del.disabled = draft.worker_pool.length <= 1;
-      del.onclick = () => { draft.worker_pool.splice(idx, 1); drawPool(); };
+      del.onclick = () => { defaultsEditorDirty = true; draft.worker_pool.splice(idx, 1); drawPool(); };
       poolBox.append(styled(
         'div',
         'pool-row',
@@ -1183,6 +1236,7 @@ function buildDefaultsEditor() {
   const addPool = btn('+ 轮换项', 'ghost-btn');
   addPool.onclick = () => {
     if (draft.worker_pool.length >= 8) return;
+    defaultsEditorDirty = true;
     const used = new Set(draft.worker_pool.map(item => item.driver));
     const nextDriver = DRIVERS.find(d => !used.has(d)) ?? DRIVERS[draft.worker_pool.length % DRIVERS.length];
     draft.worker_pool.push({ driver: nextDriver, model: null, effort: null });
@@ -1202,20 +1256,25 @@ function buildDefaultsEditor() {
   const resetBtn = btn('恢复本机默认', 'ghost-btn');
   resetBtn.onclick = async () => {
     resetBtn.disabled = true;
+    let saved = false;
     try {
       const res = await request('/defaults', { method: 'POST', body: JSON.stringify(builtinDefaults) });
       roleDefaults = res.defaults;
       defaultsSource = res.source ?? 'file';
+      defaultsEditorDirty = false;
       defaultsRev++;
+      saved = true;
       showToast('已恢复并保存为跟随本机 CLI 默认配置');
-    } catch {
-      roleDefaults = clone(builtinDefaults);
-      defaultsRev++;
-      showToast('已重置为跟随本机默认（尚未落盘）');
+    } catch (error) {
+      const msg = `恢复默认策略失败：${error?.message || '请求失败'}`;
+      statusText.textContent = msg;
+      showToast(msg);
     } finally {
       resetBtn.disabled = false;
-      if (!state?.swarm) renderEmpty();
-      else renderMemberTools(true);
+      if (saved) {
+        if (!state?.swarm) renderEmpty();
+        else renderMemberTools(true);
+      }
     }
   };
 
@@ -1239,6 +1298,7 @@ function buildDefaultsEditor() {
       const res = await request('/defaults', { method: 'POST', body: JSON.stringify(draft) });
       roleDefaults = res.defaults;
       defaultsSource = res.source ?? 'file';
+      defaultsEditorDirty = false;
       defaultsRev++;
       statusText.textContent = '✓ 已保存，下次动态建队及新增成员将自动生效';
       showToast('已保存默认角色 Agent 策略');
@@ -1285,6 +1345,29 @@ function renderEmpty() {
   cleanupEditors(extra);
   extra.hidden = true;
   extra.replaceChildren();
+
+  const hintEl = $('empty-hint');
+  const actionBtn = $('empty-action');
+  if (bootError) {
+    title.textContent = '连接 X-Swarm 失败';
+    desc.replaceChildren(`无法加载当前工作区状态：${bootError}`);
+    if (hintEl) hintEl.replaceChildren(styled('span', 'live-dot'), el('span', '连接已中断，点击右侧重试'));
+    if (actionBtn) {
+      actionBtn.textContent = '重试连接';
+      actionBtn.onclick = () => {
+        bootError = null;
+        updateLive('connecting');
+        renderEmpty();
+        watch?.recover?.();
+      };
+    }
+    return;
+  }
+  if (hintEl) hintEl.replaceChildren(styled('span', 'live-dot'), el('span', '正在监听当前工作区'));
+  if (actionBtn) {
+    actionBtn.textContent = '配置默认 Agent 策略';
+    actionBtn.onclick = () => { window.scrollTo(0, 0); show(2); };
+  }
 
   if (selected === 1) {
     title.textContent = '等待消息板';
@@ -1820,32 +1903,62 @@ function buildBlindCard(group, memberIds) {
     `blind-state ${group.locked ? 'locked' : 'open'}`,
     group.locked ? '⛨ 隔离锁定中' : '✓ 已开牌',
   );
+  const submitted = Array.isArray(group.submitted_members) ? group.submitted_members : [];
+  const expected = Array.isArray(group.expected_members) ? group.expected_members : [];
+  const missing = expected.filter(id => !submitted.includes(id));
+  const subParts = [
+    `${group.stage} · R${group.round}`,
+    `已提交：${submitted.join('、') || '暂无'}`,
+  ];
+  if (expected.length) {
+    subParts.push(`应交：${expected.join('、')}${missing.length ? `（缺 ${missing.join('、')}）` : ''}`);
+  }
   const box = styled(
     'article',
     'blind-card',
     styled('div', 'blind-head', el('b', group.blind_group), stateTag),
-    styled('div', 'blind-sub', `${group.stage} · R${group.round} · 已提交：${group.submitted_members.join('、') || '暂无'}`),
+    styled('div', 'blind-sub', subParts.join(' · ')),
   );
   if (group.locked) {
     box.append(styled('div', 'blind-sub', '草案处于盲思隔离态，等待 ', el('code', 'blind_reveal'), ' 原子开牌后互相可见。'));
   } else {
     const compare = styled('div', 'compare', ...group.drafts.map(d => {
-      const text = d.content ?? '';
       const head = styled(
         'div',
         'draft-head',
         beeApi?.createBeeAvatar ? beeApi.createBeeAvatar(d.sender_id, 'msg-av bee', 'landed') : null,
         el('b', d.sender_id),
       );
-      const draftNode = text.length <= 280
-        ? styled('div', 'draft-box', head, styled('div', 'draft-text md', ...renderMarkdown(text, memberIds)))
-        : styled(
-          'div',
-          'draft-box',
-          head,
-          styled('div', 'draft-text md', ...renderMarkdown(text.slice(0, 280) + '…', memberIds)),
-          el('details', el('summary', '展开全文'), styled('div', 'draft-text md', ...renderMarkdown(text.slice(280), memberIds))),
-        );
+      if (d.locked) {
+        const lockedNode = styled('div', 'draft-box', head, styled('div', 'draft-text', '（该草案仍处于隔离锁定态）'));
+        if (d.event_id != null && lockedNode.dataset) lockedNode.dataset.eventId = String(d.event_id);
+        return lockedNode;
+      }
+      const text = d.content ?? '';
+      const draftKey = `draft:${group.blind_group}:${d.sender_id}:${d.event_id ?? ''}`;
+      const isLong = text.length > 280 || text.split('\n').length > 6;
+      const isOpen = expandedMsgKeys.has(draftKey);
+      const bodyNode = styled(
+        'div',
+        `draft-text md${isLong ? (isOpen ? ' clamped open' : ' clamped') : ''}`,
+        ...renderMarkdown(text, memberIds),
+      );
+      const draftKids = [head, bodyNode];
+      if (isLong) {
+        const moreBtn = btn(isOpen ? '收起' : '展开全文', 'msg-more');
+        moreBtn.setAttribute('aria-expanded', String(isOpen));
+        moreBtn.onclick = ev => {
+          ev.stopPropagation?.();
+          const next = !expandedMsgKeys.has(draftKey);
+          if (next) expandedMsgKeys.add(draftKey);
+          else expandedMsgKeys.delete(draftKey);
+          toggleClass(bodyNode, 'open', next);
+          moreBtn.textContent = next ? '收起' : '展开全文';
+          moreBtn.setAttribute('aria-expanded', String(next));
+        };
+        draftKids.push(moreBtn);
+      }
+      const draftNode = styled('div', 'draft-box', ...draftKids);
       if (d.event_id != null && draftNode.dataset) draftNode.dataset.eventId = String(d.event_id);
       return draftNode;
     }));
@@ -2540,7 +2653,7 @@ function renderMemberTools(force = false) {
 /* 4. Diff Tab                                                         */
 /* ------------------------------------------------------------------ */
 async function loadDiffs(force = false) {
-  if (!state?.swarm || selected !== 4 || diffsLoading || (!force && !diffsDirty && diffsData)) return;
+  if (!state?.swarm || selected !== 4 || (!force && (diffsLoading || (!diffsDirty && diffsData)))) return;
   const gen = ++diffsGen;
   diffsLoading = true;
   diffsDirty = false;
@@ -2673,7 +2786,8 @@ function renderRawSlice() {
 }
 
 async function loadRaw(force = false) {
-  if (!force && rawData && rawData.swarm_id === state?.swarm?.id) {
+  const version = state?.version ?? null;
+  if (!force && rawData && rawData.swarm_id === state?.swarm?.id && rawVersion === version) {
     renderRawSlice();
     return;
   }
@@ -2683,6 +2797,7 @@ async function loadRaw(force = false) {
     const raw = await request('/raw?' + (state?.swarm ? swarmQuery() : watch?.query.slice(1) ?? ''));
     if (ticket === rawRequest) {
       rawData = raw;
+      rawVersion = version;
       renderRawSlice();
     }
   } catch (e) {
@@ -2760,6 +2875,10 @@ function recoverOnResume() {
   if (!defaultsLoaded) { defaultsRetryAttempt = 0; loadDefaults(); }
   if (!catalogLoaded) { catalogRetryAttempt = 0; loadCatalog(); }
   watch?.recover?.();
+  if (state?.swarm && !board && (selected === 1 || selected === 3)) {
+    messagesDirty = true;
+    loadMessages();
+  }
 }
 document.addEventListener?.('visibilitychange', () => {
   if (document.visibilityState === 'visible') recoverOnResume();

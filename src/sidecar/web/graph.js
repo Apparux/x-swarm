@@ -737,20 +737,27 @@
           svgEl('text', { class: 'hv-n', x: x.toFixed(1), y: (ty + 13).toFixed(1) }, `${cell.members.length} 成员`),
         );
 
-        const show = cell.members.slice(0, 4);
-        const cols = show.length > 2 ? 2 : Math.max(1, show.length);
-        const rows = show.length > 2 ? [show.slice(0, 2), show.slice(2)] : [show];
-        const sw = Math.min(50, (1.45 * R) / cols);
-        const rg = 40;
+        const show = cell.members;
+        const cols = show.length <= 2 ? Math.max(1, show.length)
+          : show.length <= 4 ? 2
+          : show.length <= 9 ? 3
+          : Math.ceil(Math.sqrt(show.length));
+        const rows = [];
+        for (let i = 0; i < show.length; i += cols) rows.push(show.slice(i, i + cols));
         const top = ty + 20;
         const bot = y + K * R - 14;
+        const availH = Math.max(24, bot - top);
+        const rg = rows.length > 1 ? Math.min(40, Math.max(20, (availH - 18) / (rows.length - 1))) : 0;
         const y0 = (top + bot) / 2 - ((rows.length - 1) * rg) / 2;
 
         rows.forEach((rw, ri) => {
+          const rowY = y0 + ri * rg;
+          const hexHalfW = Math.max(R * 0.45, R * (1 - 0.5 * Math.abs(rowY - y) / (K * R)) - 10);
+          const sw = rw.length > 1 ? Math.min(50, (1.8 * hexHalfW) / rw.length) : 0;
           rw.forEach((m, j) => {
             pos.set(m.member_id, {
               x: x + (j - (rw.length - 1) / 2) * sw,
-              y: y0 + ri * rg,
+              y: rowY,
               size: R >= 68 && show.length <= 2 ? 'm' : 'xs',
               member: m,
             });

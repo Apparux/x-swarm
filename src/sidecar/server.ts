@@ -67,7 +67,8 @@ function loadBackend(): Promise<Backend> {
 
 const statuses: Record<string, number> = { INVALID_ARGUMENT: 400, UNKNOWN_SWARM: 404, UNKNOWN_MEMBER: 404,
   FORBIDDEN_ROLE: 403, FORBIDDEN_REPO: 403, MEMBER_BUSY: 409, DUPLICATE_MEMBER: 409, MEMBER_ID_REUSED: 409,
-  BLIND_PENDING: 409, UNMERGED_WORKTREE: 409, SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413, DATABASE_BUSY: 503 };
+  BLIND_PENDING: 409, BLIND_ALREADY_REVEALED: 409, UNMERGED_WORKTREE: 409, SWARM_HALTED: 409, SWARM_INACTIVE: 409,
+  TOO_LARGE: 413, DATABASE_BUSY: 503 };
 function canonicalDir(path: string, allowRelative = false): string | null {
   const trimmed = path.trim();
   if (!trimmed || trimmed.includes('\0')) return null;
@@ -103,14 +104,14 @@ function json(res: ServerResponse, status: number, body: unknown) {
   if (res.destroyed || res.closed || res.writableEnded) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 }
-async function body(req: IncomingMessage, BoardErrorCtor: typeof import('../db/board.ts').BoardError) {
+async function body(req: IncomingMessage, BoardErrorCtor: typeof import('../db/board.ts').BoardError, maxBytes = 8192) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 8192) {
+    if (size > maxBytes) {
       req.resume();
-      throw new BoardErrorCtor('TOO_LARGE', 'Maximum body size is 8 KiB');
+      throw new BoardErrorCtor('TOO_LARGE', `Maximum body size is ${Math.round(maxBytes / 1024)} KiB`);
     }
     chunks.push(chunk);
   }
@@ -203,27 +204,27 @@ export async function createSidecarServer(options: {
             return json(res, 200, await catalog.discoverCatalog({ ...options.catalogOptions, forceRefresh: true }));
           }
           if (pathname === '/api/swarm/board/post') {
-            const payload = await body(req, board.BoardError);
+            const payload = await body(req, board.BoardError, 73728);
             if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
-            const { root, result } = snapshot.postBoardMessage(payload, r => hub.notify(r));
-            hub.notify(root);
+            const { root, result } = snapshot.postBoardMessage(payload, r => hub.notify(r, 'mention_wake'));
+            hub.notify(root, 'board_posted');
             return json(res, 200, result);
           }
           if (pathname === '/api/swarm/coordinator/run') {
             const payload = await body(req, board.BoardError);
             if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
-            const { root, result } = snapshot.triggerCoordinatorTurn(payload, r => hub.notify(r));
-            hub.notify(root);
+            const { root, result } = snapshot.triggerCoordinatorTurn(payload, r => hub.notify(r, 'coordinator_run'));
+            hub.notify(root, 'coordinator_run');
             return json(res, 202, result);
           }
-          const action = pathname === '/api/swarm/member' ? snapshot.switchSwarmMember
-            : pathname === '/api/swarm/member/add' ? snapshot.addSwarmMember
-            : pathname === '/api/swarm/member/remove' ? snapshot.removeSwarmMember : null;
+          const action = pathname === '/api/swarm/member' ? { fn: snapshot.switchSwarmMember, reason: 'member_switched' }
+            : pathname === '/api/swarm/member/add' ? { fn: snapshot.addSwarmMember, reason: 'member_added' }
+            : pathname === '/api/swarm/member/remove' ? { fn: snapshot.removeSwarmMember, reason: 'member_removed' } : null;
           if (action) {
             const payload = await body(req, board.BoardError);
             if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
-            const { root, result } = action(payload);
-            hub.notify(root);
+            const { root, result } = action.fn(payload);
+            hub.notify(root, action.reason);
             return json(res, 200, result);
           }
         }

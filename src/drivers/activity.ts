@@ -168,10 +168,13 @@ export function readMemberActivity(repoRoot: string, swarmId: string, memberId: 
 export function statActivityRev(repoRoot: string, workingMemberIds: string[]): string {
   if (!workingMemberIds.length) return '0';
   const parts: string[] = [];
+  const nowMs = Date.now();
   for (const id of workingMemberIds) {
     try {
       const info = lstatSync(join(repoRoot, '.x-swarm', 'runtime', id, 'activity.json'), { throwIfNoEntry: false });
-      if (info?.isFile() && info.nlink === 1) parts.push(`${id}=${Math.floor(info.mtimeMs)}.${info.size}`);
+      if (info?.isFile() && info.nlink === 1 && info.size <= MAX_ACTIVITY_BYTES && nowMs - info.mtimeMs <= STALE_MS) {
+        parts.push(`${id}=${Math.floor(info.mtimeMs)}.${info.size}`);
+      }
     } catch { /* ignore */ }
   }
   return parts.length ? parts.join(',') : '0';

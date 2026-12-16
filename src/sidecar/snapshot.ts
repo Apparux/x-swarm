@@ -274,7 +274,7 @@ function messages(db: DatabaseSync, id: string, params: URLSearchParams, after: 
       return { event_id: row.id, sender_id: row.sender_id, locked, content, created_at: row.created_at,
         content_bytes: locked ? payload.content_bytes : Buffer.byteLength(String(content ?? '')) };
     });
-    return { blind_group, stage: group[0].stage, round: group[0].round, drafts, locked: drafts.some(d => d.locked),
+    return { blind_group, stage: group[0].stage, round: group[0].round, drafts, locked: !reveal,
       submitted_members: drafts.map(d => d.sender_id), expected_members: reveal ? decode(reveal).expected_members : workers,
       revealed_at: reveal?.created_at ?? null };
   }).filter(g => !stage || stage === g.stage);

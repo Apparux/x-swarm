@@ -137,6 +137,7 @@ test('P1 #2: extractMentions strips code blocks/inline code and wakeMentionedMem
   // Simulate another process holding shared runtime slot for v1 in another ACTIVE swarm S2 (no run.pid).
   const s2 = await initSwarm(db, root, 'mentions-s2', {
     dynamic: true,
+    allowMultipleActive: true,
     members: [{ member_id: 'v1', role: 'verifier', driver: 'claude', mode: 'readonly' }],
   });
   db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id = 'v1'").run(s2);

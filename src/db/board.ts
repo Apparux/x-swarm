@@ -1,7 +1,10 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DRIVER_CLI_EFFORTS, isEffortSupportedByDriver, type DriverMode, type DriverName, type EffortLevel } from '../drivers/types.ts';
+import {
+  DRIVER_CLI_EFFORTS, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
+  type DriverMode, type DriverName, type EffortLevel,
+} from '../drivers/types.ts';
 
 const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 export const now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -179,8 +182,14 @@ export function reveal(ctx: ToolContext, blind_group: string, expected: string[]
   const { changes } = db.prepare(`UPDATE board_events SET blind_locked = 0
     WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft' AND blind_locked = 1`)
     .run(swarmId, blind_group);
+  const firstDraft = db.prepare(`SELECT stage, round FROM board_events
+    WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft'
+    ORDER BY id ASC LIMIT 1`).get(swarmId, blind_group);
+  const stage = typeof firstDraft?.stage === 'string' && firstDraft.stage ? firstDraft.stage : 'blind';
+  const round = typeof firstDraft?.round === 'number' && Number.isInteger(firstDraft.round) && firstDraft.round >= 1
+    ? firstDraft.round : 1;
   appendEvent(ctx, 'blind_revealed', { blind_group, expected_members: expected, unlocked_count: changes },
-    { stage: 'blind', blind_group });
+    { stage, round, blind_group });
   const revealed_events = db.prepare(`SELECT * FROM board_events
     WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft' AND blind_locked = 0 ORDER BY id`)
     .all(swarmId, blind_group);
@@ -222,12 +231,18 @@ export function switchMember(ctx: ToolContext, input: {
   const prev = getMember(db, swarmId, member_id);
   if (prev.status === 'working') throw new BoardError('MEMBER_BUSY', `${member_id} is working`);
   const session_cleared = prev.driver !== driver;
-  const model = input.model === undefined && !session_cleared ? prev.model : input.model ?? null;
+  const model = (input.model === undefined && !session_cleared ? prev.model : input.model)?.trim() || null;
   const effort = input.effort === undefined ? (session_cleared ? null : prev.effort) : input.effort;
   if (!isEffortSupportedByDriver(driver, effort)) {
     throw new BoardError(
       'INVALID_ARGUMENT',
       `${driver} does not support effort "${effort}" (supported: ${DRIVER_CLI_EFFORTS[driver].join(', ')})`,
+    );
+  }
+  if (hasAgyEmbeddedEffortConflict(driver, model, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `agy model "${model}" already embeds a reasoning effort tier; omit effort or set effort to null`,
     );
   }
   const { updated_at } = db.prepare(`UPDATE members SET driver = ?, model = ?, effort = ?, session_id = ?,
@@ -265,6 +280,12 @@ export function addMember(ctx: ToolContext, input: {
     throw new BoardError(
       'INVALID_ARGUMENT',
       `${driver} does not support effort "${effort}" (supported: ${DRIVER_CLI_EFFORTS[driver].join(', ')})`,
+    );
+  }
+  if (hasAgyEmbeddedEffortConflict(driver, model, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `agy model "${model}" already embeds a reasoning effort tier; omit effort or set effort to null`,
     );
   }
   const row = db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, model, effort, mode)

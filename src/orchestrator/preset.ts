@@ -1,14 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { parse as parseYaml } from '../vendor/yaml.mjs';
 import { z } from '../vendor/zod.mjs';
-import { DRIVER_CLI_EFFORTS, EFFORT_LEVELS, isEffortSupportedByDriver, type DriverName, type EffortLevel } from '../drivers/types.ts';
+import {
+  DRIVER_CLI_EFFORTS, EFFORT_LEVELS, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
+  type DriverName, type EffortLevel,
+} from '../drivers/types.ts';
 
 export const memberIdPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const driverSchema = z.enum(['agy', 'claude', 'codex']);
 export const effortSchema = z.enum(EFFORT_LEVELS);
 
 export function refineDriverEffort(
-  value: { driver?: DriverName; effort?: EffortLevel | null },
+  value: { driver?: DriverName; model?: string | null; effort?: EffortLevel | null },
   ctx: z.RefinementCtx,
 ) {
   if (!value.driver || value.effort == null) return;
@@ -17,6 +20,14 @@ export function refineDriverEffort(
       code: 'custom',
       path: ['effort'],
       message: `${value.driver} does not support effort "${value.effort}" (supported: ${DRIVER_CLI_EFFORTS[value.driver].join(', ')})`,
+    });
+    return;
+  }
+  if (hasAgyEmbeddedEffortConflict(value.driver, value.model, value.effort)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['effort'],
+      message: `agy model "${value.model?.trim()}" already embeds a reasoning effort tier; omit effort or set effort to null`,
     });
   }
 }

@@ -70,6 +70,10 @@ export async function callTool(ctx: ToolContext, name: string, args: unknown) {
       }
       case 'blind_submit': {
         const { content, metadata, blind_group, stage, round } = schemas.blind_submit.parse(args);
+        if (db.prepare(`SELECT 1 FROM board_events
+          WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_revealed' LIMIT 1`).get(swarmId, blind_group)) {
+          throw new BoardError('BLIND_ALREADY_REVEALED', `Blind group "${blind_group}" has already been revealed`);
+        }
         const event = appendEvent(ctx, 'blind_draft', { content, metadata }, { blind_group, stage, round });
         return { ...event, blind_group, sender_id: callerId, blind_locked: 1 };
       }

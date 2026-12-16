@@ -11,7 +11,7 @@ disable-model-invocation: true
 ## 定位与编队
 
 1. 确认用户目标、验收标准和授权。所有 control 工具都传业务 Git 仓库绝对路径 `repo_root`，不是插件目录。续办时用 `swarm_status` 核对已有目标、成员和 Worktree，`board_read` 恢复当前阶段；不要重复建队。新任务优先调用 `swarm_init(goal, dynamic=true)`（仅建 `coordinator` 起步，或同时传首批 `members`），若仓库提供 `.x-swarm/roster.yaml` / `roster.yaml` 或用户指定预设（如 `presets/full-roster.yaml`）则传 `preset_path` 建队；随后每次调用都带返回的 `swarm_id`。
-2. **动态按需编队 & 全角色自由指定**：按任务复杂度用 `add_member(member_id, role, mode, ...)` 拉起具名成员（`worker` 为 `write` 独立 Worktree；`verifier` 支持 `readonly` 静态证伪 V1 与 `verify` 禁写可跑测试回归 V2）。省略 `driver`/`model`/`effort` 时自动继承本机探测配置与右侧栏跨厂商轮换池；运行中可用 `switch_member` 热切、`remove_member` 移出空闲无 Worktree 成员。切换 `coordinator` 厂商后，既可在右侧栏点击“由当前主控执行”，也可通过 `npm run coordinate -- --repo <path> --driver claude|codex|agy` 直接以任意厂商领队运行。
+2. **动态按需编队 & 全角色自由指定**：按任务复杂度用 `add_member(member_id, role, mode, ...)` 拉起具名成员（`worker` 为 `write` 独立 Worktree；`verifier` 支持 `readonly` 静态证伪 V1 与 `verify` 禁写可跑测试回归 V2）。省略 `driver`/`model`/`effort` 时自动继承本机探测配置与右侧栏跨厂商轮换池；运行中可用 `switch_member` 热切、`remove_member` 移出空闲无 Worktree 成员。切换 `coordinator` 厂商后，既可在右侧栏点击“由当前主控执行”，也可通过源码仓 `npm run coordinate -- --repo <path> --driver claude|codex|agy`，或在通过 `agy plugin install` 安装后直接运行 `node <plugin_dir>/src/orchestrator/coordinator.ts --repo <path> --driver claude|codex|agy`（默认全局路径 `~/.gemini/config/plugins/x-swarm/src/orchestrator/coordinator.ts`）以任意厂商领队运行。
 3. `swarm_status` 复核后用 `board_post(stage="DESIGN_BLIND")` 公示编队。公开频道支持 `@成员ID` 定向点名，自动记录 `mentions`；可通过 `swarm_dispatch(..., wake_mentions=true)`、`swarm_wake_mentions(event_id)` 或侧边栏发帖勾选自动唤醒，按原 `session_id` 零常驻精准续聊（未获 `PRE_AUDIT APPROVE` 前强制只读）。单条正文上限 64 KiB，大材料贴文件路径和摘要。读板按 `next_after_id` 续读，单条预览不足时从原游标提高 `max_bytes` 重读。
 
 建队后及目标、分工变更时，主控更新 `<repo_root>/.x-swarm/plan.json`（UTF-8，≤ 64 KiB）。只写：

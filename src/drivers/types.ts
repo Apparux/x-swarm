@@ -17,6 +17,18 @@ export function isEffortSupportedByDriver(driver: DriverName, effort: EffortLeve
   return effort == null || DRIVER_CLI_EFFORTS[driver].includes(effort);
 }
 
+export const AGY_EMBEDDED_EFFORT_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)$/;
+
+export function hasAgyEmbeddedEffortConflict(
+  driver: DriverName,
+  model: string | null | undefined,
+  effort: EffortLevel | null | undefined,
+): boolean {
+  if (driver !== 'agy' || effort == null) return false;
+  const trimmed = model?.trim();
+  return Boolean(trimmed && AGY_EMBEDDED_EFFORT_SUFFIX_RE.test(trimmed));
+}
+
 export interface McpBinding {
   serverScriptPath: string; // 绝对路径，指向 src/mcp/server.ts
   dbPath: string;           // <repoRoot>/.x-swarm/board.db

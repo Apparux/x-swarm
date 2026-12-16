@@ -25,7 +25,8 @@ const member = process.argv.slice(2).includes('--coordinator') ? null : bindMemb
 const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo_root/.x-swarm/board.db 已有 ACTIVE Swarm 时调用；严禁普通对话自行 swarm_init 或拉起外部 CLI 消耗配额。';
 const text = z.string().trim().min(1);
 const timeoutMs = z.int().min(5_000).max(600_000).optional();
-const location = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required'), swarm_id: text.optional() });
+const repoOnly = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required') });
+const location = repoOnly.extend({ swarm_id: text.optional() });
 const dynamicMember = z.object({
   member_id: text.regex(memberIdPattern),
   role: z.enum(['worker', 'verifier']),
@@ -97,7 +98,8 @@ const names = member ? X_SWARM_TOOLS : Object.keys(all) as (keyof typeof all)[];
 let cachedTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> | null = null;
 const listTools = () => {
   cachedTools ??= names.map(name => {
-    const input = member ? all[name] : all[name].extend(location.shape);
+    const loc = name === 'swarm_init' ? repoOnly.shape : location.shape;
+    const input = member ? all[name] : all[name].extend(loc);
     return { name, description: (member ? '' : guard) + descriptions[name],
       inputSchema: { ...z.toJSONSchema(input, { target: 'draft-7', io: 'input' }), type: 'object' as const } };
   });
@@ -139,7 +141,7 @@ function finish(ctx: ToolContext) {
     const preId = requireApproval(ctx, 'PRE_AUDIT');
     requireApproval(ctx, 'FINAL_AUDIT', preId);
     const git = (cwd: string, ...args: string[]) => execFileSync('git', ['--literal-pathspecs', ...args],
-      { cwd, encoding: 'utf8', stdio: 'pipe' });
+      { cwd, encoding: 'utf8', stdio: 'pipe', timeout: 30_000 });
     const target = () => {
       try { return git(root, 'symbolic-ref', '-q', 'HEAD').trim(); }
       catch { throw new BoardError('UNMERGED_WORKTREE', 'Check out the target branch, not a detached HEAD'); }
@@ -156,8 +158,19 @@ function finish(ctx: ToolContext) {
       if (!path && !m.branch_name) continue;
       const branch = `x-swarm/${swarmId}/${member_id}`, ref = `refs/heads/${branch}`;
       const allowedPaths = [join(root, '.x-swarm/wt', swarmId, m.member_id), join(root, '.x-swarm/wt', m.member_id)];
+      let resolvedPath: string | null = null;
+      if (path) {
+        try {
+          resolvedPath = realpathSync(path);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            throw new BoardError('UNSAFE_WORKTREE', `Worktree path missing for ${branch}: ${path}`);
+          }
+          throw err;
+        }
+      }
       if (!memberIdPattern.test(m.member_id) || m.branch_name !== branch ||
-          (path && (!allowedPaths.includes(path) || realpathSync(path) !== path ||
+          (path && (!allowedPaths.includes(path) || resolvedPath !== path ||
             git(path, 'symbolic-ref', 'HEAD').trim() !== ref))) {
         throw new BoardError('UNSAFE_WORKTREE', `Check worktree binding for ${branch}`);
       }
@@ -207,6 +220,14 @@ async function coordinate(name: string, args: unknown) {
     throw new BoardError('INVALID_ARGUMENT', 'Expected a Git repository root with a local board');
   }
   if (name !== 'swarm_init' && !existsSync(path)) throw new BoardError('UNKNOWN_SWARM', 'No swarm board');
+  if (name === 'swarm_init') {
+    control.swarm_init.parse(args);
+    try {
+      execFileSync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'], { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 });
+    } catch {
+      throw new BoardError('INVALID_ARGUMENT', 'Git repository has no commits yet (git rev-parse HEAD failed)');
+    }
+  }
   const db = openBoardDb(path);
   try {
     if (name === 'swarm_init') {

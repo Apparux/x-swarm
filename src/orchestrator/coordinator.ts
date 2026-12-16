@@ -51,6 +51,9 @@ export async function runCoordinatorCli(options: {
   mode?: DriverMode;
   timeoutMs?: number;
 }) {
+  if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
+    throw new Error(`Invalid timeoutMs: ${options.timeoutMs} (expected a positive finite number in ms)`);
+  }
   const root = realpathSync(options.repoRoot);
   const db = openBoardDb(join(root, '.x-swarm', 'board.db'));
   try {
@@ -137,6 +140,15 @@ if (import.meta.main) {
     console.error(`Invalid --effort: ${values.effort}`);
     process.exit(1);
   }
+  let timeoutMs: number | undefined;
+  if (values.timeout !== undefined) {
+    const parsed = Number(values.timeout);
+    if (!values.timeout.trim() || !Number.isFinite(parsed) || parsed <= 0) {
+      console.error(`Invalid --timeout: ${values.timeout} (expected a positive finite number in ms)`);
+      process.exit(1);
+    }
+    timeoutMs = parsed;
+  }
   runCoordinatorCli({
     repoRoot: values.repo || process.cwd(),
     goal: values.goal,
@@ -149,7 +161,7 @@ if (import.meta.main) {
     dynamic: values.dynamic,
     resume: values.resume,
     mode: values['allow-merge'] ? 'write' : 'verify',
-    timeoutMs: values.timeout ? Number(values.timeout) : undefined,
+    timeoutMs,
   }).then(res => {
     console.log(JSON.stringify(res, null, 2));
   }).catch(err => {

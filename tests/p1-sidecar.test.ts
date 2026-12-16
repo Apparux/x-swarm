@@ -120,7 +120,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"
   assert.equal(readFileSync(countFile, 'utf8').trim().split('\n').length, 1);
 
   // 1c. Cross-active-swarm busy check & dead run.pid recovery.
-  const swarm2 = await initSwarm(db, root, 'other-active', { dynamic: true });
+  const swarm2 = await initSwarm(db, root, 'other-active', { dynamic: true, allowMultipleActive: true });
   db.prepare("UPDATE members SET status='working' WHERE swarm_id=? AND member_id='coordinator'").run(swarm2);
   // Without dead run.pid, swarm1 is blocked by swarm2's working coordinator.
   const blocked = await fetch(app.url + '/api/swarm/coordinator/run', {

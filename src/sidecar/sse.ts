@@ -112,7 +112,7 @@ export function createHub() {
     }
   }
 
-  function refresh(key: string, writtenRoot?: string) {
+  function refresh(key: string, writtenRoot?: string, explicitReason?: string) {
     const w = watches.get(key);
     if (!w || !readViewFn) return;
     if (writtenRoot && w.debounce) {
@@ -126,7 +126,9 @@ export function createHub() {
       if (writtenRoot ? probe.repo_root !== writtenRoot : fingerprint(probe) === w.lastVersion) return;
       const swarm = writtenRoot ? probe : readViewFn(selection);
       const next = fingerprint(swarm);
-      const reason = writtenRoot ? 'member_switched' : boardVersion(next) === boardVersion(w.lastVersion) ? 'plan_change' : 'db_change';
+      const reason = writtenRoot
+        ? (explicitReason ?? 'member_switched')
+        : boardVersion(next) === boardVersion(w.lastVersion) ? 'plan_change' : 'db_change';
       const message = frame('update', { reason, swarm });
       w.lastVersion = next;
       for (const res of w.clients) send(res, message);
@@ -177,7 +179,7 @@ export function createHub() {
 
   return {
     subscribe, get connections() { return count; }, get activeWatches() { return watches.size; },
-    notify(root: string) { for (const key of watches.keys()) refresh(key, root); },
+    notify(root: string, reason = 'member_switched') { for (const key of watches.keys()) refresh(key, root, reason); },
     close() {
       for (const watch of watches.values()) {
         clearInterval(watch.timer);

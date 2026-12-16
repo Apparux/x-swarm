@@ -109,9 +109,8 @@ export async function cleanupWorktree(repoRoot: string, worktreePath: string, br
   const list = await git(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
   const registered = list.split('\0\0').find(entry => entry.startsWith(`worktree ${worktreePath}\0`));
   if (registered) {
-    const prefix = 'branch refs/heads/x-swarm/';
-    const branch = registered.split('\0').find(field => field.startsWith(prefix));
-    if (branch && !branch.startsWith(`${prefix}${swarmId}/`)) {
+    const branch = registered.split('\0').find(field => field.startsWith('branch '));
+    if (branch && branch !== `branch refs/heads/${branchName}`) {
       throw new Error('Worktree branch mismatch');
     }
     await git(repoRoot, ['worktree', 'remove', '--force', worktreePath]);

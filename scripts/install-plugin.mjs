@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { hash } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,21 @@ import { parseArgs } from 'node:util';
 const source = fileURLToPath(new URL('..', import.meta.url));
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
 const read = path => readFileSync(path, 'utf8');
-const ownLink = path => stat(path)?.isSymbolicLink() && realpathSync(path) === resolve(source);
+function inspectLink(path) {
+  if (!stat(path)?.isSymbolicLink()) return { isLink: false, own: false, broken: false, target: null };
+  let rawTarget = null;
+  try { rawTarget = readlinkSync(path); } catch { /* ignore */ }
+  try {
+    return { isLink: true, own: realpathSync(path) === resolve(source), broken: false, target: rawTarget };
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      const resolvedTarget = rawTarget ? resolve(dirname(path), rawTarget) : null;
+      return { isLink: true, own: resolvedTarget === resolve(source), broken: true, target: rawTarget };
+    }
+    return { isLink: true, own: false, broken: true, target: rawTarget };
+  }
+}
+const ownLink = path => inspectLink(path).own;
 // File integrity matters on update/uninstall: a directory marker alone cannot detect user edits.
 const fingerprint = data => hash('sha256', data);
 const marked = body => `${body}\n<!-- x-swarm-managed ${fingerprint(body)} -->\n`;
@@ -35,10 +49,16 @@ function install() {
     throw new Error('Usage: [--mode sync|symlink] [--scope workspace --target <dir>] [--uninstall]');
   }
   const base = realpathSync(workspace ? target : homedir());
-  const rawBuiltin = join(realpathSync(homedir()), '.gemini/antigravity-cli/builtin');
-  const builtin = stat(rawBuiltin) ? realpathSync(rawBuiltin) : rawBuiltin;
-  if (workspace && (base === builtin || base.startsWith(builtin + sep))) {
-    throw new Error(`Refusing to modify Antigravity builtin directory: ${base}`);
+  const homeReal = realpathSync(homedir());
+  for (const variant of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
+    const rawBuiltin = join(homeReal, '.gemini', variant, 'builtin');
+    let builtin = rawBuiltin;
+    try {
+      if (stat(rawBuiltin)) builtin = realpathSync(rawBuiltin);
+    } catch { /* broken symlink — keep lexical path */ }
+    if (workspace && (base === builtin || base.startsWith(builtin + sep))) {
+      throw new Error(`Refusing to modify Antigravity builtin directory: ${base}`);
+    }
   }
   const config = join(base, workspace ? '.agents' : '.gemini/config');
   const plugin = join(config, 'plugins/x-swarm'), shortcut = join(config, skill);
@@ -46,14 +66,31 @@ function install() {
   checkDirectories([...(workspace ? [] : [join(base, '.gemini')]), config, join(config, 'plugins')]);
 
   // Check plugin destination before writing. Never traverse a linked plugin to update its files.
-  const entry = stat(plugin), linked = ownLink(plugin);
-  const manifest = entry?.isDirectory() && stat(owner)?.isFile() && stat(owner).nlink === 1 && JSON.parse(read(owner));
+  const entry = stat(plugin), linkInfo = inspectLink(plugin), linked = linkInfo.own;
+  let manifest = null;
+  if (entry?.isDirectory() && stat(owner)?.isFile() && stat(owner).nlink === 1) {
+    try {
+      manifest = JSON.parse(read(owner));
+    } catch (error) {
+      throw new Error(`Corrupted managed manifest at ${owner}: ${error.message}. Inspect or remove ${plugin} manually.`);
+    }
+  }
   const managed = manifest?.source === source && manifest.files;
   const short = stat(shortcut);
   const current = short?.isFile() && short.nlink === 1 ? read(shortcut) : '';
   const ownedShort = current === marked(current.replace(/\n<!-- x-swarm-managed [a-f0-9]+ -->\n$/, ''));
   if (!uninstall && entry && !managed && !linked) {
-    throw new Error(`Refusing to overwrite unmanaged ${plugin}`);
+    const detail = linkInfo.broken ? ` (broken symlink -> ${linkInfo.target ?? 'unknown'})` : '';
+    throw new Error(`Refusing to overwrite unmanaged ${plugin}${detail}`);
+  }
+  if (uninstall && entry && !managed && !linked) {
+    if (linkInfo.broken) {
+      console.error(`Refusing to uninstall unmanaged broken symlink ${plugin} -> ${linkInfo.target ?? 'unknown'}`);
+    } else {
+      console.error(`Refusing to uninstall unmanaged ${plugin} (not managed by install-plugin.mjs; if installed via agy plugin install, run: agy plugin uninstall x-swarm)`);
+    }
+    process.exitCode = 1;
+    return;
   }
   const dirs = ['skills/xswarm', 'skills', 'rules', 'assets', 'sidecars/xswarm_board', 'sidecars']
     .map(name => join(plugin, name));
@@ -94,9 +131,7 @@ function install() {
     if (!linked) symlinkSync(resolve(source), plugin, 'dir');
     console.warn('agy 1.5.30 运行时可能跳过跨根软链；未加载时请改用 --mode sync。');
   } else {
-    for (const dir of dirs) mkdirSync(dir, { recursive: true });
-    const installed = {};
-    for (const file of files) {
+    const rendered = files.map(file => {
       let data = read(join(source, file));
       if (file === 'mcp_config.json') {
         const config = JSON.parse(data);
@@ -113,10 +148,38 @@ function install() {
         hooks['xswarm-stop-audit'].Stop[0].command = `node '${path}'`;
         data = JSON.stringify(hooks, null, 2);
       }
-      writeFileSync(join(plugin, file), data);
-      installed[file] = fingerprint(data);
+      return { file, path: join(plugin, file), data, hash: fingerprint(data) };
+    });
+    const installed = Object.fromEntries(rendered.map(item => [item.file, item.hash]));
+    const createdFiles = [];
+    const createdDirs = [];
+    const ensureDir = dir => {
+      if (stat(dir)) return;
+      const parent = dirname(dir);
+      if (parent !== dir) ensureDir(parent);
+      mkdirSync(dir);
+      createdDirs.push(dir);
+    };
+    try {
+      ensureDir(plugin);
+      for (const dir of dirs) ensureDir(dir);
+      for (const item of rendered) {
+        const existed = Boolean(stat(item.path));
+        writeFileSync(item.path, item.data);
+        if (!existed) createdFiles.push(item.path);
+      }
+      const ownerExisted = Boolean(stat(owner));
+      writeFileSync(owner, JSON.stringify({ source, files: installed }), { flag: managed ? 'w' : 'wx' });
+      if (!ownerExisted) createdFiles.push(owner);
+    } catch (error) {
+      for (const path of createdFiles.reverse()) {
+        try { unlinkSync(path); } catch { /* ignore */ }
+      }
+      for (const dir of createdDirs.reverse()) {
+        try { if (stat(dir) && !readdirSync(dir).length) rmdirSync(dir); } catch { /* ignore */ }
+      }
+      throw error;
     }
-    writeFileSync(owner, JSON.stringify({ source, files: installed }), { flag: managed ? 'w' : 'wx' });
   }
 
   const options = { cwd: base, encoding: 'utf8', stdio: 'pipe' };

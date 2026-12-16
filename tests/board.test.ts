@@ -213,6 +213,13 @@ test('busy guard, same-driver session preservation and no fallback on cold resum
   assert.equal((await read(b, { event_type: 'member_switched' })).length, 2);
   const raw = '  - 原话\n\n不变  ';
   await assert.rejects(resumeWithUserFeedback(db, swarmId, [a], 'summary', raw), { code: 'NO_SESSION' });
+  assert.deepEqual(await read(a, { event_type: 'user_feedback' }), []);
+  db.prepare("UPDATE members SET session_id = 'resumed-sess' WHERE swarm_id = ? AND member_id = ?").run(swarmId, a);
+  t.mock.method(getDriver('agy'), 'run', async (req: AgentRunRequest) => {
+    assert.ok(req.prompt.includes(raw));
+    return { driver: 'agy' as const, sessionId: 'resumed-sess', text: 'ok', rawStdout: '', rawStderr: '', exitCode: 0, durationMs: 1 };
+  });
+  await resumeWithUserFeedback(db, swarmId, [a], 'summary', raw);
   const [feedback] = await read(a, { event_type: 'user_feedback' });
   assert.equal(JSON.parse(String(feedback.payload_json)).user_verbatim, raw);
 });

@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { appendEvent, BoardError, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, requireActive } from '../db/board.ts';
+import { appendEvent, BoardError, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, requireActive, type Member } from '../db/board.ts';
 import type { AgentRunResult, DriverMode, DriverName, EffortLevel, LiveActivity } from '../drivers/types.ts';
 import { clearMemberActivity, writeMemberActivity } from '../drivers/activity.ts';
 import { getDriver } from '../drivers/index.ts';
@@ -18,16 +18,23 @@ export type DynamicMemberSpec = {
   member_id: string; role: 'worker' | 'verifier'; driver?: DriverName;
   model?: string | null; effort?: EffortLevel | null; mode?: DriverMode;
 };
-export type DynamicInitOptions = { dynamic?: boolean; members?: DynamicMemberSpec[]; defaultsPath?: string };
+export type DynamicInitOptions = {
+  dynamic?: boolean;
+  members?: DynamicMemberSpec[];
+  defaultsPath?: string;
+  allowMultipleActive?: boolean;
+};
 
 export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string,
                                 presetOrOptions?: string | URL | DynamicInitOptions) {
   let presetName: string;
+  let allowMultipleActive = false;
   let initialMembers: Array<{
     member_id: string; role: 'coordinator' | 'worker' | 'verifier';
     driver: DriverName; model: string | null; effort: EffortLevel | null; mode: DriverMode;
   }>;
   if (presetOrOptions && typeof presetOrOptions === 'object' && !(presetOrOptions instanceof URL)) {
+    allowMultipleActive = Boolean(presetOrOptions.allowMultipleActive);
     const { defaults } = readRoleDefaults(presetOrOptions.defaultsPath);
     presetName = 'dynamic';
     initialMembers = [{ member_id: 'coordinator', role: 'coordinator', ...defaults.coordinator, mode: 'readonly' }];
@@ -49,13 +56,17 @@ export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string
     presetName = preset.name;
     initialMembers = preset.members.map(m => ({
       member_id: m.member_id, role: m.role, driver: m.driver,
-      model: m.model ?? null, effort: m.effort ?? null, mode: m.mode,
+      model: m.model?.trim() || null, effort: m.effort ?? null, mode: m.mode,
     }));
   }
   const root = realpathSync(repoRoot);
   const { rawStdout } = await spawnCli('git', ['-C', root, 'rev-parse', 'HEAD'], root);
   const swarmId = randomUUID();
   immediate(db, () => {
+    if (!allowMultipleActive) {
+      const existing = db.prepare(`SELECT id FROM swarms WHERE status = 'ACTIVE' ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
+      if (existing) throw new BoardError('SWARM_ALREADY_ACTIVE', '请先续办或完结现有 Swarm', { swarm_id: existing.id });
+    }
     db.prepare('INSERT INTO swarms (id, goal, preset_name, repo_root, base_commit) VALUES (?, ?, ?, ?, ?)')
       .run(swarmId, goal, presetName, root, rawStdout.trim());
     const add = db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, model, effort, mode)
@@ -75,6 +86,7 @@ type Options = {
 
 export type DispatchOptions = Options & {
   readonly?: boolean;
+  blind?: boolean;
   resume?: boolean;
   targetMemberId?: string;
   wakeMentions?: boolean;
@@ -95,17 +107,29 @@ function hasValidPreAuditApproval(db: DatabaseSync, swarmId: string) {
   return Number(row?.approval_id ?? 0) > 0;
 }
 
-function createActivityWriter(runtimeDir: string, swarmId: string) {
+function createActivityWriter(runtimeDir: string, swarmId: string, blind = false) {
   let lastWrite = 0;
   let lastText = '';
   clearMemberActivity(runtimeDir);
+  if (blind) {
+    lastWrite = Date.now();
+    lastText = 'Working on blind draft…';
+    writeMemberActivity(runtimeDir, swarmId, {
+      text: lastText,
+      kind: 'thinking',
+      updated_at: new Date().toISOString(),
+    });
+  }
   return (activity: LiveActivity) => {
+    const safe: LiveActivity = blind
+      ? { text: 'Working on blind draft…', kind: 'thinking', updated_at: activity.updated_at }
+      : activity;
     const t = Date.now();
-    if (activity.text === lastText && t - lastWrite < 1500) return;
-    if (activity.kind === 'thinking' && t - lastWrite < 250) return;
+    if (safe.text === lastText && t - lastWrite < 1500) return;
+    if (safe.kind === 'thinking' && t - lastWrite < 250) return;
     lastWrite = t;
-    lastText = activity.text;
-    writeMemberActivity(runtimeDir, swarmId, activity);
+    lastText = safe.text;
+    writeMemberActivity(runtimeDir, swarmId, safe);
   };
 }
 
@@ -236,7 +260,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     }
     const driver = getDriver(member.driver);
     const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', memberId);
-    const onActivity = createActivityWriter(runtimeDir, swarmId);
+    const onActivity = createActivityWriter(runtimeDir, swarmId, Boolean(opts.blind));
     // A verdict may have halted the swarm while Git was running. Serialize launch with that verdict.
     const { pending } = immediate(db, () => {
       requireActive(db, swarmId);
@@ -484,35 +508,43 @@ export async function dispatchBlindRound(db: DatabaseSync, swarmId: string, grou
   requireActive(db, swarmId);
   return finishAll(Object.entries(prompts).map(([id, prompt]) => dispatchMember(db, swarmId, id,
     `${prompt}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(group)}, then call board_read.`,
-    { ...opts, readonly: true })));
+    { ...opts, readonly: true, blind: true })));
 }
 
 export async function resumeWithUserFeedback(db: DatabaseSync, swarmId: string, memberIds: string[],
                                              summary: string, userVerbatim: string, opts: Options = {}) {
   immediate(db, () => {
     requireActive(db, swarmId);
+    for (const id of memberIds) requireSession(getMember(db, swarmId, id).session_id, id);
     appendEvent({ db, swarmId, callerId: 'user' }, 'user_feedback',
       { summary, user_verbatim: userVerbatim, target_members: memberIds });
   });
-  for (const id of memberIds) requireSession(getMember(db, swarmId, id).session_id, id);
   const prompt = `【上轮汇总结论】\n${summary}\n\n【用户原话（请逐字核对响应）】\n${userVerbatim}`;
   return finishAll(memberIds.map(id => dispatchMember(db, swarmId, id, prompt, { ...opts, resume: true })));
 }
 
 export async function cleanupSwarmWorktrees(db: DatabaseSync, swarmId: string) {
   const { repo_root } = getSwarm(db, swarmId);
-  const members = db.prepare(`SELECT member_id FROM members WHERE swarm_id = ? AND worktree_path IS NOT NULL`)
+  const members = db.prepare(`SELECT member_id FROM members
+    WHERE swarm_id = ? AND (worktree_path IS NOT NULL OR branch_name IS NOT NULL)`)
     .all(swarmId);
   await finishAll(members.map(async row => {
+    const memberId = String(row.member_id);
     const m = immediate(db, () => {
-      const member = getMember(db, swarmId, String(row.member_id));
+      const existing = db.prepare('SELECT * FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, memberId);
+      if (!existing) return null;
+      const member = existing as Member;
+      if (member.worktree_path === null && member.branch_name === null) return null;
       if (member.status === 'working') throw new BoardError('MEMBER_BUSY', `${member.member_id} is working`);
       db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id = ?")
         .run(swarmId, member.member_id);
       return member;
     });
+    if (!m) return;
     try {
-      await cleanupWorktree(repo_root, m.worktree_path!, m.branch_name!);
+      const branchName = m.branch_name ?? `x-swarm/${swarmId}/${m.member_id}`;
+      const worktreePath = m.worktree_path ?? join(repo_root, '.x-swarm', 'wt', swarmId, m.member_id);
+      await cleanupWorktree(repo_root, worktreePath, branchName);
       db.prepare(`UPDATE members SET worktree_path = NULL, branch_name = NULL, status = ?, updated_at = ${now}
         WHERE swarm_id = ? AND member_id = ?`).run(m.status, swarmId, m.member_id);
     } catch (error) {
