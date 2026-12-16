@@ -147,7 +147,11 @@ agy plugin list
 ### Eklentiyi Güncelleme
 
 ```bash
-agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+# Mevcut kurulumu otomatik güncellemek için kurulum komutunu yeniden çalıştırın
+agy plugin install https://github.com/Apparux/x-swarm
+
+# Veya artımlı olarak çekin (daha hızlı)
+git -C ~/.gemini/config/plugins/x-swarm pull --ff-only
 ```
 
 ### Yerel Kaynaktan Kurulum (Geliştirme İçin)

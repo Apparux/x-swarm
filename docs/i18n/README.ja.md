@@ -146,7 +146,11 @@ agy plugin list
 ### プラグインの更新
 
 ```bash
-agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+# インストールコマンドを再実行すると自動で上書き更新されます
+agy plugin install https://github.com/Apparux/x-swarm
+
+# または差分プルで高速更新
+git -C ~/.gemini/config/plugins/x-swarm pull --ff-only
 ```
 
 ### ローカルソースからのマウント（開発・カスタマイズ向け）

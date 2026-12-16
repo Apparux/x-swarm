@@ -146,7 +146,11 @@ agy plugin list
 ### 更新外掛
 
 ```bash
-agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+# 重新執行安裝指令即可自動覆蓋更新
+agy plugin install https://github.com/Apparux/x-swarm
+
+# 或直接增量拉取（更快）
+git -C ~/.gemini/config/plugins/x-swarm pull --ff-only
 ```
 
 ### 從原始碼本機掛載（開發／二次修改）

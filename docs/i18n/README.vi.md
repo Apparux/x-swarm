@@ -147,7 +147,11 @@ agy plugin list
 ### Cập nhật Plugin
 
 ```bash
-agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+# Chạy lại lệnh cài đặt để tự động ghi đè và cập nhật
+agy plugin install https://github.com/Apparux/x-swarm
+
+# Hoặc kéo cập nhật tăng dần (nhanh hơn)
+git -C ~/.gemini/config/plugins/x-swarm pull --ff-only
 ```
 
 ### Cài đặt từ mã nguồn cục bộ (Dành cho phát triển)

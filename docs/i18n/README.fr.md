@@ -147,7 +147,11 @@ agy plugin list
 ### Mettre à jour le plugin
 
 ```bash
-agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+# Relancez la commande d’installation pour mettre à jour automatiquement
+agy plugin install https://github.com/Apparux/x-swarm
+
+# Ou mettez à jour de façon incrémentale (plus rapide)
+git -C ~/.gemini/config/plugins/x-swarm pull --ff-only
 ```
 
 ### Installation depuis les sources locales (Pour le développement)
