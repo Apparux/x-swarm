@@ -255,6 +255,27 @@ test('P1-2: standalone CLI generates random token URL, enforces --repo-root on P
   });
   assert.equal(okDefaults.status, 200);
 
+  // Conflict status mapping: BLIND_PENDING and MEMBER_ID_REUSED return 409 Conflict.
+  appendEvent({ db: dbA, swarmId: swarmA, callerId: 'worker_b' }, 'blind_draft', { content: 'secret' }, { blind_group: 'g-conflict' });
+  const blindBlock = await fetch(baseUrl + '/api/swarm/member/remove', {
+    method: 'POST', headers: authHeaders,
+    body: JSON.stringify({ repo_root: repoA, swarm_id: swarmA, member_id: 'worker_b' }),
+  });
+  assert.equal(blindBlock.status, 409);
+  assert.equal((await blindBlock.json()).error, 'BLIND_PENDING');
+
+  const rmOk = await fetch(baseUrl + '/api/swarm/member/remove', {
+    method: 'POST', headers: authHeaders,
+    body: JSON.stringify({ repo_root: repoA, swarm_id: swarmA, member_id: 'worker_a' }),
+  });
+  assert.equal(rmOk.status, 200);
+  const reuseBlock = await fetch(baseUrl + '/api/swarm/member/add', {
+    method: 'POST', headers: authHeaders,
+    body: JSON.stringify({ repo_root: repoA, swarm_id: swarmA, member_id: 'worker_a', role: 'worker' }),
+  });
+  assert.equal(reuseBlock.status, 409);
+  assert.equal((await reuseBlock.json()).error, 'MEMBER_ID_REUSED');
+
   // Existing programmatic signature createSidecarServer({ port: 0 }) stays intact.
   const direct = await createSidecarServer({ port: 0 });
   t.after(direct.close);

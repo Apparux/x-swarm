@@ -94,13 +94,15 @@ export async function getWorktreeDiff(worktreePath: string, baseCommit: string, 
 }
 
 export async function cleanupWorktree(repoRoot: string, worktreePath: string, branchName: string) {
+  if (!/^x-swarm\/[a-zA-Z0-9_-]+\/[a-z0-9][a-z0-9_-]{0,31}$/.test(branchName)) {
+    throw new Error('Refusing to clean an unrelated worktree');
+  }
   const [, swarmId, memberId] = branchName.split('/');
   const parent = join(realpathSync(repoRoot), '.x-swarm', 'wt');
   const swarmDir = join(parent, swarmId);
   worktreePath = resolve(worktreePath);
   const allowed = [join(swarmDir, memberId), join(parent, memberId)];
-  if (!/^x-swarm\/[a-zA-Z0-9_-]+\/[a-z0-9][a-z0-9_-]{0,31}$/.test(branchName) ||
-      !allowed.includes(worktreePath) || (existsSync(parent) && realpathSync(parent) !== parent) ||
+  if (!allowed.includes(worktreePath) || (existsSync(parent) && realpathSync(parent) !== parent) ||
       (worktreePath === join(swarmDir, memberId) && existsSync(swarmDir) && realpathSync(swarmDir) !== swarmDir)) {
     throw new Error('Refusing to clean an unrelated worktree');
   }

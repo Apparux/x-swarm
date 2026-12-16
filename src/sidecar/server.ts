@@ -66,8 +66,8 @@ function loadBackend(): Promise<Backend> {
 }
 
 const statuses: Record<string, number> = { INVALID_ARGUMENT: 400, UNKNOWN_SWARM: 404, UNKNOWN_MEMBER: 404,
-  FORBIDDEN_ROLE: 403, FORBIDDEN_REPO: 403, MEMBER_BUSY: 409, DUPLICATE_MEMBER: 409, UNMERGED_WORKTREE: 409,
-  SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413, DATABASE_BUSY: 503 };
+  FORBIDDEN_ROLE: 403, FORBIDDEN_REPO: 403, MEMBER_BUSY: 409, DUPLICATE_MEMBER: 409, MEMBER_ID_REUSED: 409,
+  BLIND_PENDING: 409, UNMERGED_WORKTREE: 409, SWARM_HALTED: 409, SWARM_INACTIVE: 409, TOO_LARGE: 413, DATABASE_BUSY: 503 };
 function canonicalDir(path: string, allowRelative = false): string | null {
   const trimmed = path.trim();
   if (!trimmed || trimmed.includes('\0')) return null;

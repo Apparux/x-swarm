@@ -57,10 +57,13 @@ export const MCP_DISPATCH_TIMEOUT_MS = 150_000;
 
 export function capRawOutput(text: string, limit: number, head: number): string {
   if (text.length <= limit) return text;
-  const headEnd = text.indexOf('\n', head);
-  const tailStart = text.indexOf('\n', text.length - (limit - head));
-  if (headEnd >= 0 && tailStart > headEnd) {
-    return text.slice(0, headEnd + 1) + text.slice(tailStart + 1);
+  let headEnd = text.lastIndexOf('\n', head);
+  if (headEnd < 0) headEnd = text.indexOf('\n', head);
+  if (headEnd >= 0 && headEnd + 1 < limit) {
+    const tailStart = text.indexOf('\n', text.length - (limit - (headEnd + 1)));
+    if (tailStart > headEnd) {
+      return text.slice(0, headEnd + 1) + text.slice(tailStart + 1);
+    }
   }
   return text.slice(0, head) + text.slice(-(limit - head));
 }

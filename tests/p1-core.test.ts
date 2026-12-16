@@ -380,11 +380,14 @@ test('P1 #5: spawnCli exit grace reaps stdio-inheriting grandchildren and capRaw
     JSON.stringify({ type: 'item.completed', item: { id: 'final', type: 'agent_message', text: 'FINAL_CODEX', phase: 'final_answer' } }),
   ].join('\n') + '\n';
   const capped = capRawOutput(codexLines, 600, 120);
+  assert.ok(capped.length <= 600);
   assert.ok(capped.length < codexLines.length);
   for (const line of capped.split('\n').filter(Boolean)) {
     assert.doesNotThrow(() => JSON.parse(line));
   }
   assert.deepEqual(parseCodex(capped), { sessionId: 'th-head-1', text: 'FINAL_CODEX' });
+  const oversizedHead = 'x'.repeat(2000) + '\n' + 'y\n'.repeat(300) + 'tail\n';
+  assert.ok(capRawOutput(oversizedHead, 600, 120).length <= 600);
 
   // (e) Real 22 MiB stream-json stdout stays bounded and keeps init session_id + final result frame.
   const bigScript = `#!${process.execPath}
@@ -608,6 +611,7 @@ test('P1 #8: worktrees isolate by swarmId after HALTED while keeping legacy .x-s
     assert.ok(legacyDiff);
     assert.equal(legacyDiff.error, null);
 
+    await assert.rejects(cleanupWorktree(root, legacyPath, 'main'), /unrelated worktree/);
     await assert.rejects(cleanupWorktree(root, legacyPath, 'x-swarm/other/worker_l'), /branch mismatch/);
     await cleanupWorktree(root, legacyPath, legacyBranch);
     assert.ok(!existsSync(legacyPath));
