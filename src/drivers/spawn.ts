@@ -48,6 +48,23 @@ export async function terminateActiveChildren(graceMs = 1500): Promise<void> {
   }
 }
 
+export const RAW_STDOUT_LIMIT = 16 * 1024 * 1024;
+export const RAW_STDOUT_HEAD = 1024 * 1024;
+export const RAW_STDERR_LIMIT = 1024 * 1024;
+export const RAW_STDERR_HEAD = 64 * 1024;
+export const EXIT_CLOSE_GRACE_MS = 1000;
+export const MCP_DISPATCH_TIMEOUT_MS = 150_000;
+
+export function capRawOutput(text: string, limit: number, head: number): string {
+  if (text.length <= limit) return text;
+  const headEnd = text.indexOf('\n', head);
+  const tailStart = text.indexOf('\n', text.length - (limit - head));
+  if (headEnd >= 0 && tailStart > headEnd) {
+    return text.slice(0, headEnd + 1) + text.slice(tailStart + 1);
+  }
+  return text.slice(0, head) + text.slice(-(limit - head));
+}
+
 export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 180_000,
                          env: NodeJS.ProcessEnv = process.env, detached = true,
                          onStdoutLine?: (line: string) => void): Promise<Output> {
@@ -57,6 +74,9 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
     let rawStdout = '', rawStderr = '', lineBuf = '';
     child.stdout.setEncoding('utf8').on('data', chunk => {
       rawStdout += chunk;
+      if (rawStdout.length > RAW_STDOUT_LIMIT * 1.25) {
+        rawStdout = capRawOutput(rawStdout, RAW_STDOUT_LIMIT, RAW_STDOUT_HEAD);
+      }
       if (!onStdoutLine) return;
       lineBuf += chunk;
       let nl = lineBuf.indexOf('\n');
@@ -66,8 +86,14 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
         try { onStdoutLine(line); } catch { /* Non-fatal live activity callback. */ }
         nl = lineBuf.indexOf('\n');
       }
+      if (lineBuf.length > 4 * 1024 * 1024) lineBuf = '';
     });
-    child.stderr.setEncoding('utf8').on('data', chunk => { rawStderr += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => {
+      rawStderr += chunk;
+      if (rawStderr.length > RAW_STDERR_LIMIT * 1.25) {
+        rawStderr = capRawOutput(rawStderr, RAW_STDERR_LIMIT, RAW_STDERR_HEAD);
+      }
+    });
     let failure: Error | undefined;
     child.once('error', error => { failure = error; });
 
@@ -100,6 +126,23 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
       terminate('SIGTERM');
       grace = setTimeout(() => terminate('SIGKILL'), 3000);
     }, timeoutMs);
+    let exitGrace: NodeJS.Timeout | undefined;
+    let exitDestroy: NodeJS.Timeout | undefined;
+    child.once('exit', () => {
+      exitGrace = setTimeout(() => {
+        terminate('SIGKILL');
+        if (!detached) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } else {
+          exitDestroy = setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          }, 150);
+          exitDestroy.unref?.();
+        }
+      }, EXIT_CLOSE_GRACE_MS);
+    });
 
     child.once('close', (exitCode, signal) => {
       if (activeEntry) activeChildren.delete(activeEntry);
@@ -110,6 +153,8 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
       }
       clearTimeout(timer);
       if (grace) clearTimeout(grace);
+      if (exitGrace) clearTimeout(exitGrace);
+      if (exitDestroy) clearTimeout(exitDestroy);
       // 组长退出且管道关闭后，仍可能有关闭了 stdio 的子进程。
       if (detached) terminate('SIGKILL');
       if (grace || failure || exitCode !== 0) {

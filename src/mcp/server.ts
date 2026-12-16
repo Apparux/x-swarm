@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { z } from '../vendor/zod.mjs';
 import { startStdioMcpServer } from './stdio.ts';
 import { addMember, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
-import { terminateActiveChildren } from '../drivers/spawn.ts';
-import { X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
+import { MCP_DISPATCH_TIMEOUT_MS, terminateActiveChildren } from '../drivers/spawn.ts';
+import { DriverError, X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 import { callTool, schemas } from './tools.ts';
 
@@ -24,6 +24,7 @@ function bindMember() {
 const member = process.argv.slice(2).includes('--coordinator') ? null : bindMember();
 const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo_root/.x-swarm/board.db 已有 ACTIVE Swarm 时调用；严禁普通对话自行 swarm_init 或拉起外部 CLI 消耗配额。';
 const text = z.string().trim().min(1);
+const timeoutMs = z.int().min(5_000).max(600_000).optional();
 const location = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required'), swarm_id: text.optional() });
 const dynamicMember = z.object({
   member_id: text.regex(memberIdPattern),
@@ -50,11 +51,25 @@ const control = {
     resume: z.boolean().optional(),
     target_member_id: text.optional(),
     wake_mentions: z.boolean().optional(),
+    timeout_ms: timeoutMs,
     keepWorktree: z.literal(true).default(true),
   }),
-  swarm_blind_round: z.object({ blind_group: text, prompts: z.record(z.string().regex(memberIdPattern), text) }),
-  swarm_resume_feedback: z.object({ member_ids: z.array(text).min(1), summary: text, user_verbatim: z.string().min(1) }),
-  swarm_wake_mentions: z.object({ event_id: z.int().min(1), wake_mentions: z.boolean().optional() }),
+  swarm_blind_round: z.object({
+    blind_group: text,
+    prompts: z.record(z.string().regex(memberIdPattern), text),
+    timeout_ms: timeoutMs,
+  }),
+  swarm_resume_feedback: z.object({
+    member_ids: z.array(text).min(1),
+    summary: text,
+    user_verbatim: z.string().min(1),
+    timeout_ms: timeoutMs,
+  }),
+  swarm_wake_mentions: z.object({
+    event_id: z.int().min(1),
+    wake_mentions: z.boolean().optional(),
+    timeout_ms: timeoutMs,
+  }),
   swarm_finish: z.object({}),
 };
 const descriptions = {
@@ -69,10 +84,10 @@ const descriptions = {
   swarm_status: 'Inspect swarm and members. Omit swarm_id to select the latest swarm.',
   add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode), inheriting configured role defaults when omitted.',
   remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
-  swarm_dispatch: 'Dispatch one member. Supports target_member_id for verifiers to inspect/test a worker worktree, and wake_mentions to auto-resume @mentioned members.',
-  swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID. Reveal separately.',
-  swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback.',
-  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically.',
+  swarm_dispatch: 'Dispatch one member. Supports target_member_id for verifiers to inspect/test a worker worktree, and wake_mentions to auto-resume @mentioned members (optional timeout_ms 5000–600000, default 150000).',
+  swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID. Reveal separately (optional timeout_ms 5000–600000, default 150000).',
+  swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback (optional timeout_ms 5000–600000, default 150000).',
+  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically (optional timeout_ms 5000–600000, default 150000).',
   swarm_finish: 'After both approvals, verify integration, remove clean worktrees and mark COMPLETED.',
 };
 const all = { ...schemas, ...control,
@@ -140,8 +155,9 @@ function finish(ctx: ToolContext) {
       const path = m.worktree_path;
       if (!path && !m.branch_name) continue;
       const branch = `x-swarm/${swarmId}/${member_id}`, ref = `refs/heads/${branch}`;
+      const allowedPaths = [join(root, '.x-swarm/wt', swarmId, m.member_id), join(root, '.x-swarm/wt', m.member_id)];
       if (!memberIdPattern.test(m.member_id) || m.branch_name !== branch ||
-          (path && (path !== join(root, '.x-swarm/wt', m.member_id) || realpathSync(path) !== path ||
+          (path && (!allowedPaths.includes(path) || realpathSync(path) !== path ||
             git(path, 'symbolic-ref', 'HEAD').trim() !== ref))) {
         throw new BoardError('UNSAFE_WORKTREE', `Check worktree binding for ${branch}`);
       }
@@ -247,35 +263,42 @@ async function coordinate(name: string, args: unknown) {
       if (m.role === 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Cannot dispatch a coordinator');
       if (!readonly && m.mode === 'write') requireApproval(ctx, 'PRE_AUDIT');
     };
-    const opts = { keepWorktree: true };
     const runner = await import('../orchestrator/runner.ts');
     if (name === 'swarm_dispatch') {
-      const { member_id, prompt, target_member_id, wake_mentions, ...options } = control.swarm_dispatch.parse(args);
+      const { member_id, prompt, target_member_id, wake_mentions, timeout_ms, ...options } = control.swarm_dispatch.parse(args);
       check(member_id, options.readonly);
       return resultText(await runner.dispatchMember(db, swarmId, member_id, prompt, {
         ...options,
+        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
         targetMemberId: target_member_id,
         wakeMentions: wake_mentions,
       }));
     }
     if (name === 'swarm_wake_mentions') {
-      const { event_id, wake_mentions } = control.swarm_wake_mentions.parse(args);
+      const { event_id, wake_mentions, timeout_ms } = control.swarm_wake_mentions.parse(args);
       const woken = await runner.wakeMentionedMembers(db, swarmId, event_id, {
         keepWorktree: true,
+        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
         wakeMentions: wake_mentions,
       });
       return { event_id, woken: woken.map(w => ({ member_id: w.member_id, resumed: w.resumed, ...resultText(w.result) })) };
     }
     if (name === 'swarm_blind_round') {
-      const { blind_group, prompts } = control.swarm_blind_round.parse(args);
+      const { blind_group, prompts, timeout_ms } = control.swarm_blind_round.parse(args);
       const ids = Object.keys(prompts);
       if (ids.length < 2) throw new BoardError('INVALID_ARGUMENT', 'Blind round requires at least two members');
       for (const id of ids) check(id, true);
-      return (await runner.dispatchBlindRound(db, swarmId, blind_group, prompts, opts)).map(resultText);
+      return (await runner.dispatchBlindRound(db, swarmId, blind_group, prompts, {
+        keepWorktree: true,
+        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+      })).map(resultText);
     }
-    const { member_ids, summary, user_verbatim } = control.swarm_resume_feedback.parse(args);
+    const { member_ids, summary, user_verbatim, timeout_ms } = control.swarm_resume_feedback.parse(args);
     for (const id of member_ids) check(id);
-    return (await runner.resumeWithUserFeedback(db, swarmId, member_ids, summary, user_verbatim, opts)).map(resultText);
+    return (await runner.resumeWithUserFeedback(db, swarmId, member_ids, summary, user_verbatim, {
+      keepWorktree: true,
+      timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+    })).map(resultText);
   } finally { db.close(); }
 }
 
@@ -289,8 +312,13 @@ startStdioMcpServer({
       const result = member ? await callTool(member, params.name, args) : await coordinate(params.name, args);
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
-      const code = error instanceof BoardError ? error.code : error instanceof z.ZodError ? 'INVALID_ARGUMENT' : 'TOOL_ERROR';
-      const details = error instanceof BoardError ? error.details : {};
+      const code = error instanceof BoardError ? error.code
+        : error instanceof DriverError ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
+        : error instanceof z.ZodError ? 'INVALID_ARGUMENT'
+        : 'TOOL_ERROR';
+      const details = error instanceof BoardError ? error.details
+        : error instanceof DriverError ? { driver: error.driver, exitCode: error.exitCode, timed_out: error.timedOut }
+        : {};
       const message = error instanceof Error ? error.message : String(error);
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: message, code, details }) }] };
     }
