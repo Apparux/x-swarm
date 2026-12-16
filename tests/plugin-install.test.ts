@@ -7,7 +7,7 @@ import { loadPreset } from '../src/orchestrator/preset.ts';
 
 const read = (path: string) => readFileSync(path, 'utf8');
 const skill = 'skills/xswarm/SKILL.md';
-const sidecar = 'sidecars/xswarm_board/sidecar.json';
+const sidecar = 'sidecars/xswarm_panel/sidecar.json';
 const logo = 'assets/logo.svg';
 function sandbox(run: (home: string, install: (...args: string[]) => string, agy: (...args: string[]) => string) => void) {
   const home = realpathSync(mkdtempSync('/tmp/x-swarm-install-'));
@@ -29,6 +29,7 @@ test('real agy strict discovery, explicit invocation only, targeted rule and val
     assert.equal(components.sidecars, 1);
     assert.deepEqual(findings, []);
     const manifest = JSON.parse(read(sidecar));
+    assert.ok(!sidecar.toLowerCase().includes('swarm_board'), 'Sidecar ID must not collide with antigravity-mobile native swarm_board hijack');
     assert.equal(manifest.ui_config.views[0].entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
     assert.equal(resolve(dirname(sidecar), manifest.args[0]), resolve('src/sidecar/server.ts'));
     assert.ok(!('agent_permissions' in manifest));
@@ -58,6 +59,29 @@ test('isolated global sync is real, discoverable and repeatable; uninstall remov
     install('--uninstall');
     install('--uninstall');
     assert.ok(!existsSync(plugin) && !existsSync(dirname(join(config, skill))) && !listed());
+  }));
+
+test('sync upgrade cleanly removes legacy managed sidecars/xswarm_board without leaving duplicate sidecars', () =>
+  sandbox((home, install, agy) => {
+    const plugin = join(home, '.gemini/config/plugins/x-swarm');
+    // Seed a legacy managed sync install containing sidecars/xswarm_board/sidecar.json
+    install();
+    const legacyDir = join(plugin, 'sidecars/xswarm_board');
+    const legacyFile = join(legacyDir, 'sidecar.json');
+    const legacyBody = '{"legacy":true}\n';
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(legacyFile, legacyBody);
+    const ownerPath = join(plugin, '.x-swarm-managed');
+    const manifest = JSON.parse(read(ownerPath));
+    const { hash } = process.getBuiltinModule('node:crypto') as typeof import('node:crypto');
+    manifest.files['sidecars/xswarm_board/sidecar.json'] = hash('sha256', legacyBody);
+    writeFileSync(ownerPath, JSON.stringify(manifest));
+
+    install();
+    assert.ok(!existsSync(legacyFile), 'legacy xswarm_board/sidecar.json must be removed on sync upgrade');
+    assert.ok(!existsSync(legacyDir), 'empty legacy xswarm_board directory must be cleaned');
+    assert.ok(existsSync(join(plugin, sidecar)));
+    assert.deepEqual(JSON.parse(agy('validate', plugin, '--strict', '--json')).findings, []);
   }));
 
 test('sync to symlink refuses extras before removing any managed files', () =>
@@ -210,9 +234,9 @@ test('official agy plugin install works out of the box with ZERO node_modules (M
     mcpProc.stdin.end();
     await once(mcpProc, 'exit');
 
-    // 2. Verify Sidecar server boots from sidecars/xswarm_board with ZERO node_modules
+    // 2. Verify Sidecar server boots from sidecars/xswarm_panel with ZERO node_modules
     const sidecarProc = spawn(process.execPath, ['../../src/sidecar/server.ts', '--port', '0', '--repo-root', workRepo], {
-      cwd: join(installed, 'sidecars/xswarm_board'),
+      cwd: join(installed, 'sidecars/xswarm_panel'),
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });

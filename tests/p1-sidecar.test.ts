@@ -178,7 +178,7 @@ test('P1-2: standalone CLI generates random token URL, enforces --repo-root on P
   env.X_SWARM_DEFAULTS_PATH = join(repoA, 'standalone-defaults.json');
 
   const child = spawn(process.execPath, [resolve('src/sidecar/server.ts'), '--port', '0', '--repo-root', repoA], {
-    cwd: resolve('sidecars/xswarm_board'),
+    cwd: resolve('sidecars/xswarm_panel'),
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -381,7 +381,7 @@ test('P1-4: destroyed/closed requests during cold start never leak SSE slots, ti
 
   // 4b. Real child process with lazyBackend: 35 immediate aborts at cold boot never exhaust the 32-stream cap.
   const child = spawn(process.execPath, [resolve('src/sidecar/server.ts'), '--port', '0', '--repo-root', root], {
-    cwd: resolve('sidecars/xswarm_board'),
+    cwd: resolve('sidecars/xswarm_panel'),
     env: { ...process.env, ANTIGRAVITY_SIDECAR_WEB_PORT: '0', ANTIGRAVITY_SIDECAR_UI_TOKEN: 'cold-tok' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

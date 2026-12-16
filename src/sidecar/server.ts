@@ -7,6 +7,8 @@ import { gzipSync } from 'node:zlib';
 import type { CatalogOptions } from '../drivers/catalog.ts';
 import { createHub } from './sse.ts';
 
+const HTML_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'";
+
 type CachedAsset = { sig: string; raw: Buffer; gz: Buffer | null };
 const assets = new Map([['/', 'index.html'], ['/styles.css', 'styles.css'], ['/bees.js', 'bees.js'], ['/app.js', 'app.js'], ['/graph.js', 'graph.js']]);
 const routes = new Map<string, 'snapshot' | 'messages' | 'raw'>([
@@ -133,6 +135,29 @@ export async function createSidecarServer(options: {
   const restrictRepoRoot = Boolean(options.restrictRepoRoot);
   const token = options.token ?? env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
   const hub = createHub();
+  const seenRoots: string[] = [];
+  const rememberRoot = (root: string | null | undefined, defaultsMod?: typeof import('../orchestrator/defaults.ts')) => {
+    if (!root || restrictRepoRoot) return;
+    const idx = seenRoots.indexOf(root);
+    if (idx !== -1) seenRoots.splice(idx, 1);
+    seenRoots.unshift(root);
+    if (seenRoots.length > 12) seenRoots.length = 12;
+    defaultsMod?.recordRecentWorkspace(root);
+  };
+  const resolveRoots = (
+    q: URLSearchParams,
+    snapshotMod: typeof import('./snapshot.ts'),
+    defaultsMod: typeof import('../orchestrator/defaults.ts'),
+  ) => {
+    const roots = q.has('repo_root') ? [q.get('repo_root')!] : q.getAll('workspace');
+    if (!roots.length && repoRoot) roots.push(repoRoot);
+    if (!roots.length && !restrictRepoRoot && q.get('fallback') === 'recent') {
+      const candidates = [...seenRoots, ...defaultsMod.listRecentWorkspaces()];
+      const summaries = snapshotMod.summarizeWorkspaces(candidates);
+      if (summaries.length) roots.push(summaries[0].repo_root);
+    }
+    return roots;
+  };
   if (!options.lazyBackend) await loadBackend();
   const server = createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -153,6 +178,7 @@ export async function createSidecarServer(options: {
         const useGz = Boolean(asset.gz && /\bgzip\b/i.test(accept));
         const payload = useGz ? asset.gz! : asset.raw;
         res.setHeader('Content-Type', `${type}; charset=utf-8`);
+        if (pathname === '/') res.setHeader('Content-Security-Policy', HTML_CSP);
         res.setHeader('Vary', 'Accept-Encoding');
         if (useGz) res.setHeader('Content-Encoding', 'gzip');
         res.setHeader('Content-Length', String(payload.length));
@@ -175,8 +201,7 @@ export async function createSidecarServer(options: {
     // Fast synchronous path for SSE & read views once backend is warm (zero microtask delay).
     if (loadedBackend && req.method === 'GET' && pathname === '/api/swarm/events') {
       try {
-        const roots = q.has('repo_root') ? [q.get('repo_root')!] : q.getAll('workspace');
-        if (!roots.length && repoRoot) roots.push(repoRoot);
+        const roots = resolveRoots(q, loadedBackend.snapshot, loadedBackend.defaults);
         const selection = { roots, swarmId: q.get('swarm_id') ?? undefined };
         hub.subscribe(req, res, selection, loadedBackend.snapshot.readView);
         return;
@@ -234,13 +259,22 @@ export async function createSidecarServer(options: {
             const waitForRefresh = q.get('wait') === '1';
             return json(res, 200, await catalog.discoverCatalog({ ...options.catalogOptions, waitForRefresh }));
           }
-          const roots = q.has('repo_root') ? [q.get('repo_root')!] : q.getAll('workspace');
-          if (!roots.length && repoRoot) roots.push(repoRoot);
+          if (pathname === '/api/swarm/workspaces') {
+            const candidates = restrictRepoRoot
+              ? (repoRoot ? [repoRoot] : [])
+              : [...(repoRoot ? [repoRoot] : []), ...seenRoots, ...defaults.listRecentWorkspaces()];
+            return json(res, 200, { workspaces: snapshot.summarizeWorkspaces(candidates) });
+          }
+          const roots = resolveRoots(q, snapshot, defaults);
           const selection = { roots, swarmId: q.get('swarm_id') ?? undefined };
           if (pathname === '/api/swarm/events') { hub.subscribe(req, res, selection, snapshot.readView); return; }
           if (pathname === '/api/swarm/diffs') return json(res, 200, await snapshot.readDiffs(selection, q));
           const view = routes.get(pathname);
-          if (view) return json(res, 200, snapshot.readView(selection, view, q));
+          if (view) {
+            const data = snapshot.readView(selection, view, q);
+            if (!data.empty && data.repo_root) rememberRoot(data.repo_root, defaults);
+            return json(res, 200, data);
+          }
         }
         json(res, 404, { error: 'Not found' });
       } catch (e) {

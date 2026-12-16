@@ -1160,6 +1160,49 @@ button.seq-ref:hover { background: var(--sw-press); color: var(--sw-fg); }
   color: var(--sw-fg-muted); background: var(--sw-fill);
   padding: 2px 6px; border-radius: var(--r-sm);
 }
+.pool-card {
+  padding: 10px 11px; border-radius: var(--r-lg);
+  background: var(--sw-card); border: 1px solid var(--sw-border);
+  display: flex; flex-direction: column; gap: 8px;
+  transition: opacity 0.14s ease, border-color 0.14s ease;
+}
+.pool-card.is-disabled { opacity: 0.56; border-style: dashed; }
+.pool-card-head {
+  display: grid; grid-template-columns: auto minmax(0, 1.25fr) minmax(0, 0.95fr) auto;
+  gap: 6px; align-items: center;
+}
+.pool-switch { gap: 0; }
+.pool-id-input { font-size: var(--text-2xs); }
+.pool-roles {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+}
+.pool-field-lbl {
+  font-size: var(--text-2xs); color: var(--sw-fg-muted); margin-right: 2px;
+}
+.role-pill {
+  font-size: var(--text-2xs); font-weight: 500;
+  padding: 3px 8px; border-radius: 999px;
+  border: 1px solid var(--sw-border); background: var(--sw-bg); color: var(--sw-fg-muted);
+  cursor: pointer; transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.role-pill:hover { border-color: var(--sw-fg-faint); color: var(--sw-fg); }
+.role-pill.on {
+  background: color-mix(in srgb, var(--sw-brand, #2563eb) 14%, transparent);
+  border-color: color-mix(in srgb, var(--sw-brand, #2563eb) 45%, transparent);
+  color: var(--sw-fg); font-weight: 600;
+}
+.pool-specialty { display: flex; flex-direction: column; gap: 5px; }
+.spec-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.spec-chip {
+  font-size: 11px; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--sw-line); background: var(--sw-fill); color: var(--sw-fg-muted);
+  cursor: pointer;
+}
+.spec-chip:hover { color: var(--sw-fg); border-color: var(--sw-border); }
+@media (max-width: 520px) {
+  .pool-card-head { grid-template-columns: auto 1fr auto; }
+  .pool-id-input { grid-column: 1 / -1; }
+}
 .catalog-bar {
   padding: 10px 12px; border-radius: var(--r-xl);
   background: var(--sw-bg); border: 1px solid var(--sw-border);

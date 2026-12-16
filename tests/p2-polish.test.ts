@@ -926,7 +926,7 @@ test('P2-4: install-plugin handles broken symlinks, corrupted manifest, rollback
   // 6. Rollback newly created files when sync write fails midway (read-only last target subdir triggers EACCES after earlier files are written)
   const ws = tmpDir(t, '/tmp/x-swarm-p2-ws-');
   const wsPlugin = join(ws, '.agents/plugins/x-swarm');
-  const roSubdir = join(wsPlugin, 'sidecars/xswarm_board');
+  const roSubdir = join(wsPlugin, 'sidecars/xswarm_panel');
   mkdirSync(roSubdir, { recursive: true });
   writeFileSync(join(wsPlugin, '.x-swarm-managed'), JSON.stringify({ source: resolve('.') + '/', files: {} }));
   chmodSync(roSubdir, 0o555);

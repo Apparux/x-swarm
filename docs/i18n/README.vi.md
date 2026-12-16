@@ -327,7 +327,7 @@ x-swarm/
 ├── rules/gatekeeper.md          # Quy tắc kiểm toán nguyên lý gốc & gác cổng
 ├── hooks/stop-audit-check.mjs   # Cổng kiểm toán & hoàn tất worktree của Stop-hook
 ├── presets/                     # Các preset YAML tích hợp (default, default-ultra, full-roster)
-├── sidecars/xswarm_board/       # Tệp kê khai Sidecar AUX_PANE
+├── sidecars/xswarm_panel/       # Tệp kê khai Sidecar AUX_PANE
 ├── scripts/
 │   ├── install-plugin.mjs       # Trình cài đặt an toàn sync/symlink toàn cục & workspace
 │   └── smoke-test.ts            # Kiểm thử khói 3 nhà cung cấp đầu-cuối trực tiếp bằng CLI

@@ -8,6 +8,7 @@ import { startStdioMcpServer } from './stdio.ts';
 import { addMember, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
 import { MCP_DISPATCH_TIMEOUT_MS, terminateActiveChildren } from '../drivers/spawn.ts';
 import { DriverError, X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
+import { getEnabledAgentPool, profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 import { callTool, schemas } from './tools.ts';
 
@@ -27,19 +28,35 @@ const text = z.string().trim().min(1);
 const timeoutMs = z.int().min(5_000).max(600_000).optional();
 const repoOnly = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required') });
 const location = repoOnly.extend({ swarm_id: text.optional() });
+const profileIdSchema = z.string().trim().regex(profileIdPattern);
 const dynamicMember = z.object({
   member_id: text.regex(memberIdPattern),
   role: z.enum(['worker', 'verifier']),
+  profile_id: profileIdSchema.nullish(),
   driver: driverSchema.optional(),
   model: z.string().nullish(),
   effort: effortSchema.nullish(),
   mode: modeSchema.optional(),
 }).superRefine(refineDriverEffort);
+const coordinatorSwitchMember = z.object({
+  member_id: text,
+  profile_id: profileIdSchema.nullish(),
+  driver: driverSchema.optional(),
+  model: z.string().nullish(),
+  effort: effortSchema.nullish(),
+}).superRefine((val, ctx) => {
+  if (!val.profile_id && !val.driver) {
+    ctx.addIssue({ code: 'custom', path: ['driver'], message: 'Either driver or profile_id is required' });
+    return;
+  }
+  if (val.driver) refineDriverEffort({ driver: val.driver, model: val.model, effort: val.effort }, ctx);
+});
 const control = {
   swarm_init: z.object({
     goal: text,
     preset_path: text.optional(),
     dynamic: z.boolean().optional(),
+    coordinator_profile_id: profileIdSchema.nullish(),
     members: z.array(dynamicMember).optional(),
   }),
   swarm_status: z.object({}),
@@ -80,10 +97,10 @@ const descriptions = {
   blind_reveal: 'Coordinator: reveal a group when all expected members have submitted.',
   cast_verdict: 'Verifier or coordinator: record a review verdict with a reason.',
   get_worktree_diff: 'Inspect one member’s diff and untracked paths relative to the swarm base.',
-  switch_member: 'Coordinator: change an idle member’s driver or settings.',
-  swarm_init: 'Create a swarm dynamically (dynamic=true / members=[...]) using role defaults, or from a preset / roster.yaml path.',
-  swarm_status: 'Inspect swarm and members. Omit swarm_id to select the latest swarm.',
-  add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode), inheriting configured role defaults when omitted.',
+  switch_member: 'Coordinator: change an idle member’s agent profile (profile_id) or driver/model/effort settings.',
+  swarm_init: 'Create a swarm dynamically by default (coordinator-only, returning configured candidate agent_pool for flexible on-demand dispatch) or from an explicit preset_path / repo roster.yaml.',
+  swarm_status: 'Inspect swarm, active members, and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
+  add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode). Choose profile_id from agent_pool to match subtask specialty, or specify driver/model/effort directly.',
   remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
   swarm_dispatch: 'Dispatch one member. Supports target_member_id for verifiers to inspect/test a worker worktree, and wake_mentions to auto-resume @mentioned members (optional timeout_ms 5000–600000, default 150000).',
   swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID. Reveal separately (optional timeout_ms 5000–600000, default 150000).',
@@ -92,6 +109,7 @@ const descriptions = {
   swarm_finish: 'After both approvals, verify integration, remove clean worktrees and mark COMPLETED.',
 };
 const all = { ...schemas, ...control,
+  switch_member: member ? schemas.switch_member : coordinatorSwitchMember,
   cast_verdict: member ? schemas.cast_verdict : schemas.cast_verdict.extend({ finding_ref: text }),
 };
 const names = member ? X_SWARM_TOOLS : Object.keys(all) as (keyof typeof all)[];
@@ -233,18 +251,33 @@ async function coordinate(name: string, args: unknown) {
     if (name === 'swarm_init') {
       const existing = db.prepare(`SELECT id FROM swarms WHERE status = 'ACTIVE' ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
       if (existing) throw new BoardError('SWARM_ALREADY_ACTIVE', '请先续办或完结现有 Swarm', { swarm_id: existing.id });
-      const { goal, preset_path, dynamic, members } = control.swarm_init.parse(args);
+      const { goal, preset_path, dynamic, coordinator_profile_id, members } = control.swarm_init.parse(args);
       const { initSwarm } = await import('../orchestrator/runner.ts');
-      if (dynamic || members !== undefined) {
-        return { swarm_id: await initSwarm(db, root, goal, { dynamic: true, members }), status: 'ACTIVE' };
+      const agentPool = getEnabledAgentPool(readRoleDefaults().defaults);
+      if (preset_path || dynamic === false) {
+        const { resolveRosterPath } = await import('../orchestrator/coordinator.ts');
+        const discovered = resolveRosterPath(root, preset_path);
+        const preset = discovered ?? resolve(fileURLToPath(new URL('../../', import.meta.url)), 'presets/default-ultra.yaml');
+        if (!loadPreset(preset).members.some(m => m.member_id === 'coordinator' && m.role === 'coordinator')) {
+          throw new BoardError('INVALID_ARGUMENT', 'Preset must bind coordinator to the coordinator role');
+        }
+        return { swarm_id: await initSwarm(db, root, goal, preset), status: 'ACTIVE', agent_pool: agentPool };
       }
-      const { resolveRosterPath } = await import('../orchestrator/coordinator.ts');
-      const discovered = resolveRosterPath(root, preset_path);
-      const preset = discovered ?? resolve(fileURLToPath(new URL('../../', import.meta.url)), 'presets/default-ultra.yaml');
-      if (!loadPreset(preset).members.some(m => m.member_id === 'coordinator' && m.role === 'coordinator')) {
-        throw new BoardError('INVALID_ARGUMENT', 'Preset must bind coordinator to the coordinator role');
+      if (dynamic !== true && members === undefined && !coordinator_profile_id) {
+        const { resolveRosterPath } = await import('../orchestrator/coordinator.ts');
+        const repoRoster = resolveRosterPath(root);
+        if (repoRoster) {
+          if (!loadPreset(repoRoster).members.some(m => m.member_id === 'coordinator' && m.role === 'coordinator')) {
+            throw new BoardError('INVALID_ARGUMENT', 'Preset must bind coordinator to the coordinator role');
+          }
+          return { swarm_id: await initSwarm(db, root, goal, repoRoster), status: 'ACTIVE', agent_pool: agentPool };
+        }
       }
-      return { swarm_id: await initSwarm(db, root, goal, preset), status: 'ACTIVE' };
+      return {
+        swarm_id: await initSwarm(db, root, goal, { dynamic: true, coordinator_profile_id, members }),
+        status: 'ACTIVE',
+        agent_pool: agentPool,
+      };
     }
     const swarmId = swarm_id ?? db.prepare('SELECT id FROM swarms ORDER BY updated_at DESC, rowid DESC LIMIT 1').get()?.id;
     if (typeof swarmId !== 'string') throw new BoardError('UNKNOWN_SWARM', 'No swarm');
@@ -256,17 +289,18 @@ async function coordinate(name: string, args: unknown) {
     if (name === 'swarm_status') {
       const members = db.prepare(`SELECT member_id, role, driver, model, effort, mode, status, worktree_path, branch_name
         FROM members WHERE swarm_id = ? ORDER BY rowid`).all(swarmId);
-      return { ...swarm, swarm_id: swarmId, members };
+      const agent_pool = getEnabledAgentPool(readRoleDefaults().defaults);
+      return { ...swarm, swarm_id: swarmId, members, agent_pool };
     }
     if (name === 'swarm_finish') return finish(ctx);
     if (name === 'add_member') {
       const spec = control.add_member.parse(args);
-      const { readRoleDefaults, resolveMemberAgent } = await import('../orchestrator/defaults.ts');
       return immediate(db, () => {
         requireActive(db, swarmId);
-        const workerCount = Number(db.prepare("SELECT count(*) n FROM members WHERE swarm_id = ? AND role = 'worker'").get(swarmId)?.n ?? 0);
-        const agent = resolveMemberAgent(readRoleDefaults().defaults, spec, workerCount);
-        return addMember(ctx, { member_id: spec.member_id, role: spec.role, mode: spec.mode, ...agent });
+        const roleCount = Number(db.prepare('SELECT count(*) n FROM members WHERE swarm_id = ? AND role = ?').get(swarmId, spec.role)?.n ?? 0);
+        const agent = resolveMemberAgent(readRoleDefaults().defaults, spec, roleCount);
+        const added = addMember(ctx, { member_id: spec.member_id, role: spec.role, mode: spec.mode, ...agent });
+        return spec.profile_id ? { ...added, profile_id: spec.profile_id } : added;
       });
     }
     if (name === 'remove_member') {
@@ -275,6 +309,25 @@ async function coordinate(name: string, args: unknown) {
         requireActive(db, swarmId);
         return removeMember(ctx, member_id);
       });
+    }
+    if (name === 'switch_member') {
+      const parsed = coordinatorSwitchMember.parse(args);
+      if (parsed.profile_id) {
+        const current = getMember(db, swarmId, parsed.member_id);
+        const resolved = resolveProfileAgent(readRoleDefaults().defaults, current.role, parsed.profile_id, {
+          driver: parsed.driver,
+          model: parsed.model,
+          effort: parsed.effort,
+        });
+        const switched = await callTool(ctx, 'switch_member', {
+          member_id: parsed.member_id,
+          driver: resolved.driver,
+          model: resolved.model,
+          effort: resolved.effort,
+        });
+        return { ...switched, profile_id: parsed.profile_id };
+      }
+      return await callTool(ctx, 'switch_member', parsed);
     }
     if (name === 'cast_verdict') z.object({ finding_ref: text }).parse(args);
     if (Object.hasOwn(schemas, name)) return await callTool(ctx, name, args);

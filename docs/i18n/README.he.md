@@ -327,7 +327,7 @@ x-swarm/
 ├── rules/gatekeeper.md          # כללי ביקורת לפי עקרונות ראשוניים ושמירת שערים
 ├── hooks/stop-audit-check.mjs   # שער ביקורת Stop-hook ושלמות עצי עבודה
 ├── presets/                     # תבניות YAML מובנות (default, default-ultra, full-roster)
-├── sidecars/xswarm_board/       # מניפסט Sidecar AUX_PANE
+├── sidecars/xswarm_panel/       # מניפסט Sidecar AUX_PANE
 ├── scripts/
 │   ├── install-plugin.mjs       # מתקין גלובלי וברמת workspace מאובטח ב-sync/symlink
 │   └── smoke-test.ts            # בדיקת smoke test חיה מקצה לקצה ל-3 ספקים דרך CLI

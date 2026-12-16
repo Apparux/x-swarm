@@ -326,7 +326,7 @@ x-swarm/
 ├── rules/gatekeeper.md          # 第一原理監査およびゲートキーパールール
 ├── hooks/stop-audit-check.mjs   # Stop フック 2 段階監査・完了ゲートチェッカー
 ├── presets/                     # 組み込み YAML プリセット (default / default-ultra / full-roster)
-├── sidecars/xswarm_board/       # Sidecar AUX_PANE マニフェスト
+├── sidecars/xswarm_panel/       # Sidecar AUX_PANE マニフェスト
 ├── scripts/
 │   ├── install-plugin.mjs       # 安全な sync/symlink グローバル＆ワークスペースインストーラー
 │   └── smoke-test.ts            # 3 社実 CLI オンライン E2E スモークテスト

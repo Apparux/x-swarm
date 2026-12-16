@@ -42,7 +42,9 @@ test('loopback only, browser assets, CSP, no HTML sinks, empty routes and invali
     assert.equal(res.headers.get('access-control-allow-origin'), null);
     const text = await res.text();
     if (path === '/') {
-      assert.match(text, /Content-Security-Policy.*script-src 'self'.*object-src 'none'/);
+      const csp = res.headers.get('content-security-policy') ?? '';
+      assert.match(csp, /script-src 'self'.*object-src 'none'/);
+      assert.doesNotMatch(text, /http-equiv="Content-Security-Policy"/i);
       assert.match(text, /id="empty-desc"/);
       assert.doesNotMatch(text, /id="live"[^>]*>Offline</);
       assert.doesNotMatch(text, /type="module"/);
@@ -332,7 +334,7 @@ const loader = join(homedir(), '.gemini/antigravity/lib/node_modules/sidecar_sdk
 async function launch(t: TestContext, runtime = process.execPath) {
   const args = runtime === helper ? ['--import=' + pathToFileURL(loader).href] : [];
   const child = spawn(runtime, [...args, resolve('src/sidecar/server.ts'), '--port', '0'], {
-    cwd: 'sidecars/xswarm_board', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
+    cwd: 'sidecars/xswarm_panel', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
       ANTIGRAVITY_SIDECAR_UI_TOKEN: token['X-Sidecar-Token'] },
   });
   const exited = once(child, 'exit');
@@ -383,3 +385,71 @@ for (const runtime of [process.execPath, ...(existsSync(helper) ? [helper] : [])
     assert.ok(performance.now() - start < 2000);
   });
 }
+
+test('mobile/standalone fallback=recent resolves latest active workspace and candidate agent_pool POST works end-to-end', { timeout: 8000 }, async t => {
+  const { root, open } = workspace(t);
+  const prevDef = process.env.X_SWARM_DEFAULTS_PATH;
+  const prevRecent = process.env.X_SWARM_RECENT_WORKSPACES_PATH;
+  const defaultsPath = join(root, 'pool-defaults.json');
+  const recentPath = join(root, 'recent-workspaces.json');
+  process.env.X_SWARM_DEFAULTS_PATH = defaultsPath;
+  process.env.X_SWARM_RECENT_WORKSPACES_PATH = recentPath;
+  t.after(() => {
+    if (prevDef === undefined) delete process.env.X_SWARM_DEFAULTS_PATH; else process.env.X_SWARM_DEFAULTS_PATH = prevDef;
+    if (prevRecent === undefined) delete process.env.X_SWARM_RECENT_WORKSPACES_PATH; else process.env.X_SWARM_RECENT_WORKSPACES_PATH = prevRecent;
+  });
+
+  await initRepo(root);
+  const db = open();
+  const swarmId = await initSwarm(db, root, 'mobile-visible', { dynamic: true });
+  // Server WITHOUT pinned repoRoot (like Antigravity Desktop / Mobile sidecar)
+  const { url } = await serve(t);
+
+  // Without fallback=recent, empty query stays NO_WORKSPACE (Desktop safety)
+  const noFallback = await (await fetch(url + '/api/swarm')).json();
+  assert.equal(noFallback.empty, true);
+  assert.equal(noFallback.reason, 'NO_WORKSPACE');
+
+  // With fallback=recent (sent by standalone/mobile top-level window), auto-attaches to the active swarm!
+  const withFallback = await (await fetch(url + '/api/swarm?fallback=recent')).json();
+  assert.equal(withFallback.empty, false);
+  assert.equal(withFallback.swarm.id, swarmId);
+  assert.equal(withFallback.swarm.goal, 'mobile-visible');
+
+  // /api/swarm/workspaces lists the active workspace summary
+  const wsList = await (await fetch(url + '/api/swarm/workspaces')).json();
+  assert.equal(wsList.workspaces.length, 1);
+  assert.equal(wsList.workspaces[0].repo_root, root);
+  assert.equal(wsList.workspaces[0].active, true);
+
+  // Save new candidate agent_pool via POST /api/swarm/defaults and add/switch member via profile_id
+  const savePool = await fetch(url + '/api/swarm/defaults', {
+    method: 'POST', headers: token,
+    body: JSON.stringify({
+      coordinator_profile_id: 'opus-lead',
+      agent_pool: [
+        { id: 'opus-lead', label: 'Opus 统筹', driver: 'claude', model: 'opus', effort: 'high', roles: ['coordinator', 'worker'], specialty: '统筹架构', enabled: true },
+        { id: 'gemini-fe', label: 'Gemini 前端', driver: 'agy', model: 'gemini-4-neon-high', effort: null, roles: ['worker'], specialty: '前端 UI', enabled: true },
+        { id: 'gpt-be', label: 'GPT 后端', driver: 'codex', model: null, effort: 'xhigh', roles: ['worker', 'verifier'], specialty: '后端与审查', enabled: true },
+      ],
+    }),
+  });
+  assert.equal(savePool.status, 200);
+  const savedJson = await savePool.json();
+  assert.equal(savedJson.defaults.coordinator.driver, 'claude');
+  assert.equal(savedJson.defaults.agent_pool.length, 3);
+
+  const addFe = await fetch(url + '/api/swarm/member/add', {
+    method: 'POST', headers: token,
+    body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'fe', role: 'worker', profile_id: 'gemini-fe' }),
+  });
+  assert.equal(addFe.status, 200);
+  assert.equal((await addFe.json()).driver, 'agy');
+
+  const swFe = await fetch(url + '/api/swarm/member', {
+    method: 'POST', headers: token,
+    body: JSON.stringify({ repo_root: root, swarm_id: swarmId, member_id: 'fe', profile_id: 'gpt-be' }),
+  });
+  assert.equal(swFe.status, 200);
+  assert.equal((await swFe.json()).driver, 'codex');
+});

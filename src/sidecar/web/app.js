@@ -120,15 +120,81 @@ let toastTimer = null;
 
 const builtinDefaults = {
   coordinator: { driver: 'agy', model: null, effort: null },
+  coordinator_profile_id: 'agy-default',
   worker_pool: [
     { driver: 'claude', model: null, effort: null },
     { driver: 'codex', model: null, effort: null },
   ],
   verifier: { driver: 'codex', model: null, effort: null },
+  agent_pool: [
+    {
+      id: 'agy-default',
+      label: 'AGY (Gemini)',
+      driver: 'agy',
+      model: null,
+      effort: null,
+      roles: ['coordinator', 'worker'],
+      specialty: '统筹协调、前端 UI / 交互设计与多模态分析',
+      enabled: true,
+    },
+    {
+      id: 'claude-default',
+      label: 'Claude',
+      driver: 'claude',
+      model: null,
+      effort: null,
+      roles: ['coordinator', 'worker', 'verifier'],
+      specialty: '复杂架构设计、跨模块统筹与高质量代码实现',
+      enabled: true,
+    },
+    {
+      id: 'codex-default',
+      label: 'Codex (GPT)',
+      driver: 'codex',
+      model: null,
+      effort: null,
+      roles: ['worker', 'verifier'],
+      specialty: '后端逻辑、算法工程、精准排障与严格红队审查',
+      enabled: true,
+    },
+  ],
 };
+const AGENT_ROLES = [
+  { key: 'coordinator', label: 'Coordinator 主控' },
+  { key: 'worker', label: 'Worker 施工' },
+  { key: 'verifier', label: 'Verifier 审查' },
+];
+const SPECIALTY_PRESETS = [
+  '前端 UI / 交互 / CSS',
+  '后端 API / 数据层 / 算法',
+  '统筹规划 / 架构设计',
+  '红队审查 / 边界证伪',
+  '测试回归 / 质量验证',
+];
 const clone = value => JSON.parse(JSON.stringify(value));
 let roleDefaults = clone(builtinDefaults);
 let defaultsSource = 'builtin';
+
+function resolveBasePath() {
+  try {
+    const p = location?.pathname || '/';
+    if (!p || p === '/' || p === '/index.html') return '';
+    return p.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+const BASE_PATH = resolveBasePath();
+const apiUrl = path => `${BASE_PATH}/api/swarm${path}`;
+const assetUrl = path => `${BASE_PATH}${path}`;
+function isStandaloneTopWindow() {
+  try {
+    return typeof window !== 'undefined' && window.parent === window;
+  } catch {
+    return false;
+  }
+}
+let manualRepoRoot = null;
 
 /* ------------------------------------------------------------------ */
 /* Theme sync & layout measurements                                    */
@@ -350,7 +416,7 @@ async function request(path, options) {
   const headers = { 'Content-Type': 'application/json', ...(options?.headers ?? {}) };
   const token = readSidecarToken();
   if (token && !headers['X-Sidecar-Token']) headers['X-Sidecar-Token'] = token;
-  const response = await (host?.fetch ?? fetch)('/api/swarm' + path, { ...options, headers });
+  const response = await (host?.fetch ?? fetch)(apiUrl(path), { ...options, headers });
   const data = await response.json();
   if (!response.ok) throw Object.assign(new Error(data.message ?? data.error), { status: response.status });
   return data;
@@ -373,7 +439,8 @@ function updateLive(mode = transport) {
 
 function connect(uris) {
   const q = new URLSearchParams();
-  if (params.has('repo_root')) q.set('repo_root', params.get('repo_root'));
+  if (manualRepoRoot) q.set('repo_root', manualRepoRoot);
+  else if (params.has('repo_root')) q.set('repo_root', params.get('repo_root'));
   else {
     for (const uri of uris) {
       try {
@@ -383,6 +450,7 @@ function connect(uris) {
         }
       } catch { /* Ignore non-local or malformed workspace URIs. */ }
     }
+    if (!q.has('workspace') && isStandaloneTopWindow()) q.set('fallback', 'recent');
   }
   if (params.has('swarm_id')) q.set('swarm_id', params.get('swarm_id'));
   const queryStr = '?' + q;
@@ -446,7 +514,7 @@ function connect(uris) {
   function subscribe() {
     clearTimeout(reconnect);
     stream?.close();
-    const source = stream = new EventSource('/api/swarm/events' + queryStr);
+    const source = stream = new EventSource(apiUrl('/events' + queryStr));
     for (const type of ['snapshot', 'update']) {
       source.addEventListener(type, e => {
         if (current !== watch || source !== stream) return;
@@ -1139,10 +1207,100 @@ async function loadDefaults() {
   }
 }
 
-function pickDefault(role, workerIndex = 0) {
-  if (role === 'coordinator') return roleDefaults.coordinator;
-  if (role === 'verifier') return roleDefaults.verifier;
-  return roleDefaults.worker_pool[workerIndex % roleDefaults.worker_pool.length];
+function sameSpec(a, b) {
+  return a && b && a.driver === b.driver && (a.model ?? null) === (b.model ?? null) && (a.effort ?? null) === (b.effort ?? null);
+}
+
+function normalizeClientDefaults(raw) {
+  const src = raw && typeof raw === 'object' ? raw : builtinDefaults;
+  const coordinator = src.coordinator ? { driver: src.coordinator.driver, model: src.coordinator.model ?? null, effort: src.coordinator.effort ?? null } : clone(builtinDefaults.coordinator);
+  const verifier = src.verifier ? { driver: src.verifier.driver, model: src.verifier.model ?? null, effort: src.verifier.effort ?? null } : clone(builtinDefaults.verifier);
+  const worker_pool = Array.isArray(src.worker_pool) && src.worker_pool.length
+    ? src.worker_pool.map(w => ({ driver: w.driver, model: w.model ?? null, effort: w.effort ?? null }))
+    : clone(builtinDefaults.worker_pool);
+
+  if (Array.isArray(src.agent_pool) && src.agent_pool.length) {
+    return {
+      coordinator,
+      coordinator_profile_id: src.coordinator_profile_id ?? null,
+      worker_pool,
+      verifier,
+      agent_pool: src.agent_pool.map(p => ({
+        id: p.id,
+        label: p.label ?? null,
+        driver: p.driver,
+        model: p.model ?? null,
+        effort: p.effort ?? null,
+        roles: Array.isArray(p.roles) && p.roles.length ? [...p.roles] : ['worker'],
+        specialty: p.specialty ?? null,
+        enabled: p.enabled !== false,
+      })),
+    };
+  }
+
+  const pool = [];
+  const usedIds = new Set();
+  const makeId = driver => {
+    const base = `${driver}-default`;
+    if (!usedIds.has(base)) { usedIds.add(base); return base; }
+    let n = 2;
+    while (usedIds.has(`${driver}-${n}`)) n++;
+    const id = `${driver}-${n}`;
+    usedIds.add(id);
+    return id;
+  };
+  const upsert = (spec, role) => {
+    const existing = pool.find(item => sameSpec(item, spec));
+    if (existing) {
+      if (!existing.roles.includes(role)) existing.roles.push(role);
+      return existing;
+    }
+    const preset = builtinDefaults.agent_pool.find(p => p.driver === spec.driver);
+    const entry = {
+      id: makeId(spec.driver),
+      label: preset?.label ?? spec.driver,
+      driver: spec.driver,
+      model: spec.model ?? null,
+      effort: spec.effort ?? null,
+      roles: [role],
+      specialty: preset?.specialty ?? null,
+      enabled: true,
+    };
+    pool.push(entry);
+    return entry;
+  };
+  for (const w of worker_pool) upsert(w, 'worker');
+  upsert(verifier, 'verifier');
+  const coord = upsert(coordinator, 'coordinator');
+  return { coordinator, coordinator_profile_id: coord.id, worker_pool, verifier, agent_pool: pool };
+}
+
+function getClientAgentPool(role = null) {
+  const norm = normalizeClientDefaults(roleDefaults);
+  return norm.agent_pool.filter(p => p.enabled !== false && (!role || p.roles.includes(role)));
+}
+
+function pickDefault(role, roleIndex = 0) {
+  const norm = normalizeClientDefaults(roleDefaults);
+  if (role === 'coordinator') return norm.coordinator;
+  const matching = norm.agent_pool.filter(p => p.enabled !== false && p.roles.includes(role));
+  if (matching.length) return matching[Math.max(0, roleIndex) % matching.length];
+  if (role === 'verifier') return norm.verifier;
+  return norm.worker_pool[Math.max(0, roleIndex) % norm.worker_pool.length];
+}
+
+function slugifyProfileId(raw, fallbackDriver, usedIds) {
+  const cleaned = String(raw ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 32);
+  let base = cleaned || `${fallbackDriver}-agent`;
+  if (!usedIds.has(base)) return base;
+  let n = 2;
+  while (usedIds.has(`${base.slice(0, 28)}-${n}`)) n++;
+  return `${base.slice(0, 28)}-${n}`;
 }
 
 function cleanupEditors(container) {
@@ -1153,17 +1311,18 @@ function cleanupEditors(container) {
 }
 
 function buildDefaultsEditor() {
-  const draft = clone(roleDefaults);
+  const draft = normalizeClientDefaults(clone(roleDefaults));
   const form = styled('form', 'stack');
   activeDefaultsForm = form;
   defaultsEditorDirty = false;
   const poolBox = styled('div', 'pool-list');
+  const poolStats = styled('p', 'form-note');
   const statusText = styled(
     'p',
     'form-note',
     defaultsSource === 'file'
-      ? '已加载自定义策略（~/.gemini/config/x-swarm/defaults.json）'
-      : '当前为内置默认策略（跟随本机 CLI 配置），保存后立即全局生效',
+      ? '已加载自定义候选池（~/.gemini/config/x-swarm/defaults.json）'
+      : '当前为内置默认候选池（跟随本机 CLI 配置），保存后立即全局生效',
   );
   const boundRefreshers = new Set();
   const catalogBar = buildCatalogStatusBar();
@@ -1171,6 +1330,7 @@ function buildDefaultsEditor() {
   const onCatalogUpdate = () => {
     catalogBar.render();
     for (const fn of boundRefreshers) fn();
+    renderCoordProfileOptions();
   };
   catalogListeners.add(onCatalogUpdate);
   form._cleanupCatalog = () => {
@@ -1181,7 +1341,7 @@ function buildDefaultsEditor() {
     }
   };
 
-  function bindAgent(spec, prefix) {
+  function bindAgent(spec, prefix, onEdited = () => {}) {
     const ctl = createAgentControls({
       prefix,
       initialDriver: spec.driver,
@@ -1192,20 +1352,73 @@ function buildDefaultsEditor() {
         spec.driver = next.driver;
         spec.model = next.model;
         spec.effort = next.effort;
+        onEdited(next);
       },
     });
     boundRefreshers.add(ctl.refreshCatalogOptions);
     return ctl;
   }
 
-  function roleBlock(title, sub, spec, prefix) {
-    const { driver, effort, modelSelect, modelInput } = bindAgent(spec, prefix);
-    return styled(
-      'div',
-      'cfg-subcard',
-      styled('div', 'cfg-subhead', el('b', title), small(sub)),
-      styled('div', 'cfg-grid', driver, effort, modelSelect, modelInput),
-    );
+  // Default Coordinator section: quick-bind from coordinator-capable pool profiles OR edit directly
+  const coordProfileSel = Object.assign(styled('select', 'field-select full'), { ariaLabel: 'coord-profile-select' });
+  const coordControlsWrap = styled('div', 'cfg-grid');
+  let coordCtl = null;
+
+  function mountCoordControls() {
+    if (coordCtl) boundRefreshers.delete(coordCtl.refreshCatalogOptions);
+    coordCtl = bindAgent(draft.coordinator, 'coord', () => {
+      const matched = draft.agent_pool.find(p => p.enabled && p.roles.includes('coordinator') && sameSpec(p, draft.coordinator));
+      draft.coordinator_profile_id = matched ? matched.id : null;
+      renderCoordProfileOptions();
+    });
+    coordControlsWrap.replaceChildren(coordCtl.driver, coordCtl.effort, coordCtl.modelSelect, coordCtl.modelInput);
+  }
+
+  function renderCoordProfileOptions() {
+    const eligible = draft.agent_pool.filter(p => p.enabled && p.roles.includes('coordinator'));
+    if (draft.coordinator_profile_id && !eligible.some(p => p.id === draft.coordinator_profile_id)) {
+      draft.coordinator_profile_id = null;
+    }
+    const opts = [opt('自定义默认主控配置', '')];
+    for (const p of eligible) {
+      opts.push(opt(`绑定候选：${p.label || p.id} [${p.id}] · ${formatAgentSummary(p)}`, p.id));
+    }
+    coordProfileSel.replaceChildren(...opts);
+    coordProfileSel.value = draft.coordinator_profile_id ?? '';
+  }
+
+  coordProfileSel.onchange = () => {
+    defaultsEditorDirty = true;
+    const pid = coordProfileSel.value || null;
+    draft.coordinator_profile_id = pid;
+    if (pid) {
+      const picked = draft.agent_pool.find(p => p.id === pid);
+      if (picked) {
+        draft.coordinator = { driver: picked.driver, model: picked.model, effort: picked.effort };
+        mountCoordControls();
+      }
+    }
+    renderCoordProfileOptions();
+  };
+
+  mountCoordControls();
+  renderCoordProfileOptions();
+
+  const coordCard = styled(
+    'div',
+    'cfg-subcard',
+    styled('div', 'cfg-subhead', el('b', 'Coordinator · 默认主控'), small('统筹领队')),
+    styled('p', 'form-note', '新任务启动 /xswarm 时的默认领队；若候选池中配置了 Opus 等统筹专长模型，可直接绑定或由主控按需切换。'),
+    coordProfileSel,
+    coordControlsWrap,
+  );
+
+  function updatePoolStats() {
+    const enabled = draft.agent_pool.filter(p => p.enabled);
+    const cCount = enabled.filter(p => p.roles.includes('coordinator')).length;
+    const wCount = enabled.filter(p => p.roles.includes('worker')).length;
+    const vCount = enabled.filter(p => p.roles.includes('verifier')).length;
+    poolStats.textContent = `当前已启用 ${enabled.length} 个候选（主控 ${cCount} · Worker ${wCount} · Verifier ${vCount}）— 实际派发数量由主控按任务复杂度动态决定，同配置可多开，不相关可不派。`;
   }
 
   let poolRefreshers = [];
@@ -1213,46 +1426,161 @@ function buildDefaultsEditor() {
     for (const fn of poolRefreshers) boundRefreshers.delete(fn);
     poolRefreshers = [];
     poolBox.replaceChildren();
-    draft.worker_pool.forEach((spec, idx) => {
-      const ctl = bindAgent(spec, `pool-${idx}`);
-      poolRefreshers.push(ctl.refreshCatalogOptions);
+    draft.agent_pool.forEach((spec, idx) => {
+      const enabledBox = Object.assign(el('input'), { type: 'checkbox', checked: spec.enabled !== false, ariaLabel: `pool-${idx}-enabled` });
+      enabledBox.onchange = () => {
+        defaultsEditorDirty = true;
+        spec.enabled = enabledBox.checked;
+        if (!spec.enabled && draft.coordinator_profile_id === spec.id) draft.coordinator_profile_id = null;
+        toggleClass(card, 'is-disabled', !spec.enabled);
+        updatePoolStats();
+        renderCoordProfileOptions();
+      };
+      const enabledToggle = styled('label', 'switch pool-switch', enabledBox, styled('span', 'switch-track'));
+      enabledToggle.title = '启用或停用该候选 Agent';
+
+      const labelInput = Object.assign(styled('input', 'field-input pool-label-input'), {
+        value: spec.label ?? '',
+        placeholder: '名称（如 Gemini 前端 / GPT 后端 / Opus 统筹）',
+        ariaLabel: `pool-${idx}-label`,
+      });
+      labelInput.oninput = () => {
+        defaultsEditorDirty = true;
+        spec.label = labelInput.value.trim() || null;
+        renderCoordProfileOptions();
+      };
+
+      const idInput = Object.assign(styled('input', 'field-input pool-id-input mono'), {
+        value: spec.id,
+        placeholder: 'profile_id',
+        ariaLabel: `pool-${idx}-id`,
+        title: '供主控 add_member(profile_id=...) 引用的唯一标识（小写字母/数字/-/_）',
+      });
+      idInput.oninput = () => {
+        defaultsEditorDirty = true;
+        const prevId = spec.id;
+        spec.id = idInput.value.trim();
+        if (draft.coordinator_profile_id === prevId) draft.coordinator_profile_id = spec.id || null;
+        renderCoordProfileOptions();
+      };
+
       const del = btn('×', 'icon-btn btn-danger-ghost');
-      del.title = '移除该轮换项';
-      del.disabled = draft.worker_pool.length <= 1;
-      del.onclick = () => { defaultsEditorDirty = true; draft.worker_pool.splice(idx, 1); drawPool(); };
-      poolBox.append(styled(
+      del.title = '移除该候选 Agent';
+      del.disabled = draft.agent_pool.length <= 1;
+      del.onclick = () => {
+        defaultsEditorDirty = true;
+        if (draft.coordinator_profile_id === spec.id) draft.coordinator_profile_id = null;
+        draft.agent_pool.splice(idx, 1);
+        drawPool();
+        renderCoordProfileOptions();
+      };
+
+      const rolesRow = styled('div', 'pool-roles', styled('span', 'pool-field-lbl', '适用角色'));
+      for (const r of AGENT_ROLES) {
+        const active = spec.roles.includes(r.key);
+        const pill = btn(r.label, `role-pill${active ? ' on' : ''}`);
+        pill.setAttribute('aria-pressed', String(active));
+        pill.onclick = () => {
+          const has = spec.roles.includes(r.key);
+          if (has && spec.roles.length <= 1) {
+            showToast('每个候选 Agent 至少保留一个适用角色');
+            return;
+          }
+          defaultsEditorDirty = true;
+          if (has) {
+            spec.roles = spec.roles.filter(x => x !== r.key);
+            if (r.key === 'coordinator' && draft.coordinator_profile_id === spec.id) {
+              draft.coordinator_profile_id = null;
+            }
+          } else {
+            spec.roles.push(r.key);
+          }
+          const nextOn = spec.roles.includes(r.key);
+          toggleClass(pill, 'on', nextOn);
+          pill.setAttribute('aria-pressed', String(nextOn));
+          updatePoolStats();
+          renderCoordProfileOptions();
+        };
+        rolesRow.append(pill);
+      }
+
+      const ctl = bindAgent(spec, `pool-${idx}`, () => {
+        if (draft.coordinator_profile_id === spec.id) {
+          draft.coordinator = { driver: spec.driver, model: spec.model, effort: spec.effort };
+          mountCoordControls();
+        }
+        renderCoordProfileOptions();
+      });
+      poolRefreshers.push(ctl.refreshCatalogOptions);
+
+      const specInput = Object.assign(styled('input', 'field-input full'), {
+        value: spec.specialty ?? '',
+        placeholder: '擅长方向 / 派发路由提示（如：前端 UI 交互、后端 API 并发、统筹架构、红队审查）',
+        ariaLabel: `pool-${idx}-specialty`,
+      });
+      specInput.oninput = () => {
+        defaultsEditorDirty = true;
+        spec.specialty = specInput.value.trim() || null;
+      };
+
+      const specChips = styled('div', 'spec-chips');
+      for (const presetText of SPECIALTY_PRESETS) {
+        const chip = btn(presetText, 'spec-chip');
+        chip.onclick = () => {
+          defaultsEditorDirty = true;
+          const cur = specInput.value.trim();
+          if (!cur) specInput.value = presetText;
+          else if (!cur.includes(presetText)) specInput.value = `${cur}；${presetText}`;
+          spec.specialty = specInput.value.trim() || null;
+        };
+        specChips.append(chip);
+      }
+
+      const card = styled(
         'div',
-        'pool-row',
-        styled('span', 'pool-idx', `#${idx + 1}`),
-        ctl.driver,
-        ctl.effort,
-        del,
-        ctl.modelSelect,
-        ctl.modelInput,
-      ));
+        `pool-card${spec.enabled === false ? ' is-disabled' : ''}`,
+        styled('div', 'pool-card-head', enabledToggle, labelInput, idInput, del),
+        rolesRow,
+        styled('div', 'cfg-grid', ctl.driver, ctl.effort, ctl.modelSelect, ctl.modelInput),
+        styled('div', 'pool-specialty', specInput, specChips),
+      );
+      poolBox.append(card);
     });
+    updatePoolStats();
   }
 
-  const addPool = btn('+ 轮换项', 'ghost-btn');
+  const addPool = btn('+ 添加候选 Agent', 'ghost-btn');
   addPool.onclick = () => {
-    if (draft.worker_pool.length >= 8) return;
+    if (draft.agent_pool.length >= 16) return;
     defaultsEditorDirty = true;
-    const used = new Set(draft.worker_pool.map(item => item.driver));
-    const nextDriver = DRIVERS.find(d => !used.has(d)) ?? DRIVERS[draft.worker_pool.length % DRIVERS.length];
-    draft.worker_pool.push({ driver: nextDriver, model: null, effort: null });
+    const usedDrivers = new Set(draft.agent_pool.map(item => item.driver));
+    const nextDriver = DRIVERS.find(d => !usedDrivers.has(d)) ?? DRIVERS[draft.agent_pool.length % DRIVERS.length];
+    const usedIds = new Set(draft.agent_pool.map(item => item.id));
+    const nextId = slugifyProfileId(`${nextDriver}-agent`, nextDriver, usedIds);
+    draft.agent_pool.push({
+      id: nextId,
+      label: nextDriver === 'agy' ? 'Gemini 专长' : nextDriver === 'claude' ? 'Claude 专长' : 'Codex / GPT 专长',
+      driver: nextDriver,
+      model: null,
+      effort: null,
+      roles: ['worker'],
+      specialty: null,
+      enabled: true,
+    });
     drawPool();
+    renderCoordProfileOptions();
   };
   drawPool();
 
   const poolCard = styled(
     'div',
     'cfg-subcard',
-    styled('div', 'cfg-subhead', el('b', 'Worker · 跨厂商轮换池'), addPool),
-    styled('p', 'form-note', '按需拉起多个 Worker 时按序轮换；仅留 1 条则统一使用同一配置。'),
+    styled('div', 'cfg-subhead', el('b', '可选 Agent 候选池 · 按特长动态选派'), addPool),
+    poolStats,
     poolBox,
   );
 
-  const saveBtn = btn('保存默认策略', 'btn-primary', 'submit');
+  const saveBtn = btn('保存候选池配置', 'btn-primary', 'submit');
   const resetBtn = btn('恢复本机默认', 'ghost-btn');
   resetBtn.onclick = async () => {
     resetBtn.disabled = true;
@@ -1264,7 +1592,7 @@ function buildDefaultsEditor() {
       defaultsEditorDirty = false;
       defaultsRev++;
       saved = true;
-      showToast('已恢复并保存为跟随本机 CLI 默认配置');
+      showToast('已恢复并保存为内置默认候选池');
     } catch (error) {
       const msg = `恢复默认策略失败：${error?.message || '请求失败'}`;
       statusText.textContent = msg;
@@ -1280,12 +1608,7 @@ function buildDefaultsEditor() {
 
   form.append(
     catalogBar.node,
-    styled(
-      'div',
-      'defaults-pair',
-      roleBlock('Coordinator · 主控', '台账默认', draft.coordinator, 'coord'),
-      roleBlock('Verifier · 只读审查', '预审 / 终审', draft.verifier, 'verif'),
-    ),
+    coordCard,
     poolCard,
     styled('div', 'form-actions', saveBtn, resetBtn),
     statusText,
@@ -1295,13 +1618,27 @@ function buildDefaultsEditor() {
     e.preventDefault();
     saveBtn.disabled = true;
     try {
-      const res = await request('/defaults', { method: 'POST', body: JSON.stringify(draft) });
+      const payload = {
+        coordinator: draft.coordinator,
+        coordinator_profile_id: draft.coordinator_profile_id || null,
+        agent_pool: draft.agent_pool.map(p => ({
+          id: p.id,
+          label: p.label,
+          driver: p.driver,
+          model: p.model,
+          effort: p.effort,
+          roles: p.roles,
+          specialty: p.specialty,
+          enabled: p.enabled !== false,
+        })),
+      };
+      const res = await request('/defaults', { method: 'POST', body: JSON.stringify(payload) });
       roleDefaults = res.defaults;
       defaultsSource = res.source ?? 'file';
       defaultsEditorDirty = false;
       defaultsRev++;
-      statusText.textContent = '✓ 已保存，下次动态建队及新增成员将自动生效';
-      showToast('已保存默认角色 Agent 策略');
+      statusText.textContent = '✓ 已保存，下次动态建队及按需派发将自动读取最新候选池';
+      showToast('已保存可选 Agent 候选池配置');
       if (state?.swarm) renderMemberTools(true);
     } catch (error) {
       statusText.textContent = `保存失败：${error.message}`;
@@ -1325,9 +1662,11 @@ function renderEmpty() {
   if (selected === 2) {
     const key = `members:${defaultsRev}`;
     addClass(emptyBox, 'has-extra');
-    title.textContent = 'Members · 角色默认 Agent 策略';
+    title.textContent = 'Members · 可选 Agent 候选池';
     desc.replaceChildren(
-      '运行 ', el('code', '/xswarm'), ' 时主控按任务复杂度动态拉起具名成员并继承以下默认策略，建队后也可随时调整：',
+      '这里配置的是供主控按任务类型挑选的候选 Agent，不是固定人数。运行 ',
+      el('code', '/xswarm'),
+      ' 时，主控会按任务复杂度动态决定拉起几名 Worker / Verifier，并依据擅长方向择优选配：',
     );
     extra.hidden = false;
     if (emptyRenderedKey !== key) {
@@ -1365,7 +1704,7 @@ function renderEmpty() {
   }
   if (hintEl) hintEl.replaceChildren(styled('span', 'live-dot'), el('span', '正在监听当前工作区'));
   if (actionBtn) {
-    actionBtn.textContent = '配置默认 Agent 策略';
+    actionBtn.textContent = '配置可选 Agent 候选池';
     actionBtn.onclick = () => { window.scrollTo(0, 0); show(2); };
   }
 
@@ -2552,7 +2891,7 @@ function renderMemberTools(force = false) {
     const panel = styled(
       'div',
       'tool-panel',
-      styled('div', 'tool-head', el('b', '全局默认角色 Agent 策略'), styled('span', 'spacer'), closeBtn),
+      styled('div', 'tool-head', el('b', '可选 Agent 候选池 · 动态按需选派'), styled('span', 'spacer'), closeBtn),
       buildDefaultsEditor(),
     );
     tools.replaceChildren(panel);
@@ -2560,9 +2899,8 @@ function renderMemberTools(force = false) {
   }
 
   // Add member panel
-  const workerCount = state.members.filter(m => m.role === 'worker').length;
   const nameInput = Object.assign(styled('input', 'field-input full'), {
-    placeholder: '成员 ID（小写字母、数字、- 或 _，如 backend / frontend / v2）',
+    placeholder: '成员 ID（小写字母、数字、- 或 _，如 frontend / backend / v2）',
     ariaLabel: 'new-member-id',
   });
   const roleSel = makeSelect('new-role', ['worker:write', 'verifier:readonly', 'verifier:verify'], 'worker:write', {
@@ -2570,6 +2908,7 @@ function renderMemberTools(force = false) {
     'verifier:readonly': 'verifier · 只读审查 V1 (readonly)',
     'verifier:verify': 'verifier · 测试回归 V2 (verify)',
   });
+  const profileSel = Object.assign(styled('select', 'field-select full'), { ariaLabel: 'new-profile' });
   const parseRoleMode = () => {
     const [role, mode] = roleSel.value.split(':');
     return { role, mode };
@@ -2581,25 +2920,51 @@ function renderMemberTools(force = false) {
     initialModel: null,
     initialEffort: null,
     allowAutoDriver: true,
-    onChange: () => syncAuto(),
+    autoDriverLabel: '自动（从候选池选择）',
+    onChange: next => {
+      if (next.driver && profileSel.value) profileSel.value = '';
+      syncAuto();
+    },
   });
   const addBtn = btn('添加入队', 'btn-primary', 'submit');
-  const syncAuto = (count = state.members.filter(m => m.role === 'worker').length) => {
+
+  function renderProfileChoices() {
+    const { role } = parseRoleMode();
+    const candidates = getClientAgentPool(role);
+    const prev = profileSel.value;
+    const opts = [opt('不限候选（使用下方自动或手动指定）', '')];
+    for (const p of candidates) {
+      const specHint = p.specialty ? ` · ${p.specialty.slice(0, 26)}` : '';
+      opts.push(opt(`候选：${p.label || p.id} [${p.id}] (${p.driver})${specHint}`, p.id));
+    }
+    profileSel.replaceChildren(...opts);
+    profileSel.value = candidates.some(p => p.id === prev) ? prev : '';
+  }
+
+  const syncAuto = () => {
     const val = ctl.getValue();
     const { role, mode } = parseRoleMode();
+    const roleCount = state.members.filter(m => m.role === role).length;
+    const pickedProfile = profileSel.value ? getClientAgentPool(role).find(p => p.id === profileSel.value) : null;
+    if (pickedProfile) {
+      autoHint.textContent = `按候选池 (${mode})：${pickedProfile.label || pickedProfile.id} · ${formatAgentSummary(pickedProfile)}${pickedProfile.specialty ? `（${pickedProfile.specialty}）` : ''}`;
+      return;
+    }
     const auto = !val.driver;
-    const picked = pickDefault(role, count);
+    const picked = pickDefault(role, roleCount);
     autoHint.textContent = auto
-      ? `自动分配 (${mode})：${formatAgentSummary(picked)}${role === 'worker' ? `（轮换池 #${(count % roleDefaults.worker_pool.length) + 1}）` : ''}`
+      ? `自动分配 (${mode})：${formatAgentSummary(picked)}`
       : `手动指定 (${mode})：${formatAgentSummary(val)}`;
   };
-  roleSel.onchange = () => syncAuto();
-  syncAuto(workerCount);
+  roleSel.onchange = () => { renderProfileChoices(); syncAuto(); };
+  profileSel.onchange = () => syncAuto();
+  renderProfileChoices();
+  syncAuto();
 
   const addFields = styled(
     'fieldset',
     'cfg-grid',
-    nameInput, roleSel, ctl.driver, ctl.modelSelect, ctl.modelInput, ctl.effort, addBtn, autoHint,
+    nameInput, roleSel, ctl.driver, profileSel, ctl.modelSelect, ctl.modelInput, ctl.effort, addBtn, autoHint,
   );
   addFields.disabled = state.swarm.status !== 'ACTIVE';
   const addForm = el('form', addFields);
@@ -2612,7 +2977,9 @@ function renderMemberTools(force = false) {
     const val = ctl.getValue();
     const { role, mode } = parseRoleMode();
     const payload = { repo_root, swarm_id, member_id, role, mode };
-    if (val.driver) {
+    if (profileSel.value) {
+      payload.profile_id = profileSel.value;
+    } else if (val.driver) {
       payload.driver = val.driver;
       payload.model = val.model;
       payload.effort = val.effort;
@@ -2855,7 +3222,7 @@ function ensureScript(path, readyCheck, onReady) {
   document.head.appendChild(tag);
 }
 function ensureRuntimeScripts() {
-  ensureScript('/bees.js', () => Boolean(globalThis.xSwarmBees), () => {
+  ensureScript(assetUrl('/bees.js'), () => Boolean(globalThis.xSwarmBees), () => {
     if (state?.swarm) {
       renderOverview();
       renderMembers();
@@ -2863,7 +3230,7 @@ function ensureRuntimeScripts() {
       if (selected === 3) show(3);
     }
   });
-  ensureScript('/graph.js', () => Boolean(globalThis.xSwarmDrawGraph || globalThis.drawGraph), () => {
+  ensureScript(assetUrl('/graph.js'), () => Boolean(globalThis.xSwarmDrawGraph || globalThis.drawGraph), () => {
     if (state?.swarm && selected === 3) show(3);
   });
 }

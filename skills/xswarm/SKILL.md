@@ -10,8 +10,8 @@ disable-model-invocation: true
 
 ## 定位与编队
 
-1. 确认用户目标、验收标准和授权。所有 control 工具都传业务 Git 仓库绝对路径 `repo_root`，不是插件目录。续办时用 `swarm_status` 核对已有目标、成员和 Worktree，`board_read` 恢复当前阶段；不要重复建队。新任务优先调用 `swarm_init(goal, dynamic=true)`（仅建 `coordinator` 起步，或同时传首批 `members`），若仓库提供 `.x-swarm/roster.yaml` / `roster.yaml` 或用户指定预设（如 `presets/full-roster.yaml`）则传 `preset_path` 建队；随后每次调用都带返回的 `swarm_id`。
-2. **动态按需编队 & 全角色自由指定**：按任务复杂度用 `add_member(member_id, role, mode, ...)` 拉起具名成员（`worker` 为 `write` 独立 Worktree；`verifier` 支持 `readonly` 静态证伪 V1 与 `verify` 禁写可跑测试回归 V2）。省略 `driver`/`model`/`effort` 时自动继承本机探测配置与右侧栏跨厂商轮换池；运行中可用 `switch_member` 热切、`remove_member` 移出空闲无 Worktree 成员。切换 `coordinator` 厂商后，既可在右侧栏点击“由当前主控执行”，也可通过源码仓 `npm run coordinate -- --repo <path> --driver claude|codex|agy`，或在通过 `agy plugin install` 安装后直接运行 `node <plugin_dir>/src/orchestrator/coordinator.ts --repo <path> --driver claude|codex|agy`（默认全局路径 `~/.gemini/config/plugins/x-swarm/src/orchestrator/coordinator.ts`）以任意厂商领队运行。
+1. 确认用户目标、验收标准和授权。所有 control 工具都传业务 Git 仓库绝对路径 `repo_root`，不是插件目录。续办时用 `swarm_status` 核对已有目标、成员、Worktree 与当前 `agent_pool`，`board_read` 恢复当前阶段；不要重复建队。新任务直接调用 `swarm_init(goal)`（默认动态起步，仅建 `coordinator` 并返回用户配置的候选 `agent_pool`；也可传 `coordinator_profile_id` 选定统筹专长主控，或传首批 `members`；仅当仓库存在 `.x-swarm/roster.yaml` / `roster.yaml` 或用户显式指定 `preset_path` 时才使用固定花名册）。随后每次调用都带返回的 `swarm_id`。
+2. **对齐原生 Swarm 的灵活按需编队 & 按特长选派**：`swarm_init` / `swarm_status` 返回的 `agent_pool` 只是**可选 Agent 候选池**，绝不是固定人数。主控必须根据当前任务的实际复杂度、模块边界与并行价值，自主决定拉起多少名 `worker`（1~N）和多少名 `verifier`（1~M，`readonly` 静态证伪 V1 / `verify` 测试回归 V2），并对照每个候选 Agent 的 `specialty`（擅长方向），通过 `add_member(member_id, role, mode, profile_id="...")` 把最擅长的模型派到最对口的子任务上（例如前端/UI 选 Gemini 候选、后端/API/排障选 GPT/Codex 候选、统筹/架构选 Opus 候选）。同一 `profile_id` 可按需实例化多名成员，不相关的候选可一名都不派；也可显式传 `driver`/`model`/`effort` 或省略由系统兜底。运行中可用 `switch_member`（支持 `profile_id` 或 `driver`）热切、`remove_member` 移出空闲无 Worktree 成员。切换 `coordinator` 厂商后，既可在右侧栏点击“由当前主控执行”，也可通过源码仓 `npm run coordinate -- --repo <path> --driver claude|codex|agy`，或在通过 `agy plugin install` 安装后直接运行 `node <plugin_dir>/src/orchestrator/coordinator.ts --repo <path> --driver claude|codex|agy`（默认全局路径 `~/.gemini/config/plugins/x-swarm/src/orchestrator/coordinator.ts`）以任意厂商领队运行。
 3. `swarm_status` 复核后用 `board_post(stage="DESIGN_BLIND")` 公示编队。公开频道支持 `@成员ID` 定向点名，自动记录 `mentions`；可通过 `swarm_dispatch(..., wake_mentions=true)`、`swarm_wake_mentions(event_id)` 或侧边栏发帖勾选自动唤醒，按原 `session_id` 零常驻精准续聊（未获 `PRE_AUDIT APPROVE` 前强制只读）。单条正文上限 64 KiB，大材料贴文件路径和摘要。读板按 `next_after_id` 续读，单条预览不足时从原游标提高 `max_bytes` 重读。
 
 建队后及目标、分工变更时，主控更新 `<repo_root>/.x-swarm/plan.json`（UTF-8，≤ 64 KiB）。只写：
@@ -19,22 +19,22 @@ disable-model-invocation: true
 - `threads: [{id, title, goal?, tasks: [成员 ID]}]`，按交付成果分 1~6 条工作线。
 
 运行状态、阻塞、裁决与进度只看消息板，不写入计划，也不增设 narrator。
-仅在 Antigravity Desktop App 中且插件已启用运行时，建队或续办首次公示编队可附一次
-[X-Swarm](sidecar://x-swarm/xswarm_board/) 打开右侧看板；CLI 不输出。
+仅在 Antigravity Desktop App / Mobile 中且插件已启用运行时，建队或续办首次公示编队可附一次
+[X-Swarm](sidecar://x-swarm/xswarm_panel/) 打开看板；CLI 不输出。
 
 ## 1 · DESIGN_BLIND
 
-复杂或开放问题按需用 `add_member` 拉起 2 名以上具名 Worker（省略厂商时自动按轮换池分配跨厂商），调用 `swarm_blind_round(blind_group="design-r<N>", prompts={...})`。逐份 Brief 要求只读、独立 `blind_submit(stage="DESIGN_BLIND", blind_group="design-r<N>", round=N, content=...)`，不经公开消息传草案。全部交齐后，调用 `blind_reveal`，传同组及完整 `expected_members` 原子开牌；缺谁补谁，不缩短名单。开牌后从 `after_id=0` 重读。
+复杂或开放问题按需用 `add_member(..., profile_id=...)` 从候选池中拉起 2 名以上跨特长/跨厂商具名 Worker，调用 `swarm_blind_round(blind_group="design-r<N>", prompts={...})`。逐份 Brief 要求只读、独立 `blind_submit(stage="DESIGN_BLIND", blind_group="design-r<N>", round=N, content=...)`，不经公开消息传草案。全部交齐后，调用 `blind_reveal`，传同组及完整 `expected_members` 原子开牌；缺谁补谁，不缩短名单。开牌后从 `after_id=0` 重读。
 
-强耦合任务可只拉 1 名具名 Worker 用 `swarm_dispatch(readonly=true)` 起稿。主控综合方案、接口、边界和验收条件，`board_post` 落盘定稿后进入预审。
+强耦合或单一领域任务可只拉 1 名最对口的具名 Worker 用 `swarm_dispatch(readonly=true)` 起稿。主控综合方案、接口、边界和验收条件，`board_post` 落盘定稿后进入预审。
 
 ## 2 · PRE_AUDIT
 
-按需用 `add_member` 拉起只读 `verifier`（如 `auditor`），调用 `swarm_dispatch(member_id=..., readonly=true, prompt=...)`，要求按定稿逐条证伪边界、复杂度、接口冲突并回报证据，不代主控签发裁决。按 Gatekeeper 对每条发现 `cast_verdict(stage="PRE_AUDIT", round=N, ...)`。有 `ACCEPT_FIX` 回阶段 1 修订，递增轮次再预审。全部闭环且已落库该阶段 `APPROVE` 才能施工。
+按任务风险按需用 `add_member(..., role="verifier", profile_id=...)` 从候选池拉起 1 名或多名只读 `verifier`（如 `auditor`、前端/安全专项审查员），调用 `swarm_dispatch(member_id=..., readonly=true, prompt=...)`，要求按定稿逐条证伪边界、复杂度、接口冲突并回报证据，不代主控签发裁决。按 Gatekeeper 对每条发现 `cast_verdict(stage="PRE_AUDIT", round=N, ...)`。有 `ACCEPT_FIX` 回阶段 1 修订，递增轮次再预审。全部闭环且已落库该阶段 `APPROVE` 才能施工。
 
 ## 3 · EXECUTION
 
-单模块、共享接口强依赖或 1~3 个强关联文件默认只派 **1 名 Worker**。仅在边界无重叠时按模块动态 `add_member` 并行派 **2~N 名 Worker**。每份 Brief 写明 `Owned paths`、`Forbidden paths`、验收命令和提交要求，同一文件只归一人。
+单模块、共享接口强依赖或 1~3 个强关联文件默认只派 **1 名最擅长该领域的 Worker**。仅在边界无重叠时按模块动态 `add_member(..., profile_id=...)` 并行派 **2~N 名对口 Worker**（例如前端模块派 Gemini 候选、后端模块派 GPT/Codex 候选；人数按模块拆解决定，不照搬候选池条数）。每份 Brief 写明 `Owned paths`、`Forbidden paths`、验收命令和提交要求，同一文件只归一人。
 
 用 `swarm_dispatch(member_id=..., prompt=..., keepWorktree=true)` 在独立 Worktree 施工。透传用户补充要求时用 `swarm_resume_feedback(member_ids=[...], summary=..., user_verbatim=...)`，保留原话；普通返工用 `swarm_dispatch(resume=true, keepWorktree=true, ...)`。所有已派 Worker 完成提交、自测通过并报告提交号与结果，才进入终审。
 

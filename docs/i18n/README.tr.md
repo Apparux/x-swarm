@@ -327,7 +327,7 @@ x-swarm/
 ├── rules/gatekeeper.md          # İlk-prensip denetim ve gatekeeper kuralları
 ├── hooks/stop-audit-check.mjs   # Stop-hook denetim ve worktree tamamlama kapısı
 ├── presets/                     # Yerleşik YAML ön ayarları (default, default-ultra, full-roster)
-├── sidecars/xswarm_board/       # Sidecar AUX_PANE bildirimi
+├── sidecars/xswarm_panel/       # Sidecar AUX_PANE bildirimi
 ├── scripts/
 │   ├── install-plugin.mjs       # Güvenli sync/symlink genel ve çalışma alanı kurucusu
 │   └── smoke-test.ts            # Canlı uçtan uca 3 sağlayıcılı CLI smoke testi

@@ -35,7 +35,7 @@ async function withControl(run: (call: Call, db: ReturnType<typeof openBoardDb>,
     }
     await call('swarm_status', {}, 'UNKNOWN_SWARM');
     assert.ok(!existsSync(join(root, '.x-swarm')));
-    const { swarm_id } = await call('swarm_init', { goal: 'integration' });
+    const { swarm_id } = await call('swarm_init', { goal: 'integration', preset_path: 'presets/default-ultra.yaml' });
     const db = openBoardDb(join(root, '.x-swarm/board.db'));
     try { await run(call, db, root, swarm_id); } finally { db.close(); }
   } finally {
@@ -88,6 +88,8 @@ test('same-repository init reports the active ID and permits a new swarm after h
     const next = await call('swarm_init', { goal: 'next' });
     assert.notEqual(next.swarm_id, id);
     assert.equal(getSwarm(db, next.swarm_id).status, 'ACTIVE');
+    assert.equal(getSwarm(db, next.swarm_id).preset_name, 'dynamic');
+    assert.ok(Array.isArray(next.agent_pool) && next.agent_pool.length >= 1);
   }));
 
 test('verifier approvals cannot authorize writes or finish; final must follow pre and survive no later fix', () =>
@@ -250,6 +252,87 @@ test('dynamic swarm_init starts coordinator-only and add_member/remove_member ro
     assert.equal(removed.removed, true);
     const after = await call('swarm_status', { swarm_id });
     assert.deepEqual(after.members.map((m: { member_id: string }) => m.member_id), ['coordinator', 'backend', 'auditor']);
+  } finally {
+    await client.close();
+    rmSync(root, { recursive: true });
+  }
+});
+
+test('swarm_init defaults to dynamic coordinator-only and routes members flexibly by candidate agent_pool profile_id', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-pool-'));
+  const defaultsPath = join(root, 'defaults.json');
+  writeFileSync(defaultsPath, JSON.stringify({
+    coordinator_profile_id: 'opus-lead',
+    agent_pool: [
+      {
+        id: 'opus-lead', label: 'Opus 统筹', driver: 'claude', model: 'opus', effort: 'high',
+        roles: ['coordinator', 'worker', 'verifier'], specialty: '统筹规划、架构设计', enabled: true,
+      },
+      {
+        id: 'gemini-fe', label: 'Gemini 前端', driver: 'agy', model: 'gemini-4-neon-high', effort: null,
+        roles: ['worker'], specialty: '前端 UI / 交互 / CSS', enabled: true,
+      },
+      {
+        id: 'gpt-be', label: 'GPT 后端', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh',
+        roles: ['worker', 'verifier'], specialty: '后端 API / 算法 / 红队审查', enabled: true,
+      },
+      {
+        id: 'disabled-agent', label: '停用项', driver: 'agy', model: null, effort: null,
+        roles: ['worker'], specialty: '停用', enabled: false,
+      },
+    ],
+  }));
+  const { client, transport } = createMcpClient({
+    name: 'pool-test',
+    command: process.execPath,
+    args: [resolve('src/mcp/server.ts'), '--coordinator'],
+    env: { X_SWARM_DEFAULTS_PATH: defaultsPath },
+  });
+  const call: Call = async (name, args = {}, error) => {
+    const result = await client.callTool({ name, arguments: { repo_root: root, ...args } });
+    const value = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+    assert.equal(!!result.isError, !!error, `${name}: ${value.error ?? 'expected rejection'}`);
+    if (error) assert.equal(value.code, error);
+    return value;
+  };
+  try {
+    await initRepo(root);
+    await client.connect(transport);
+    // Omitting `dynamic` now defaults to dynamic coordinator-only (no hardcoded default-ultra members)
+    const init = await call('swarm_init', { goal: 'full-stack feature' });
+    assert.equal(init.status, 'ACTIVE');
+    assert.deepEqual(init.agent_pool.map((p: { id: string }) => p.id), ['opus-lead', 'gemini-fe', 'gpt-be']);
+    const status = await call('swarm_status', { swarm_id: init.swarm_id });
+    assert.equal(status.preset_name, 'dynamic');
+    assert.equal(status.members.length, 1);
+    assert.equal(status.members[0].member_id, 'coordinator');
+    assert.equal(status.members[0].driver, 'claude');
+    assert.equal(status.members[0].model, 'opus');
+    assert.deepEqual(status.agent_pool.map((p: { id: string }) => p.id), ['opus-lead', 'gemini-fe', 'gpt-be']);
+
+    // Spawn 2 parallel Gemini frontend workers + 1 GPT backend worker + 2 distinct Verifiers flexibly
+    const fe1 = await call('add_member', { swarm_id: init.swarm_id, member_id: 'fe_nav', role: 'worker', profile_id: 'gemini-fe' });
+    const fe2 = await call('add_member', { swarm_id: init.swarm_id, member_id: 'fe_panel', role: 'worker', profile_id: 'gemini-fe' });
+    const be = await call('add_member', { swarm_id: init.swarm_id, member_id: 'be_api', role: 'worker', profile_id: 'gpt-be' });
+    const v1 = await call('add_member', { swarm_id: init.swarm_id, member_id: 'v_static', role: 'verifier', mode: 'readonly', profile_id: 'gpt-be' });
+    const v2 = await call('add_member', { swarm_id: init.swarm_id, member_id: 'v_arch', role: 'verifier', mode: 'verify', profile_id: 'opus-lead' });
+    assert.equal(fe1.driver, 'agy');
+    assert.equal(fe2.driver, 'agy');
+    assert.equal(be.driver, 'codex');
+    assert.equal(v1.driver, 'codex');
+    assert.equal(v1.mode, 'readonly');
+    assert.equal(v2.driver, 'claude');
+    assert.equal(v2.mode, 'verify');
+
+    // Role guard & disabled guard on profile_id
+    await call('add_member', { swarm_id: init.swarm_id, member_id: 'bad_v', role: 'verifier', profile_id: 'gemini-fe' }, 'INVALID_ARGUMENT');
+    await call('add_member', { swarm_id: init.swarm_id, member_id: 'bad_w', role: 'worker', profile_id: 'disabled-agent' }, 'INVALID_ARGUMENT');
+
+    // switch_member supports switching via profile_id
+    const switched = await call('switch_member', { swarm_id: init.swarm_id, member_id: 'be_api', profile_id: 'opus-lead' });
+    assert.equal(switched.driver, 'claude');
+    assert.equal(switched.model, 'opus');
+    assert.equal(switched.profile_id, 'opus-lead');
   } finally {
     await client.close();
     rmSync(root, { recursive: true });

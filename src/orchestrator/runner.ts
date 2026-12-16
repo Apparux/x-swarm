@@ -8,18 +8,19 @@ import type { AgentRunResult, DriverMode, DriverName, EffortLevel, LiveActivity 
 import { clearMemberActivity, writeMemberActivity } from '../drivers/activity.ts';
 import { getDriver } from '../drivers/index.ts';
 import { spawnCli } from '../drivers/spawn.ts';
-import { readRoleDefaults, resolveMemberAgent } from './defaults.ts';
+import { readRoleDefaults, recordRecentWorkspace, resolveCoordinatorAgent, resolveMemberAgent } from './defaults.ts';
 import { loadPreset, memberIdPattern } from './preset.ts';
 import { cleanupWorktree, createWorktree, resolveMemberTargetDir, snapshotWorktreeState } from './worktree.ts';
 
 export { SwarmHaltedError } from '../db/board.ts';
 
 export type DynamicMemberSpec = {
-  member_id: string; role: 'worker' | 'verifier'; driver?: DriverName;
+  member_id: string; role: 'worker' | 'verifier'; profile_id?: string | null; driver?: DriverName;
   model?: string | null; effort?: EffortLevel | null; mode?: DriverMode;
 };
 export type DynamicInitOptions = {
   dynamic?: boolean;
+  coordinator_profile_id?: string | null;
   members?: DynamicMemberSpec[];
   defaultsPath?: string;
   allowMultipleActive?: boolean;
@@ -37,15 +38,18 @@ export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string
     allowMultipleActive = Boolean(presetOrOptions.allowMultipleActive);
     const { defaults } = readRoleDefaults(presetOrOptions.defaultsPath);
     presetName = 'dynamic';
-    initialMembers = [{ member_id: 'coordinator', role: 'coordinator', ...defaults.coordinator, mode: 'readonly' }];
+    const coord = resolveCoordinatorAgent(defaults, { profile_id: presetOrOptions.coordinator_profile_id });
+    initialMembers = [{ member_id: 'coordinator', role: 'coordinator', ...coord, mode: 'readonly' }];
     const seen = new Set(['coordinator']);
     let workerIndex = 0;
+    let verifierIndex = 0;
     for (const m of presetOrOptions.members ?? []) {
       if (!memberIdPattern.test(m.member_id) || seen.has(m.member_id)) {
         throw new BoardError('INVALID_ARGUMENT', `Invalid or duplicate member_id: ${m.member_id}`);
       }
       seen.add(m.member_id);
-      const agent = resolveMemberAgent(defaults, m, m.role === 'worker' ? workerIndex++ : 0);
+      const idx = m.role === 'worker' ? workerIndex++ : verifierIndex++;
+      const agent = resolveMemberAgent(defaults, m, idx);
       const mode: DriverMode = m.role === 'verifier'
         ? (m.mode === 'verify' ? 'verify' : 'readonly')
         : (m.mode ?? 'write');
@@ -75,6 +79,7 @@ export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string
       add.run(swarmId, m.member_id, m.role, m.driver, m.model, m.effort, m.mode);
     }
   });
+  recordRecentWorkspace(root);
   return swarmId;
 }
 

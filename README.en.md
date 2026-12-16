@@ -337,7 +337,7 @@ x-swarm/
 ├── rules/gatekeeper.md          # First-principles audit & gatekeeper rules
 ├── hooks/stop-audit-check.mjs   # Stop-hook audit & worktree completion gate
 ├── presets/                     # Built-in YAML presets (default, default-ultra, full-roster)
-├── sidecars/xswarm_board/       # Sidecar AUX_PANE manifest
+├── sidecars/xswarm_panel/       # Sidecar AUX_PANE manifest
 ├── scripts/
 │   ├── install-plugin.mjs       # Safe sync/symlink global & workspace installer
 │   └── smoke-test.ts            # Live end-to-end 3-vendor CLI smoke test

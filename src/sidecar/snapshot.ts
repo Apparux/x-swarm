@@ -6,7 +6,7 @@ import { z } from '../vendor/zod.mjs';
 import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
 import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
 import { schemas } from '../mcp/tools.ts';
-import { readRoleDefaults, resolveMemberAgent } from '../orchestrator/defaults.ts';
+import { profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 
 export type Selection = { roots: string[]; swarmId?: string };
@@ -303,10 +303,36 @@ function withWritableSwarm<T>(input: unknown, fn: (ctx: ToolContext) => T) {
   } finally { db.close(); }
 }
 
+const switchMemberInput = z.object({
+  member_id: text.trim().min(1),
+  profile_id: z.string().trim().regex(profileIdPattern).nullish(),
+  driver: driverSchema.optional(),
+  model: z.string().nullish(),
+  effort: effortSchema.nullish(),
+}).superRefine((value, ctx) => {
+  if (!value.profile_id && !value.driver) {
+    ctx.addIssue({ code: 'custom', path: ['driver'], message: 'Either driver or profile_id is required' });
+    return;
+  }
+  if (value.driver) refineDriverEffort({ driver: value.driver, model: value.model, effort: value.effort }, ctx);
+});
+
 export function switchSwarmMember(input: unknown) {
-  const parsed = schemas.switch_member.parse(input);
+  const parsed = switchMemberInput.parse(input);
   return withWritableSwarm(input, ctx => {
-    const result = switchMember(ctx, parsed);
+    let switchArgs: { member_id: string; driver: import('../drivers/types.ts').DriverName; model?: string | null; effort?: import('../drivers/types.ts').EffortLevel | null };
+    if (parsed.profile_id) {
+      const current = getMember(ctx.db, ctx.swarmId, parsed.member_id);
+      const resolved = resolveProfileAgent(readRoleDefaults().defaults, current.role, parsed.profile_id, {
+        driver: parsed.driver,
+        model: parsed.model,
+        effort: parsed.effort,
+      });
+      switchArgs = { member_id: parsed.member_id, driver: resolved.driver, model: resolved.model, effort: resolved.effort };
+    } else {
+      switchArgs = { member_id: parsed.member_id, driver: parsed.driver!, model: parsed.model, effort: parsed.effort };
+    }
+    const result = switchMember(ctx, switchArgs);
     const notice = result.member_id === 'coordinator'
       ? '已更新主控配置（台账已同步；可点“由指定主控执行”或运行 coordinator CLI 直接以该厂商领队）'
       : null;
@@ -317,6 +343,7 @@ export function switchSwarmMember(input: unknown) {
 const addMemberInput = z.object({
   member_id: text.trim().regex(memberIdPattern),
   role: z.enum(['worker', 'verifier']),
+  profile_id: z.string().trim().regex(profileIdPattern).nullish(),
   driver: driverSchema.optional(),
   model: z.string().nullish(),
   effort: effortSchema.nullish(),
@@ -326,10 +353,53 @@ const addMemberInput = z.object({
 export function addSwarmMember(input: unknown) {
   const parsed = addMemberInput.parse(input);
   return withWritableSwarm(input, ctx => {
-    const workerCount = Number(ctx.db.prepare("SELECT count(*) n FROM members WHERE swarm_id = ? AND role = 'worker'").get(ctx.swarmId)?.n ?? 0);
-    const agent = resolveMemberAgent(readRoleDefaults().defaults, parsed, workerCount);
+    const roleCount = Number(ctx.db.prepare('SELECT count(*) n FROM members WHERE swarm_id = ? AND role = ?').get(ctx.swarmId, parsed.role)?.n ?? 0);
+    const agent = resolveMemberAgent(readRoleDefaults().defaults, parsed, roleCount);
     return addMember(ctx, { member_id: parsed.member_id, role: parsed.role, mode: parsed.mode, ...agent });
   });
+}
+
+export function summarizeWorkspaces(roots: string[]) {
+  const out: Array<{
+    repo_root: string;
+    name: string;
+    swarm_id: string | null;
+    status: string | null;
+    goal: string | null;
+    updated_at: string | null;
+    active: boolean;
+  }> = [];
+  const seen = new Set<string>();
+  for (const raw of roots) {
+    try {
+      const located = locate([raw]);
+      if (!located.root || !located.file || seen.has(located.root)) continue;
+      seen.add(located.root);
+      const db = new DatabaseSync(located.wal ? located.file : `${pathToFileURL(located.file).href}?immutable=1`, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout = 200; BEGIN');
+        const row = db.prepare(`SELECT id, goal, status, updated_at, repo_root FROM swarms ${latest}`).get();
+        if (!row || row.repo_root !== located.root) continue;
+        out.push({
+          repo_root: located.root,
+          name: located.root.split('/').pop() || located.root,
+          swarm_id: String(row.id),
+          status: String(row.status),
+          goal: String(row.goal ?? ''),
+          updated_at: String(row.updated_at ?? ''),
+          active: row.status === 'ACTIVE',
+        });
+      } catch {
+        /* Ignore unreadable or uninitialized boards. */
+      } finally {
+        db.close();
+      }
+    } catch {
+      /* Ignore invalid roots. */
+    }
+  }
+  out.sort((a, b) => Number(b.active) - Number(a.active) || (b.updated_at ?? '').localeCompare(a.updated_at ?? ''));
+  return out;
 }
 
 export function removeSwarmMember(input: unknown) {

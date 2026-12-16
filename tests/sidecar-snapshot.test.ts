@@ -503,7 +503,7 @@ test('bootstrap connects without workspace push, renders NO_WORKSPACE as standby
   assert.equal(elements.get('live')!.textContent, '待选工作区');
   assert.equal(elements.get('empty-title')!.textContent, '等待工作区');
   vmApi.show(2);
-  assert.equal(elements.get('empty-title')!.textContent, 'Members · 角色默认 Agent 策略');
+  assert.equal(elements.get('empty-title')!.textContent, 'Members · 可选 Agent 候选池');
   assert.equal(elements.get('empty-extra')!.hidden, false);
   assert.equal(elements.get('empty-extra')!.children[0].tag, 'form');
   vmApi.show(0);
@@ -581,4 +581,141 @@ test('cold-start transient failures retry snapshot, defaults and catalog instead
   assert.deepEqual(attempts, { snap: 2, defaults: 2, catalog: 2 });
   assert.equal(elements.get('empty-title')!.textContent, '尚未建库');
   assert.equal(elements.get('loading')!.classList.has('hidden'), true);
+});
+
+test('mobile/subpath proxy resolves API & SSE under /gateway/sidecar-ui/... and uses fallback=recent when standalone', async () => {
+  const fetched: string[] = [];
+  const sseUrls: string[] = [];
+  const elements = new Map<string, Record<string, any>>();
+  function createElement(tag: string) {
+    const children: unknown[] = [];
+    const classes = new Set<string>();
+    return {
+      tag, children, textContent: '', className: '', value: '', setAttribute() {},
+      classList: {
+        add(c: string) { classes.add(c); },
+        remove(c: string) { classes.delete(c); },
+        toggle(c: string, on?: boolean) { if (on ?? !classes.has(c)) classes.add(c); else classes.delete(c); },
+        has: (c: string) => classes.has(c),
+      },
+      append(...items: unknown[]) { children.push(...items); },
+      replaceChildren(...items: unknown[]) { children.splice(0, children.length, ...items); },
+      querySelectorAll() { return []; }, querySelector() { return null; },
+    };
+  }
+  const document = { documentElement: { dataset: {} }, createElement, querySelectorAll: () => [], querySelector() {},
+    getElementById(id: string) { if (!elements.has(id)) elements.set(id, createElement(id)); return elements.get(id)!; } };
+  class Observer { observe() {} }
+  class ProxyEventSource {
+    static CLOSED = 2;
+    readyState = 1;
+    constructor(url: string) { sseUrls.push(url); }
+    addEventListener() {}
+    close() { this.readyState = 2; }
+  }
+  const win: Record<string, unknown> = { addEventListener() {} };
+  win.parent = win; // standalone top-level window (like mobile SafariWebViewSheet)
+  const source = readFileSync('src/sidecar/web/app.js', 'utf8');
+  runInNewContext(source, {
+    document, URL, URLSearchParams,
+    location: { pathname: '/gateway/sidecar-ui/x-swarm/xswarm_panel/', search: '' },
+    clearTimeout, setTimeout, clearInterval, setInterval,
+    Option: class {}, EventSource: ProxyEventSource, MutationObserver: Observer, ResizeObserver: Observer,
+    matchMedia: () => ({}), requestAnimationFrame() {}, drawGraph() {},
+    getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.98 0.98 0.98)', getPropertyValue: () => 'white' }),
+    window: win,
+    fetch: async (url: string) => {
+      fetched.push(url);
+      return { ok: true, json: async () => readView({ roots: [] }) };
+    },
+  });
+  await tick();
+  assert.equal(sseUrls[0], '/gateway/sidecar-ui/x-swarm/xswarm_panel/api/swarm/events?fallback=recent');
+  assert.ok(fetched.includes('/gateway/sidecar-ui/x-swarm/xswarm_panel/api/swarm?fallback=recent'));
+});
+
+test('candidate pool editor supports adding profiles, toggling roles, binding coordinator and saving agent_pool payload', async () => {
+  const posted: Array<{ url: string; body: any }> = [];
+  const elements = new Map<string, Record<string, any>>();
+  function createElement(tag: string) {
+    const children: any[] = [];
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const node: any = {
+      tag, tagName: tag.toUpperCase(), children, textContent: '', className: '', value: '', checked: false,
+      disabled: false, hidden: false, type: '', ariaLabel: '', title: '', dataset: {}, style: { setProperty() {} },
+      setAttribute(k: string, v: string) { attrs.set(k, String(v)); },
+      getAttribute(k: string) { return attrs.get(k) ?? null; },
+      classList: {
+        add(c: string) { classes.add(c); },
+        remove(c: string) { classes.delete(c); },
+        toggle(c: string, on?: boolean) { if (on ?? !classes.has(c)) classes.add(c); else classes.delete(c); },
+        contains: (c: string) => classes.has(c),
+      },
+      append(...items: any[]) { children.push(...items); },
+      replaceChildren(...items: any[]) { children.splice(0, children.length, ...items); },
+      querySelectorAll() { return []; }, querySelector() { return null; },
+    };
+    return node;
+  }
+  function findNodes(root: any, pred: (n: any) => boolean, out: any[] = []): any[] {
+    if (!root || typeof root !== 'object') return out;
+    if (pred(root)) out.push(root);
+    for (const c of root.children ?? []) findNodes(c, pred, out);
+    return out;
+  }
+  const document = { documentElement: { dataset: {} }, createElement, querySelectorAll: () => [], querySelector() {},
+    getElementById(id: string) { if (!elements.has(id)) elements.set(id, createElement(id)); return elements.get(id)!; } };
+  class Observer { observe() {} }
+  const source = readFileSync('src/sidecar/web/app.js', 'utf8');
+  const vmApi = runInNewContext(`${source}\n({show})`, {
+    document, URL, URLSearchParams, location: { pathname: '/', search: '' },
+    clearTimeout, setTimeout, clearInterval, setInterval,
+    Option: class { value = ''; textContent = ''; constructor(t = '', v = '') { this.textContent = t; this.value = v; } },
+    MutationObserver: Observer, ResizeObserver: Observer,
+    matchMedia: () => ({}), requestAnimationFrame() {}, drawGraph() {},
+    getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.98 0.98 0.98)', getPropertyValue: () => 'white' }),
+    window: { addEventListener() {}, sidecar: { onWorkspaceChange() {}, getWorkspaceUris: () => new Promise(() => {}) } },
+    fetch: async (url: string, init: RequestInit = {}) => {
+      if (init.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        posted.push({ url, body });
+        return { ok: true, json: async () => ({ source: 'file', defaults: body }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  function textOf(node: any): string {
+    if (typeof node === 'string') return node;
+    if (!node || typeof node !== 'object') return '';
+    return [node.textContent || '', ...(node.children ?? []).map(textOf)].join('');
+  }
+  vmApi.show(2);
+  const form = elements.get('empty-extra')!.children[0];
+  assert.equal(form.tag, 'form');
+  // Add a 4th candidate profile, toggle Verifier role, set id & specialty, bind coordinator, and save
+  const addBtn = findNodes(form, n => n.tag === 'button' && textOf(n).trim() === '+ 添加候选 Agent')[0];
+  assert.ok(addBtn);
+  addBtn.onclick();
+  const idInput = findNodes(form, n => n.ariaLabel === 'pool-3-id')[0];
+  idInput.value = 'gemini-fe';
+  idInput.oninput();
+  const specInput = findNodes(form, n => n.ariaLabel === 'pool-3-specialty')[0];
+  specInput.value = '前端 UI / 交互';
+  specInput.oninput();
+  const cards = findNodes(form, n => typeof n.className === 'string' && n.className.split(' ').includes('pool-card'));
+  assert.equal(cards.length, 4);
+  const coordRoleBtn = findNodes(cards[3], n => n.tag === 'button' && textOf(n).trim() === 'Coordinator 主控')[0];
+  coordRoleBtn.onclick();
+  const coordSelect = findNodes(form, n => n.ariaLabel === 'coord-profile-select')[0];
+  coordSelect.value = 'gemini-fe';
+  coordSelect.onchange();
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].url, '/api/swarm/defaults');
+  assert.equal(posted[0].body.coordinator_profile_id, 'gemini-fe');
+  assert.equal(posted[0].body.agent_pool.length, 4);
+  assert.equal(posted[0].body.agent_pool[3].id, 'gemini-fe');
+  assert.equal(posted[0].body.agent_pool[3].specialty, '前端 UI / 交互');
+  assert.deepEqual(posted[0].body.agent_pool[3].roles, ['worker', 'coordinator']);
 });

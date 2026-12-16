@@ -4,22 +4,44 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { getMember, immediate, openBoardDb, requireActive, switchMember } from '../db/board.ts';
 import { isEffortLevel, type DriverMode, type DriverName, type EffortLevel } from '../drivers/types.ts';
+import { getEnabledAgentPool, readRoleDefaults } from './defaults.ts';
 import { dispatchCoordinator, initSwarm } from './runner.ts';
 
 const pluginRoot = fileURLToPath(new URL('../../', import.meta.url));
 
+function formatCandidatePoolPrompt() {
+  const { defaults } = readRoleDefaults();
+  const pool = getEnabledAgentPool(defaults);
+  if (!pool.length) return '';
+  const lines = pool.map(p => {
+    const label = p.label ? `${p.label} (` + p.id + ')' : p.id;
+    const model = p.model ?? 'CLI默认';
+    const effort = p.effort ?? '默认';
+    const roles = p.roles.join('/');
+    const spec = p.specialty ? ` · 擅长：${p.specialty}` : '';
+    return `- profile_id="${p.id}" [${label}] | ${p.driver} / ${model} / ${effort} | 角色: ${roles}${spec}`;
+  });
+  return [
+    '\n--- 可选 Agent 候选池（按需灵活选派，绝非固定人数） ---',
+    '以下是用户配置的可用候选 Agent；实际派发几名 Worker（1~N）与几名 Verifier（1~M）完全由你根据任务复杂度决定，按子任务领域特长通过 add_member(..., profile_id="...") 择优选配（同一 profile 可实例化多名成员，用不到的可一名都不派）：',
+    ...lines,
+  ].join('\n');
+}
+
 export function buildCoordinatorPrompt(repoRoot: string, swarmId: string, goal: string, instruction?: string) {
   const skill = readFileSync(join(pluginRoot, 'skills/xswarm/SKILL.md'), 'utf8');
   const gatekeeper = readFileSync(join(pluginRoot, 'rules/gatekeeper.md'), 'utf8');
+  const poolPrompt = formatCandidatePoolPrompt();
   return [
     '你是当前 X-Swarm 会话的 Coordinator（主控领队），已挂载全套 x_swarm 主控 MCP 工具。',
     `目标仓库绝对路径 repo_root: ${repoRoot}`,
     `当前 swarm_id: ${swarmId}`,
     `任务目标: ${goal}`,
     instruction ? `\n【本轮指令】\n${instruction}` : '\n请先调用 swarm_status 与 board_read 检查当前进度，并严格按主控工作流推进本轮任务。',
+    poolPrompt,
     '\n--- Gatekeeper 门禁规范 ---\n' + gatekeeper.trim(),
     '\n--- X-Swarm 主控工作流 ---\n' + skill.trim(),
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 export function resolveRosterPath(repoRoot: string, explicitPreset?: string): string | null {

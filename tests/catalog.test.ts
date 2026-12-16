@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import {
   clearCatalogCacheForTests, discoverCatalog, parseAgyModelsOutput, parseCodexConfigToml,
 } from '../src/drivers/catalog.ts';
-import { BUILTIN_DEFAULTS, resolveMemberAgent, roleDefaultsSchema } from '../src/orchestrator/defaults.ts';
+import { BUILTIN_DEFAULTS, resolveCoordinatorAgent, resolveMemberAgent, roleDefaultsSchema } from '../src/orchestrator/defaults.ts';
 
 test('parseCodexConfigToml reads only top-level model and model_reasoning_effort', () => {
   const toml = `
@@ -158,40 +158,103 @@ test('discoverCatalog reads isolated agy/claude/codex configs accurately without
 });
 
 test('driver-specific effort validation rejects unsupported cross-vendor combinations and accepts codex ultra/persistent', () => {
-  assert.deepEqual(BUILTIN_DEFAULTS, {
-    coordinator: { driver: 'agy', model: null, effort: null },
-    worker_pool: [
-      { driver: 'claude', model: null, effort: null },
-      { driver: 'codex', model: null, effort: null },
-    ],
-    verifier: { driver: 'codex', model: null, effort: null },
-  });
+  assert.deepEqual(BUILTIN_DEFAULTS.coordinator, { driver: 'agy', model: null, effort: null });
+  assert.equal(BUILTIN_DEFAULTS.coordinator_profile_id, 'agy-default');
+  assert.deepEqual(BUILTIN_DEFAULTS.worker_pool, [
+    { driver: 'claude', model: null, effort: null },
+    { driver: 'codex', model: null, effort: null },
+  ]);
+  assert.deepEqual(BUILTIN_DEFAULTS.verifier, { driver: 'codex', model: null, effort: null });
+  assert.equal(BUILTIN_DEFAULTS.agent_pool.length, 3);
 
-  // Valid codex ultra / persistent
-  assert.doesNotThrow(() => roleDefaultsSchema.parse({
+  // Valid codex ultra / persistent (legacy payload auto-synthesizes agent_pool and deduplicates matching specs)
+  const parsedLegacy = roleDefaultsSchema.parse({
     coordinator: { driver: 'agy', model: null, effort: 'none' },
     worker_pool: [
       { driver: 'claude', model: 'fable', effort: 'xhigh' },
       { driver: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' },
     ],
     verifier: { driver: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' },
-  }));
+  });
+  assert.equal(parsedLegacy.agent_pool.length, 4);
+  assert.equal(parsedLegacy.coordinator_profile_id, 'agy-default');
+
+  // Legacy identical worker + verifier merge cleanly into a single multi-role profile preserving worker order
+  const mergedLegacy = roleDefaultsSchema.parse({
+    coordinator: { driver: 'agy', model: 'gemini-4-neon-xhigh', effort: null },
+    worker_pool: [
+      { driver: 'claude', model: null, effort: null },
+      { driver: 'codex', model: null, effort: 'xhigh' },
+    ],
+    verifier: { driver: 'codex', model: null, effort: 'xhigh' },
+  });
+  assert.equal(mergedLegacy.agent_pool.length, 3);
+  const mergedCodex = mergedLegacy.agent_pool.find(p => p.driver === 'codex')!;
+  assert.deepEqual(mergedCodex.roles, ['worker', 'verifier']);
+
+  // New candidate agent_pool format with domain specialties & profile_id resolution
+  const poolDefaults = roleDefaultsSchema.parse({
+    coordinator_profile_id: 'opus-lead',
+    agent_pool: [
+      {
+        id: 'opus-lead', label: 'Opus 统筹', driver: 'claude', model: 'opus', effort: 'high',
+        roles: ['coordinator', 'worker'], specialty: '统筹规划、架构设计', enabled: true,
+      },
+      {
+        id: 'gemini-fe', label: 'Gemini 前端', driver: 'agy', model: 'gemini-4-neon-high', effort: null,
+        roles: ['worker'], specialty: '前端 UI、CSS 与交互设计', enabled: true,
+      },
+      {
+        id: 'gpt-be', label: 'GPT 后端', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh',
+        roles: ['worker', 'verifier'], specialty: '后端 API、算法与红队审查', enabled: true,
+      },
+      {
+        id: 'paused-agent', label: '停用测试', driver: 'claude', model: null, effort: null,
+        roles: ['worker'], specialty: '停用项', enabled: false,
+      },
+    ],
+  });
+  assert.deepEqual(poolDefaults.coordinator, { driver: 'claude', model: 'opus', effort: 'high' });
+  assert.deepEqual(resolveCoordinatorAgent(poolDefaults), { driver: 'claude', model: 'opus', effort: 'high' });
+  assert.deepEqual(resolveMemberAgent(poolDefaults, { role: 'worker', profile_id: 'gemini-fe' }), {
+    driver: 'agy', model: 'gemini-4-neon-high', effort: null,
+  });
+  assert.deepEqual(resolveMemberAgent(poolDefaults, { role: 'verifier', profile_id: 'gpt-be' }), {
+    driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh',
+  });
+  assert.throws(() => resolveMemberAgent(poolDefaults, { role: 'verifier', profile_id: 'gemini-fe' }), /not configured for role/);
+  assert.throws(() => resolveMemberAgent(poolDefaults, { role: 'worker', profile_id: 'paused-agent' }), /disabled/);
+  assert.throws(() => resolveMemberAgent(poolDefaults, { role: 'worker', profile_id: 'missing' }), /Unknown agent profile_id/);
+
+  // Reject duplicate IDs or all-disabled pool
+  assert.throws(() => roleDefaultsSchema.parse({
+    agent_pool: [
+      { id: 'dup', driver: 'agy', model: null, effort: null, roles: ['worker'], enabled: true },
+      { id: 'dup', driver: 'codex', model: null, effort: null, roles: ['worker'], enabled: true },
+    ],
+  }), /Duplicate agent profile id/);
+  assert.throws(() => roleDefaultsSchema.parse({
+    agent_pool: [{ id: 'off', driver: 'agy', model: null, effort: null, roles: ['worker'], enabled: false }],
+  }), /At least one agent profile must be enabled/);
 
   // Invalid: claude does not support 'none' or 'ultra'
   for (const bad of ['none', 'ultra', 'persistent']) {
     assert.throws(() => roleDefaultsSchema.parse({
-      ...BUILTIN_DEFAULTS,
+      coordinator: BUILTIN_DEFAULTS.coordinator,
+      verifier: BUILTIN_DEFAULTS.verifier,
       worker_pool: [{ driver: 'claude', model: null, effort: bad }],
     }), /claude does not support effort/);
   }
   // Invalid: codex does not support 'none'
   assert.throws(() => roleDefaultsSchema.parse({
-    ...BUILTIN_DEFAULTS,
+    coordinator: BUILTIN_DEFAULTS.coordinator,
+    worker_pool: BUILTIN_DEFAULTS.worker_pool,
     verifier: { driver: 'codex', model: null, effort: 'none' },
   }), /codex does not support effort/);
   // Invalid: agy does not support 'ultra'
   assert.throws(() => roleDefaultsSchema.parse({
-    ...BUILTIN_DEFAULTS,
+    worker_pool: BUILTIN_DEFAULTS.worker_pool,
+    verifier: BUILTIN_DEFAULTS.verifier,
     coordinator: { driver: 'agy', model: null, effort: 'ultra' },
   }), /agy does not support effort/);
 

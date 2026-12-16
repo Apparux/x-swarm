@@ -28,7 +28,8 @@ const ownLink = path => inspectLink(path).own;
 const fingerprint = data => hash('sha256', data);
 const marked = body => `${body}\n<!-- x-swarm-managed ${fingerprint(body)} -->\n`;
 const skill = 'skills/xswarm/SKILL.md';
-const sidecar = 'sidecars/xswarm_board/sidecar.json';
+const sidecar = 'sidecars/xswarm_panel/sidecar.json';
+const legacyFiles = ['sidecars/xswarm_board/sidecar.json'];
 const files = ['plugin.json', skill, 'rules/gatekeeper.md', 'hooks.json', 'mcp_config.json', 'assets/logo.svg', sidecar];
 
 function checkDirectories(paths) {
@@ -92,9 +93,10 @@ function install() {
     process.exitCode = 1;
     return;
   }
-  const dirs = ['skills/xswarm', 'skills', 'rules', 'assets', 'sidecars/xswarm_board', 'sidecars']
+  const dirs = ['skills/xswarm', 'skills', 'rules', 'assets', 'sidecars/xswarm_panel', 'sidecars/xswarm_board', 'sidecars']
     .map(name => join(plugin, name));
   const owned = [];
+  const legacyOwned = [];
   if (managed) {
     checkDirectories(dirs);
     for (const file of files) {
@@ -103,6 +105,18 @@ function install() {
       if (existing.isFile() && existing.nlink === 1 && fingerprint(readFileSync(path)) === managed[file]) owned.push(path);
       else if (!uninstall) throw new Error(`Refusing to overwrite modified plugin file: ${path}`);
       else console.warn(`Keeping modified plugin file: ${path}`);
+    }
+    for (const file of legacyFiles) {
+      const path = join(plugin, file), existing = stat(path);
+      if (!existing) continue;
+      if (existing.isFile() && existing.nlink === 1 && fingerprint(readFileSync(path)) === managed[file]) {
+        owned.push(path);
+        legacyOwned.push(path);
+      } else if (!uninstall) {
+        throw new Error(`Refusing to overwrite modified legacy plugin file: ${path}`);
+      } else {
+        console.warn(`Keeping modified legacy plugin file: ${path}`);
+      }
     }
   }
   if (managed && mode === 'symlink' && !uninstall) {
@@ -118,6 +132,10 @@ function install() {
     for (const path of owned) unlinkSync(path);
     unlinkSync(owner);
     for (const dir of [...dirs, plugin]) if (stat(dir) && !readdirSync(dir).length) rmdirSync(dir);
+  } else if (managed && legacyOwned.length) {
+    for (const path of legacyOwned) unlinkSync(path);
+    const legacyDir = join(plugin, 'sidecars/xswarm_board');
+    if (stat(legacyDir) && !readdirSync(legacyDir).length) rmdirSync(legacyDir);
   }
   // Clean up any legacy managed shortcut copy (Antigravity now exposes plugin skills directly as /xswarm).
   if (ownedShort) {
@@ -160,9 +178,11 @@ function install() {
       mkdirSync(dir);
       createdDirs.push(dir);
     };
+    const syncDirs = ['skills/xswarm', 'skills', 'rules', 'assets', 'sidecars/xswarm_panel', 'sidecars']
+      .map(name => join(plugin, name));
     try {
       ensureDir(plugin);
-      for (const dir of dirs) ensureDir(dir);
+      for (const dir of syncDirs) ensureDir(dir);
       for (const item of rendered) {
         const existed = Boolean(stat(item.path));
         writeFileSync(item.path, item.data);

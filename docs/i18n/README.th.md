@@ -327,7 +327,7 @@ x-swarm/
 ├── rules/gatekeeper.md          # กฎการตรวจสอบตามหลักการพื้นฐานและ gatekeeper
 ├── hooks/stop-audit-check.mjs   # เกตตรวจสอบ Stop-hook และความสมบูรณ์ของ worktree
 ├── presets/                     # พรีเซ็ต YAML ในตัว (default, default-ultra, full-roster)
-├── sidecars/xswarm_board/       # ไฟล์ manifest ของ Sidecar AUX_PANE
+├── sidecars/xswarm_panel/       # ไฟล์ manifest ของ Sidecar AUX_PANE
 ├── scripts/
 │   ├── install-plugin.mjs       # ตัวติดตั้งระดับ global และ workspace แบบ sync/symlink ที่ปลอดภัย
 │   └── smoke-test.ts            # การทดสอบ smoke test แบบ end-to-end 3 ผู้ให้บริการจริงผ่าน CLI

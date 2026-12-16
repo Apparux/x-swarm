@@ -326,7 +326,7 @@ x-swarm/
 ├── rules/gatekeeper.md          # 第一性原理稽核與門禁規則
 ├── hooks/stop-audit-check.mjs   # Stop Hook 雙階段稽核與收尾攔截器
 ├── presets/                     # 內建編隊預設 (default / default-ultra / full-roster)
-├── sidecars/xswarm_board/       # Sidecar AUX_PANE 清單
+├── sidecars/xswarm_panel/       # Sidecar AUX_PANE 清單
 ├── scripts/
 │   ├── install-plugin.mjs       # 全域／工作區安全安裝與解除安裝腳本
 │   └── smoke-test.ts            # 三方真實 CLI 線上端到端冒煙測試

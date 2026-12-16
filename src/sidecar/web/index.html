@@ -3,7 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'">
   <title>X-Swarm</title>
   <link rel="icon" href="data:,">
   <script src="/preload.js"></script>
@@ -66,7 +65,7 @@
           <p id="empty-desc" class="empty-body">请打开 Git 项目对话，或在当前仓库启动 <code>/xswarm</code>，建队后这里将自动更新。</p>
           <div class="empty-foot">
             <p id="empty-hint" class="empty-hint"><span class="live-dot" aria-hidden="true"></span><span>正在监听当前工作区</span></p>
-            <button id="empty-action" type="button" class="o2-btn empty-action">配置默认 Agent 策略</button>
+            <button id="empty-action" type="button" class="o2-btn empty-action">配置可选 Agent 候选池</button>
           </div>
         </div>
         <div id="empty-extra" class="empty-extra" hidden></div>
@@ -117,7 +116,7 @@
               <input id="member-search" class="o2-msin" type="search" placeholder="筛选成员、厂商或模型…" aria-label="筛选成员" autocomplete="off">
             </label>
             <button id="toggle-add-member" type="button" class="o2-btn" aria-expanded="false">+ 成员</button>
-            <button id="toggle-defaults" type="button" class="icon-btn" aria-expanded="false" title="全局默认角色 Agent 策略" aria-label="全局默认策略">
+            <button id="toggle-defaults" type="button" class="icon-btn" aria-expanded="false" title="可选 Agent 候选池配置" aria-label="可选 Agent 候选池">
               <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.5M8 12.3v1.5M2.2 8h1.5M12.3 8h1.5M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1"/></svg>
             </button>
           </div>
