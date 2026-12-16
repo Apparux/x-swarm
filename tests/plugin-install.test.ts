@@ -149,3 +149,100 @@ test('legacy managed shortcut is auto-cleaned while foreign short skill, extras 
     assert.throws(() => install('--scope', 'workspace', '--target', home), /real directory/);
   });
 });
+
+test('official agy plugin install works out of the box with ZERO node_modules (MCP, Sidecar, Stop Hook) and uninstalls cleanly', async () => {
+  const { cpSync } = await import('node:fs');
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const { initRepo } = await import('../scripts/smoke-test.ts');
+
+  const tmp = realpathSync(mkdtempSync('/tmp/x-swarm-zerodep-'));
+  const staging = join(tmp, 'repo');
+  const home = join(tmp, 'home');
+  const workRepo = join(tmp, 'work');
+  mkdirSync(staging, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(workRepo, { recursive: true });
+  try {
+    // Copy repository files excluding node_modules and .git to simulate clean `agy plugin install <url>`
+    for (const entry of ['plugin.json', 'mcp_config.json', 'hooks.json', 'package.json', 'assets', 'hooks', 'presets', 'rules', 'sidecars', 'skills', 'src']) {
+      cpSync(entry, join(staging, entry), { recursive: true });
+    }
+    const env = { ...process.env, HOME: home };
+    execFileSync('agy', ['plugin', 'install', staging], { env, encoding: 'utf8', stdio: 'pipe' });
+    const installed = join(home, '.gemini/config/plugins/x-swarm');
+    assert.ok(existsSync(join(installed, 'plugin.json')));
+    assert.ok(!existsSync(join(installed, 'node_modules')));
+    assert.deepEqual(JSON.parse(execFileSync('agy', ['plugin', 'validate', installed, '--strict', '--json'], { env, encoding: 'utf8' })).findings, []);
+
+    await initRepo(workRepo);
+
+    // 1. Verify MCP server (--coordinator) boots and executes swarm_init with ZERO node_modules
+    const mcpProc = spawn(process.execPath, [join(installed, 'src/mcp/server.ts'), '--coordinator'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const lines: string[] = [];
+    let buf = '';
+    mcpProc.stdout.setEncoding('utf8').on('data', chunk => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        lines.push(buf.slice(0, idx));
+        buf = buf.slice(idx + 1);
+      }
+    });
+    const waitReply = async (id: number) => {
+      for (let i = 0; i < 100; i++) {
+        const hit = lines.map(l => JSON.parse(l)).find(m => m.id === id);
+        if (hit) return hit;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      throw new Error(`Timed out waiting for MCP reply ${id}`);
+    };
+    mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } } }) + '\n');
+    const initReply = await waitReply(1);
+    assert.equal(initReply.result.serverInfo.name, 'x_swarm');
+    mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    const listReply = await waitReply(2);
+    assert.ok(listReply.result.tools.some((t: { name: string }) => t.name === 'swarm_init'));
+    mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'swarm_init', arguments: { repo_root: workRepo, goal: 'zero-dep-check', preset_path: 'presets/full-roster.yaml' } } }) + '\n');
+    const callReply = await waitReply(3);
+    assert.ok(!callReply.result.isError);
+    assert.equal(JSON.parse(callReply.result.content[0].text).status, 'ACTIVE');
+    mcpProc.stdin.end();
+    await once(mcpProc, 'exit');
+
+    // 2. Verify Sidecar server boots from sidecars/xswarm_board with ZERO node_modules
+    const sidecarProc = spawn(process.execPath, ['../../src/sidecar/server.ts', '--port', '0', '--repo-root', workRepo], {
+      cwd: join(installed, 'sidecars/xswarm_board'),
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      const [line] = await once(sidecarProc.stdout, 'data');
+      const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+/)![0];
+      assert.equal((await fetch(url + '/')).status, 200);
+      const snap = await (await fetch(url + '/api/swarm')).json();
+      assert.equal(snap.swarm.goal, 'zero-dep-check');
+      assert.equal((await fetch(url + '/api/swarm/defaults')).status, 200);
+      assert.equal((await fetch(url + '/api/swarm/diffs')).status, 200);
+    } finally {
+      sidecarProc.kill('SIGTERM');
+      await once(sidecarProc, 'exit');
+    }
+
+    // 3. Verify Stop Hook runs from plugin root cwd (matching hooks.json)
+    const hookOut = execFileSync(process.execPath, ['./hooks/stop-audit-check.mjs'], {
+      cwd: installed,
+      env,
+      input: JSON.stringify({ cwd: workRepo, terminationReason: 'NO_TOOL_CALL' }),
+      encoding: 'utf8',
+    });
+    assert.equal(JSON.parse(hookOut).decision, 'continue');
+
+    // 4. Verify official `agy plugin uninstall x-swarm` removes the plugin cleanly
+    execFileSync('agy', ['plugin', 'uninstall', 'x-swarm'], { env, encoding: 'utf8', stdio: 'pipe' });
+    assert.ok(!existsSync(installed));
+    assert.deepEqual(JSON.parse(execFileSync('agy', ['plugin', 'list', '--json'], { env, encoding: 'utf8' })), []);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

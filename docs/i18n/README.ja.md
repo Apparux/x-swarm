@@ -125,23 +125,45 @@ Antigravity の右サイドペイン（`AUX_PANE`）にネイティブ統合さ�
 
 ---
 
-## インストールとマウント
+## インストールとアンインストール
+
+### ワンラインインストール（推奨・依存関係ゼロで即利用可能）
+
+事前のリポジトリクローンや `npm install` は不要で、Antigravity 公式のプラグインコマンドから直接インストールできます：
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+インストール後に有効化を確認します：
+
+```bash
+agy plugin list
+```
+
+> X-Swarm は外部推移的依存関係を持たない最小限の純粋 ESM ランタイムヘルパー（`src/vendor/`、詳細は [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) を参照）を同梱しているため、`/xswarm`、Coordinator MCP サーバー、Stop フック、ネイティブ Sidecar ボードがインストール直後からそのまま動作します。
+
+### プラグインの更新
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### ローカルソースからのマウント（開発・カスタマイズ向け）
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### Antigravity プラグインとしてグローバルにマウント（推奨）
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-インストーラーは軽量なプラグインシェルを `~/.gemini/config/plugins/x-swarm` へ同期し、MCP サーバー・Sidecar サーバー・Stop Hook をこのリポジトリの絶対パスに紐付けたうえで、`agy plugin validate --strict` を自動実行します。
+`npm run typecheck` や `npm test` など開発用テストや静的型チェックを実行する場合のみ、開発依存関係をインストールしてください：
 
-その他のインストールオプション：
+```bash
+npm install
+```
+
+その他のローカルマウントオプション：
 
 ```bash
 # 特定のワークスペースのみにインストール
@@ -149,9 +171,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # シンボリックリンクモード（一部の agy バージョンではクロスルート symlink がスキップされるため、通常はデフォルトの sync モードを推奨）
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# クリーンアンインストール（ユーザーが手動変更したファイルは保護）
+### 完全アンインストール
+
+#### 1. プラグイン本体のアンインストール
+
+```bash
+# `agy plugin install` でインストールした場合：
+agy plugin uninstall x-swarm
+
+# `scripts/install-plugin.mjs` でローカルソースからマウントした場合：
 node scripts/install-plugin.mjs --uninstall
+# （ワークスペース単位でマウントした場合は `--scope workspace --target /path/to/your-repo` を追加）
+```
+
+> Antigravity デスクトップアプリの **Plugins / Customizations** パネルから **X-Swarm** を見つけて直接無効化またはアンインストールすることもできます。
+
+#### 2. （任意）ローカルのデフォルト設定とモデルキャッシュの削除
+
+```bash
+# 保存済みのグローバルロール設定（defaults.json）と agy モデル検出キャッシュを削除
+rm -rf ~/.gemini/config/x-swarm
+
+# 旧バージョンから残っている重複ショートカットスキルを削除（存在する場合）
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. （任意）プロジェクト側の Swarm 状態・Worktree・ブランチのクリーンアップ
+
+> ⚠️ **注意**：クリーンアップする前に、必要な Worker ブランチの変更がすべてターゲットブランチにマージ済みであることを確認してください。
+
+```bash
+cd /path/to/your-git-repo
+
+# 残存する x-swarm worktree を削除（存在する場合）
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# 残存する x-swarm/* ブランチを削除（macOS・Linux 両対応）
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# ローカルのボードデータベース・計画・ランタイムディレクトリを削除
+rm -rf .x-swarm
+```
+
+#### 4. 完全削除の確認
+
+```bash
+agy plugin list --json   # x-swarm が一覧に含まれていないことを確認
 ```
 
 ---
@@ -259,8 +331,9 @@ x-swarm/
 │   ├── drivers/                 # agy/claude/codex ドライバー、ローカル設定検出、ライブ活動パーサー
 │   ├── mcp/                     # メンバー／Coordinator 統合 stdio MCP サーバーとツール検証
 │   ├── orchestrator/            # ディスパッチオーケストレーター、Worktree 分離、デフォルト戦略、Coordinator CLI
-│   └── sidecar/                 # HTTP/SSE サーバー、読み取り専用スナップショット、Diff API、ビルド不要 Web UI
-├── tests/                       # Node ネイティブテストスイート（78 件のユニット・結合テスト）
+│   ├── sidecar/                 # HTTP/SSE サーバー、読み取り専用スナップショット、Diff API、ビルド不要 Web UI
+│   └── vendor/                  # ゼロインストール利用向けの最小同梱純粋 ESM ランタイム（zod / yaml）
+├── tests/                       # Node ネイティブテストスイート（79 件のユニット・結合テスト）
 └── docs/                        # マイルストーン仕様書と実装記録（M1–M3）
 ```
 
@@ -272,7 +345,7 @@ x-swarm/
 # TypeScript 静的型チェック
 npm run typecheck
 
-# 全オフラインテストスイートを実行（78 件：実 Git、SQLite WAL、MCP、HTTP/SSE を網羅）
+# 全オフラインテストスイートを実行（79 件：実 Git、SQLite WAL、MCP、ゼロ依存インストール、HTTP/SSE を網羅）
 npm test
 
 # Antigravity プラグイン構成の厳格バリデーション

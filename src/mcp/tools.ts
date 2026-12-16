@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../vendor/zod.mjs';
 import {
   appendEvent, BoardError, castVerdict, extractMentions, getMember, getSwarm, immediate, listMemberIds, readBoard,
   requireActive, reveal, switchMember, type ToolContext,

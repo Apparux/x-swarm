@@ -126,23 +126,45 @@ Antigravity'nin yardımcı yan bölmesine (`AUX_PANE`) yerleşik olarak entegre 
 
 ---
 
-## Kurulum
+## Kurulum ve Kaldırma
+
+### Tek Satırda Kurulum (Önerilen, Sıfır Çalışma Zamanı Bağımlılığı)
+
+Manuel klonlama veya `npm install` gerekmez — doğrudan resmi Antigravity eklenti komutuyla kurun:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+Kurulumu doğrulayın:
+
+```bash
+agy plugin list
+```
+
+> X-Swarm, geçişli bağımlılığı olmayan minimal, saf ESM çalışma zamanı yardımcılarını (`src/vendor/`, bkz. [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)) paket halinde içerir; bu sayede `/xswarm`, Koordinatör MCP sunucusu, Stop hook ve yerleşik Sidecar panosu kutudan çıktığı gibi hemen çalışır.
+
+### Eklentiyi Güncelleme
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### Yerel Kaynaktan Kurulum (Geliştirme İçin)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### Antigravity Eklentisi Olarak Bağlama (Genel, Önerilen)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-Bu komut eklenti kabuğunu `~/.gemini/config/plugins/x-swarm` dizinine eşitler, bu deponun MCP sunucusuna, Sidecar sunucusuna ve Stop hook'una mutlak yolları bağlar ve `agy plugin validate --strict` komutunu otomatik olarak çalıştırır.
+Geliştirme bağımlılıklarını yalnızca `npm run typecheck` veya `npm test` çalıştırırken kurun:
 
-Diğer kurulum seçenekleri:
+```bash
+npm install
+```
+
+Diğer yerel bağlama seçenekleri:
 
 ```bash
 # Çalışma alanı kapsamlı kurulum
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # Sembolik bağlantı modu (not: bazı agy sürümleri kökler arası symlink'leri atlayabilir; varsayılan sync modunu tercih edin)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# Temiz kaldırma (kullanıcı tarafından değiştirilen dosyaları korur)
+### Eksiksiz Kaldırma
+
+#### 1. Eklentiyi Kaldırma
+
+```bash
+# `agy plugin install` ile kurulduysa:
+agy plugin uninstall x-swarm
+
+# `scripts/install-plugin.mjs` ile yerel kaynaktan bağlandıysa:
 node scripts/install-plugin.mjs --uninstall
+# (Çalışma alanı bağlamaları için `--scope workspace --target /path/to/your-repo` ekleyin)
+```
+
+> Ayrıca **X-Swarm** eklentisini doğrudan Antigravity masaüstü uygulamasındaki **Plugins / Customizations** panelinden devre dışı bırakabilir veya kaldırabilirsiniz.
+
+#### 2. (İsteğe Bağlı) Kalıcı Yerel Varsayılanları ve Model Önbelleğini Kaldırma
+
+```bash
+# Kaydedilmiş genel rol varsayılanlarını (defaults.json) ve agy model keşif önbelleğini kaldır
+rm -rf ~/.gemini/config/x-swarm
+
+# Eski sürümlerden kalmış eski yinelenen kısayol becerisini (skill) kaldır
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (İsteğe Bağlı) Proje Düzeyindeki Sürü Durumunu, Worktree'leri ve Dalları Temizleme
+
+> ⚠️ **Uyarı**: temizliğe başlamadan önce istediğiniz tüm çalışan dalı değişikliklerinin birleştirildiğinden (merge) emin olun.
+
+```bash
+cd /path/to/your-git-repo
+
+# Kalan x-swarm worktree'lerini kaldır
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# Kalan x-swarm/* dallarını sil (hem macOS hem de Linux üzerinde çalışır)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# Yerel pano veritabanını, planı ve çalışma zamanı dizinini kaldır
+rm -rf .x-swarm
+```
+
+#### 4. Temiz Kaldırmayı Doğrulama
+
+```bash
+agy plugin list --json   # x-swarm'ın artık listede olmadığını doğrulayın
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # agy, claude, codex sürücüleri, katalog keşfi ve canlı etkinlik ayrıştırıcısı
 │   ├── mcp/                     # Birleşik üye + koordinatör stdio MCP sunucusu ve araç şemaları
 │   ├── orchestrator/            # Çalıştırıcı, worktree izolasyonu, rol varsayılanları, ön ayar yükleyici, koordinatör CLI
-│   └── sidecar/                 # HTTP/SSE sunucusu, salt-okunur anlık görüntüler, diff API ve derlemesiz web UI
-├── tests/                       # Node yerleşik test paketi (78 birim ve entegrasyon testi)
+│   ├── sidecar/                 # HTTP/SSE sunucusu, salt-okunur anlık görüntüler, diff API ve derlemesiz web UI
+│   └── vendor/                  # Bağımlılık kurulumu gerektirmeyen kullanım için minimal paketlenmiş saf ESM çalışma zamanı (zod / yaml)
+├── tests/                       # Node yerleşik test paketi (79 birim ve entegrasyon testi)
 └── docs/                        # Kilometre taşı spesifikasyonları ve uygulama notları (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # TypeScript ile tür denetimi
 npm run typecheck
 
-# Tam çevrimdışı birim ve entegrasyon test paketini çalıştır (78 test: gerçek Git + SQLite WAL + MCP + HTTP/SSE)
+# Tam çevrimdışı birim ve entegrasyon test paketini çalıştır (79 test: gerçek Git + SQLite WAL + MCP + bağımlılıksız kurulum + HTTP/SSE)
 npm test
 
 # Antigravity eklenti bildirimini katı biçimde doğrula

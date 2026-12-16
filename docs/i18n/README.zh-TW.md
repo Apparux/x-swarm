@@ -125,23 +125,45 @@
 
 ---
 
-## 安裝與掛載
+## 安裝與解除安裝
+
+### 一鍵安裝（推薦，零依賴開箱即用）
+
+無需預先複製儲存庫或執行 `npm install`，直接透過 Antigravity 官方外掛命令安裝即可：
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+安裝完成後驗證是否生效：
+
+```bash
+agy plugin list
+```
+
+> X-Swarm 內建精簡無外部傳遞依賴的純 ESM 執行時期（`src/vendor/`，詳見 [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)），安裝後即可直接在 Antigravity 中使用 `/xswarm`、Coordinator MCP Server、Stop Hook 與原生側邊欄看板。
+
+### 更新外掛
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### 從原始碼本機掛載（開發／二次修改）
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### 全域掛載為 Antigravity 外掛程式（推薦）
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-安裝器會將輕量外掛外殼同步至 `~/.gemini/config/plugins/x-swarm`，把 MCP Server、Sidecar 服務與 Stop Hook 指向本儲存庫原始碼的絕對路徑，並自動執行 `agy plugin validate --strict` 驗證。
+如需開發測試或靜態型別檢查（`npm run typecheck` / `npm test`），再依需求安裝開發依賴：
 
-其他掛載方式：
+```bash
+npm install
+```
+
+其他本機掛載選項：
 
 ```bash
 # 僅掛載至指定工作區
@@ -149,9 +171,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # 符號連結模式（部分 agy 版本可能會略過跨根目錄符號連結，建議使用預設 sync 模式）
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# 乾淨解除安裝（自動保留使用者手動修改過的檔案）
+### 完整解除安裝
+
+#### 1. 解除安裝外掛本體
+
+```bash
+# 透過 `agy plugin install` 安裝的：
+agy plugin uninstall x-swarm
+
+# 透過 `scripts/install-plugin.mjs` 本機掛載的：
 node scripts/install-plugin.mjs --uninstall
+# （工作區掛載請加上：--scope workspace --target /path/to/your-repo）
+```
+
+> 也可以在 Antigravity 桌面端的 **Plugins / Customizations** 面板中找到 **X-Swarm** 直接停用或解除安裝。
+
+#### 2. （選用）徹底清理本機策略設定與快取
+
+```bash
+# 刪除右側欄儲存的全域預設角色策略（defaults.json）與 agy 模型偵測快取
+rm -rf ~/.gemini/config/x-swarm
+
+# 清理早期版本可能遺留的重複短入口（如存在）
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. （選用）清理業務儲存庫中的歷史看板、Worktree 與分支
+
+> ⚠️ **注意**：清理前請確認所有需要的 Worker 分支變動已合併至目標分支。
+
+```bash
+cd /path/to/your-git-repo
+
+# 移除殘留的 x-swarm worktree（如有）
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# 刪除殘留的 x-swarm/* 臨時分支（相容 macOS 與 Linux）
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# 刪除儲存庫內的訊息板資料庫、計畫與執行時期目錄
+rm -rf .x-swarm
+```
+
+#### 4. 驗證已徹底解除安裝
+
+```bash
+agy plugin list --json   # 確認輸出中已不再包含 x-swarm
 ```
 
 ---
@@ -259,8 +331,9 @@ x-swarm/
 │   ├── drivers/                 # agy/claude/codex 驅動、本機能力偵測與即時活動流解析
 │   ├── mcp/                     # 成員／主控統一 stdio MCP Server 與工具驗證
 │   ├── orchestrator/            # 派工編排器、Worktree 隔離、預設策略、預設載入與主控 CLI
-│   └── sidecar/                 # HTTP/SSE 服務、唯讀快照、Diff 介面與零建置前端看板
-├── tests/                       # Node 原生測試套件（78 項單元與整合測試）
+│   ├── sidecar/                 # HTTP/SSE 服務、唯讀快照、Diff 介面與零建置前端看板
+│   └── vendor/                  # 內建精簡純 ESM 執行時期（zod / yaml），支援零 npm install 開箱即用
+├── tests/                       # Node 原生測試套件（79 項單元與整合測試）
 └── docs/                        # 里程碑規格與實作紀錄（M1–M3）
 ```
 
@@ -272,7 +345,7 @@ x-swarm/
 # TypeScript 靜態型別檢查
 npm run typecheck
 
-# 執行全量離線測試套件（78 項，涵蓋真實 Git、SQLite WAL、MCP 與 HTTP/SSE）
+# 執行全量離線測試套件（79 項，涵蓋真實 Git、SQLite WAL、MCP、零依賴安裝與 HTTP/SSE）
 npm test
 
 # 嚴格驗證 Antigravity 外掛結構

@@ -8,13 +8,11 @@
     "coordinate": "node src/orchestrator/coordinator.ts",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {
+  "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
+    "@types/node": "^25.5.2",
+    "typescript": "~6.0.2",
     "yaml": "^2.9.0",
     "zod": "^4.4.3"
-  },
-  "devDependencies": {
-    "@types/node": "^25.5.2",
-    "typescript": "~6.0.2"
   }
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { z } from 'zod';
+import { parse as parseYaml } from '../vendor/yaml.mjs';
+import { z } from '../vendor/zod.mjs';
 import { DRIVER_CLI_EFFORTS, EFFORT_LEVELS, isEffortSupportedByDriver, type DriverName, type EffortLevel } from '../drivers/types.ts';
 
 export const memberIdPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -41,8 +41,6 @@ const preset = z.object({
     .refine(ms => ms.length === new Set(ms.map(m => m.member_id)).size, 'Duplicate member_id'),
 });
 
-let parseYaml: ((src: string) => unknown) | null = null;
 export function loadPreset(path: string | URL = new URL('../../presets/default.yaml', import.meta.url)) {
-  parseYaml ??= (createRequire(import.meta.url)('yaml') as { parse: (src: string) => unknown }).parse;
   return preset.parse(parseYaml(readFileSync(path, 'utf8')));
 }

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { runInNewContext } from 'node:vm';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { ZodError } from 'zod';
+import { ZodError } from '../src/vendor/zod.mjs';
 import { initRepo } from '../scripts/smoke-test.ts';
 import { appendEvent, castVerdict, getMember, openBoardDb, reveal, SwarmHaltedError } from '../src/db/board.ts';
 import { initSwarm } from '../src/orchestrator/runner.ts';

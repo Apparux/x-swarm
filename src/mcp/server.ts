@@ -2,10 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { z } from 'zod';
+import { z } from '../vendor/zod.mjs';
+import { startStdioMcpServer } from './stdio.ts';
 import { addMember, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
 import { X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
@@ -22,7 +20,6 @@ function bindMember() {
 }
 
 const member = process.argv.slice(2).includes('--coordinator') ? null : bindMember();
-const server = new Server({ name: 'x_swarm', version: '1.0.0' }, { capabilities: { tools: {} } });
 const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo_root/.x-swarm/board.db 已有 ACTIVE Swarm 时调用；严禁普通对话自行 swarm_init 或拉起外部 CLI 消耗配额。';
 const text = z.string().trim().min(1);
 const location = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required'), swarm_id: text.optional() });
@@ -81,14 +78,14 @@ const all = { ...schemas, ...control,
 };
 const names = member ? X_SWARM_TOOLS : Object.keys(all) as (keyof typeof all)[];
 let cachedTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> | null = null;
-server.setRequestHandler(ListToolsRequestSchema, () => {
+const listTools = () => {
   cachedTools ??= names.map(name => {
     const input = member ? all[name] : all[name].extend(location.shape);
     return { name, description: (member ? '' : guard) + descriptions[name],
       inputSchema: { ...z.toJSONSchema(input, { target: 'draft-7', io: 'input' }), type: 'object' as const } };
   });
   return { tools: cachedTools };
-});
+};
 
 function requireApproval({ db, swarmId }: ToolContext, stage: string, after = 0) {
   const row = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
@@ -261,17 +258,21 @@ async function coordinate(name: string, args: unknown) {
   } finally { db.close(); }
 }
 
-server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-  try {
-    const args = params.arguments ?? {};
-    const result = member ? await callTool(member, params.name, args) : await coordinate(params.name, args);
-    return { content: [{ type: 'text', text: JSON.stringify(result) }] };
-  } catch (error) {
-    const code = error instanceof BoardError ? error.code : error instanceof z.ZodError ? 'INVALID_ARGUMENT' : 'TOOL_ERROR';
-    const details = error instanceof BoardError ? error.details : {};
-    const message = error instanceof Error ? error.message : String(error);
-    return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: message, code, details }) }] };
-  }
+startStdioMcpServer({
+  name: 'x_swarm',
+  version: '1.0.0',
+  listTools,
+  async callTool({ params }) {
+    try {
+      const args = params.arguments ?? {};
+      const result = member ? await callTool(member, params.name, args) : await coordinate(params.name, args);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error) {
+      const code = error instanceof BoardError ? error.code : error instanceof z.ZodError ? 'INVALID_ARGUMENT' : 'TOOL_ERROR';
+      const details = error instanceof BoardError ? error.details : {};
+      const message = error instanceof Error ? error.message : String(error);
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: message, code, details }) }] };
+    }
+  },
+  onClose: () => member?.db.close(),
 });
-server.onclose = () => member?.db.close();
-await server.connect(new StdioServerTransport());

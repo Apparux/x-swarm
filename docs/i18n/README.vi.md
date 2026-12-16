@@ -126,23 +126,45 @@ Mọi vai trò—**Coordinator**, **Workers**, và **Verifiers**—đều có th
 
 ---
 
-## Cài đặt
+## Cài đặt & Gỡ cài đặt
+
+### Cài đặt một dòng (Khuyên dùng, Không phụ thuộc lúc chạy)
+
+Không cần clone thủ công hay `npm install`—cài đặt trực tiếp qua lệnh plugin Antigravity chính thức:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+Xác minh cài đặt:
+
+```bash
+agy plugin list
+```
+
+> X-Swarm đóng gói sẵn các trình hỗ trợ runtime pure ESM tối giản, không phụ thuộc bắc cầu (`src/vendor/`, xem [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)), nên `/xswarm`, máy chủ Coordinator MCP, Stop hook và bảng Sidecar gốc hoạt động ngay lập tức.
+
+### Cập nhật Plugin
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### Cài đặt từ mã nguồn cục bộ (Dành cho phát triển)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### Gắn làm Antigravity Plugin (Toàn cục, Khuyên dùng)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-Lệnh này đồng bộ vỏ plugin vào `~/.gemini/config/plugins/x-swarm`, liên kết đường dẫn tuyệt đối tới máy chủ MCP, máy chủ Sidecar và Stop hook của kho lưu trữ này, đồng thời tự động chạy `agy plugin validate --strict`.
+Chỉ cài đặt các dev dependency khi chạy `npm run typecheck` hoặc `npm test`:
 
-Các tùy chọn cài đặt khác:
+```bash
+npm install
+```
+
+Các tùy chọn gắn cục bộ khác:
 
 ```bash
 # Cài đặt theo phạm vi workspace
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # Chế độ symlink (lưu ý: một số phiên bản agy có thể bỏ qua symlink xuyên root; nên dùng chế độ sync mặc định)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# Gỡ cài đặt sạch (giữ lại các tệp do người dùng chỉnh sửa)
+### Gỡ cài đặt hoàn toàn
+
+#### 1. Gỡ cài đặt Plugin
+
+```bash
+# Nếu cài đặt qua `agy plugin install`:
+agy plugin uninstall x-swarm
+
+# Nếu gắn từ mã nguồn cục bộ qua `scripts/install-plugin.mjs`:
 node scripts/install-plugin.mjs --uninstall
+# (Thêm `--scope workspace --target /path/to/your-repo` đối với bản gắn theo workspace)
+```
+
+> Bạn cũng có thể tắt hoặc gỡ cài đặt **X-Swarm** trực tiếp từ bảng **Plugins / Customizations** trong ứng dụng Antigravity trên máy tính.
+
+#### 2. (Tùy chọn) Xóa cấu hình mặc định cục bộ & bộ nhớ đệm mô hình
+
+```bash
+# Xóa mặc định vai trò toàn cục đã lưu (defaults.json) và bộ nhớ đệm phát hiện mô hình agy
+rm -rf ~/.gemini/config/x-swarm
+
+# Xóa skill lối tắt trùng lặp cũ nếu còn sót lại từ các phiên bản trước
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (Tùy chọn) Dọn dẹp trạng thái Swarm, Worktree & Nhánh cấp dự án
+
+> ⚠️ **Cảnh báo**: Hãy đảm bảo mọi thay đổi trên nhánh worker mong muốn đã được gộp (merge) trước khi dọn dẹp.
+
+```bash
+cd /path/to/your-git-repo
+
+# Xóa mọi worktree x-swarm còn sót lại
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# Xóa các nhánh x-swarm/* còn sót lại (tương thích cả macOS và Linux)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# Xóa cơ sở dữ liệu bảng cục bộ, kế hoạch và thư mục runtime
+rm -rf .x-swarm
+```
+
+#### 4. Xác minh đã gỡ bỏ sạch sẽ
+
+```bash
+agy plugin list --json   # Xác nhận x-swarm không còn trong danh sách
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # Driver agy, claude, codex, phát hiện danh mục & phân tích hoạt động trực tiếp
 │   ├── mcp/                     # Máy chủ stdio MCP hợp nhất cho member + coordinator & lược đồ công cụ
 │   ├── orchestrator/            # Runner, cô lập worktree, mặc định vai trò, trình nạp preset, CLI coordinator
-│   └── sidecar/                 # Máy chủ HTTP/SSE, ảnh chụp nhanh chỉ đọc, API diff & web UI không cần build
-├── tests/                       # Bộ kiểm thử gốc của Node (78 kiểm thử đơn vị & tích hợp)
+│   ├── sidecar/                 # Máy chủ HTTP/SSE, ảnh chụp nhanh chỉ đọc, API diff & web UI không cần build
+│   └── vendor/                  # Runtime pure ESM tối giản đóng gói sẵn (zod / yaml) để sử dụng không cần cài đặt
+├── tests/                       # Bộ kiểm thử gốc của Node (79 kiểm thử đơn vị & tích hợp)
 └── docs/                        # Đặc tả cột mốc & ghi chú triển khai (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # Kiểm tra kiểu với TypeScript
 npm run typecheck
 
-# Chạy toàn bộ bộ kiểm thử đơn vị & tích hợp ngoại tuyến (78 bài kiểm thử, Git thật + SQLite WAL + MCP + HTTP/SSE)
+# Chạy toàn bộ bộ kiểm thử đơn vị & tích hợp ngoại tuyến (79 bài kiểm thử, Git thật + SQLite WAL + MCP + cài đặt không phụ thuộc + HTTP/SSE)
 npm test
 
 # Xác thực nghiêm ngặt tệp kê khai plugin Antigravity

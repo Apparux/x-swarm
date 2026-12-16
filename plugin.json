@@ -4,5 +4,15 @@
   "version": "0.4.0",
   "logo": "assets/logo.svg",
   "description": "Cross-vendor multi-agent swarm orchestration plugin with blind design, adversarial audit, and stop-hook gatekeeping.",
-  "author": { "name": "x-swarm" }
+  "author": {
+    "name": "Apparux",
+    "url": "https://github.com/Apparux"
+  },
+  "homepage": "https://github.com/Apparux/x-swarm",
+  "repository": "https://github.com/Apparux/x-swarm",
+  "suggestedPrompts": [
+    "/xswarm 对当前需求做双线盲思设计、红队预审后在独立 Worktree 并行实现并回归验收",
+    "/xswarm 使用全角色编队 presets/full-roster.yaml 拆分多模块并行开发并由 V1+V2 双重审查",
+    "/xswarm 检查当前活跃 Swarm 状态、消息板裁决与各 Worktree Diff 进度"
+  ]
 }

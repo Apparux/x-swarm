@@ -126,23 +126,45 @@
 
 ---
 
-## การติดตั้ง
+## การติดตั้งและการถอนการติดตั้ง
+
+### การติดตั้งแบบบรรทัดเดียว (แนะนำ, ไม่ต้องพึ่งพาไลบรารีรันไทม์ภายนอก)
+
+ไม่จำเป็นต้องโคลนด้วยตนเองหรือรัน `npm install`—ติดตั้งโดยตรงผ่านคำสั่งปลั๊กอินอย่างเป็นทางการของ Antigravity:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+ตรวจสอบการติดตั้ง:
+
+```bash
+agy plugin list
+```
+
+> X-Swarm มาพร้อมตัวช่วยรันไทม์ pure ESM ขนาดเล็กแบบไม่มีการพึ่งพาแบบลูกโซ่ (`src/vendor/`, ดู [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)) ดังนั้น `/xswarm`, เซิร์ฟเวอร์ MCP ของ Coordinator, Stop hook และบอร์ด Sidecar แบบเนทีฟจึงพร้อมใช้งานทันที
+
+### อัปเดตปลั๊กอิน
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### ติดตั้งจากซอร์สโค้ดในเครื่อง (สำหรับการพัฒนา)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### ติดตั้งเป็นปลั๊กอิน Antigravity (ระดับ Global แนะนำ)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-คำสั่งนี้จะซิงก์โครงสร้างปลั๊กอินไปยัง `~/.gemini/config/plugins/x-swarm` ผูกพาธสัมบูรณ์ไปยังเซิร์ฟเวอร์ MCP, เซิร์ฟเวอร์ Sidecar และ Stop hook ของรีโพซิทอรีนี้ และรัน `agy plugin validate --strict` โดยอัตโนมัติ
+ติดตั้ง dev dependencies เฉพาะเมื่อต้องการรัน `npm run typecheck` หรือ `npm test`:
 
-ตัวเลือกการติดตั้งอื่น ๆ:
+```bash
+npm install
+```
+
+ตัวเลือกการ mount ในเครื่องอื่น ๆ:
 
 ```bash
 # การติดตั้งเฉพาะขอบเขต Workspace
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # โหมด Symlink (หมายเหตุ: agy บางเวอร์ชันอาจข้าม symlink ข้าม root แนะนำให้ใช้โหมด sync ค่าเริ่มต้น)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# ถอนการติดตั้งอย่างสะอาด (คงไฟล์ที่ผู้ใช้แก้ไขไว้)
+### การถอนการติดตั้งอย่างสมบูรณ์
+
+#### 1. ถอนการติดตั้งปลั๊กอิน
+
+```bash
+# หากติดตั้งผ่าน `agy plugin install`:
+agy plugin uninstall x-swarm
+
+# หาก mount จากซอร์สโค้ดในเครื่องผ่าน `scripts/install-plugin.mjs`:
 node scripts/install-plugin.mjs --uninstall
+# (เพิ่ม `--scope workspace --target /path/to/your-repo` สำหรับการ mount แบบ workspace)
+```
+
+> คุณยังสามารถปิดการใช้งานหรือถอนการติดตั้ง **X-Swarm** ได้โดยตรงจากแผง **Plugins / Customizations** ในแอปเดสก์ท็อป Antigravity
+
+#### 2. (ตัวเลือกเพิ่มเติม) ลบค่าเริ่มต้นในเครื่องและแคชโมเดลที่บันทึกไว้
+
+```bash
+# ลบค่าเริ่มต้นบทบาทส่วนกลางที่บันทึกไว้ (defaults.json) และแคชการค้นหาโมเดล agy
+rm -rf ~/.gemini/config/x-swarm
+
+# ลบสกิลทางลัดซ้ำซ้อนแบบเก่าหากยังหลงเหลือจากเวอร์ชันก่อนหน้า
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (ตัวเลือกเพิ่มเติม) ล้างสถานะ Swarm ระดับโปรเจกต์, Worktrees และ Branches
+
+> ⚠️ **คำเตือน**: ตรวจสอบให้แน่ใจว่าได้ผสานการเปลี่ยนแปลงของ worker branch ที่ต้องการทั้งหมดเรียบร้อยแล้วก่อนดำเนินการล้างข้อมูล
+
+```bash
+cd /path/to/your-git-repo
+
+# ลบ worktrees ของ x-swarm ที่หลงเหลืออยู่
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# ลบ branches ของ x-swarm/* ที่หลงเหลืออยู่ (ใช้งานได้ทั้งบน macOS และ Linux)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# ลบฐานข้อมูลบอร์ดในเครื่อง แผนงาน และไดเรกทอรีรันไทม์
+rm -rf .x-swarm
+```
+
+#### 4. ตรวจสอบการลบอย่างสะอาด
+
+```bash
+agy plugin list --json   # ยืนยันว่าไม่มี x-swarm อยู่ในรายการแล้ว
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # ไดรเวอร์ agy, claude, codex, การค้นหาแค็ตตาล็อก และตัวแยกวิเคราะห์กิจกรรมสด
 │   ├── mcp/                     # เซิร์ฟเวอร์ stdio MCP แบบรวมสำหรับสมาชิก + coordinator และสคีมาเครื่องมือ
 │   ├── orchestrator/            # ตัวรัน, การแยก worktree, ค่าเริ่มต้นบทบาท, ตัวโหลดพรีเซ็ต, CLI ของ coordinator
-│   └── sidecar/                 # เซิร์ฟเวอร์ HTTP/SSE, สแนปช็อตแบบอ่านอย่างเดียว, API ของ diff และเว็บ UI แบบ zero-build
-├── tests/                       # ชุดทดสอบเนทีฟของ Node (การทดสอบ unit และ integration 78 รายการ)
+│   ├── sidecar/                 # เซิร์ฟเวอร์ HTTP/SSE, สแนปช็อตแบบอ่านอย่างเดียว, API ของ diff และเว็บ UI แบบ zero-build
+│   └── vendor/                  # รันไทม์ pure ESM ขนาดเล็กที่บันเดิลมาในตัว (zod / yaml) สำหรับการใช้งานแบบไม่ต้องติดตั้ง dependency
+├── tests/                       # ชุดทดสอบเนทีฟของ Node (การทดสอบ unit และ integration 79 รายการ)
 └── docs/                        # ข้อมูลจำเพาะตามไมล์สโตนและบันทึกการพัฒนา (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # ตรวจสอบชนิดข้อมูลด้วย TypeScript
 npm run typecheck
 
-# รันชุดทดสอบ unit และ integration แบบออฟไลน์ทั้งหมด (78 การทดสอบ, Git จริง + SQLite WAL + MCP + HTTP/SSE)
+# รันชุดทดสอบ unit และ integration แบบออฟไลน์ทั้งหมด (79 การทดสอบ, Git จริง + SQLite WAL + MCP + การติดตั้งแบบ zero-dep + HTTP/SSE)
 npm test
 
 # ตรวจสอบความถูกต้องของ manifest ปลั๊กอิน Antigravity อย่างเข้มงวด

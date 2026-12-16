@@ -126,23 +126,45 @@ Integrado de forma nativa en el panel lateral auxiliar de Antigravity (`AUX_PANE
 
 ---
 
-## Instalación
+## Instalación y desinstalación
+
+### Instalación en una línea (Recomendada, sin dependencias en tiempo de ejecución)
+
+No requiere clonar manualmente ni ejecutar `npm install`: instala directamente mediante el comando oficial de plugins de Antigravity:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+Verifica la instalación:
+
+```bash
+agy plugin list
+```
+
+> X-Swarm incluye helpers mínimos en ESM puro sin dependencias transitivas (`src/vendor/`, consulta [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)), por lo que `/xswarm`, el servidor MCP del Coordinator, el Stop hook y el tablero Sidecar nativo funcionan de inmediato sin configuración adicional.
+
+### Actualizar el plugin
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### Instalación desde código fuente local (Para desarrollo)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### Montar como plugin de Antigravity (Global, recomendado)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-Esto sincroniza el envoltorio del plugin en `~/.gemini/config/plugins/x-swarm`, vincula rutas absolutas al servidor MCP de este repositorio, al servidor Sidecar y al Stop hook, y ejecuta automáticamente `agy plugin validate --strict`.
+Instala las dependencias de desarrollo únicamente cuando vayas a ejecutar `npm run typecheck` o `npm test`:
 
-Otras opciones de instalación:
+```bash
+npm install
+```
+
+Otras opciones de montaje local:
 
 ```bash
 # Instalación con ámbito de espacio de trabajo
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # Modo symlink (nota: algunas versiones de agy pueden omitir enlaces simbólicos entre raíces; prefiere el modo sync por defecto)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# Desinstalación limpia (conserva los archivos modificados por el usuario)
+### Desinstalación completa
+
+#### 1. Desinstalar el plugin
+
+```bash
+# Si se instaló mediante `agy plugin install`:
+agy plugin uninstall x-swarm
+
+# Si se montó desde código fuente local mediante `scripts/install-plugin.mjs`:
 node scripts/install-plugin.mjs --uninstall
+# (Añade `--scope workspace --target /path/to/your-repo` para montajes por espacio de trabajo)
+```
+
+> También puedes desactivar o desinstalar **X-Swarm** directamente desde el panel **Plugins / Customizations** en la aplicación de escritorio de Antigravity.
+
+#### 2. (Opcional) Eliminar valores predeterminados locales persistentes y caché de modelos
+
+```bash
+# Eliminar valores predeterminados globales de roles (defaults.json) y la caché de descubrimiento de modelos de agy
+rm -rf ~/.gemini/config/x-swarm
+
+# Eliminar la skill duplicada heredada si quedó de versiones anteriores
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (Opcional) Limpiar el estado del enjambre, worktrees y ramas a nivel de proyecto
+
+> ⚠️ **Advertencia**: Asegúrate de que todos los cambios deseados de las ramas de los workers estén fusionados antes de limpiar.
+
+```bash
+cd /path/to/your-git-repo
+
+# Eliminar cualquier worktree restante de x-swarm
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# Eliminar ramas restantes x-swarm/* (funciona tanto en macOS como en Linux)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# Eliminar la base de datos local del tablero, el plan y el directorio de ejecución
+rm -rf .x-swarm
+```
+
+#### 4. Verificar la eliminación limpia
+
+```bash
+agy plugin list --json   # Confirmar que x-swarm ya no aparece en la lista
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # Drivers agy, claude, codex, descubrimiento de catálogo y parser de actividad en vivo
 │   ├── mcp/                     # Servidor MCP stdio unificado de miembros + coordinator y esquemas de herramientas
 │   ├── orchestrator/            # Runner, aislamiento de worktrees, valores por defecto de roles, cargador de presets, CLI del coordinator
-│   └── sidecar/                 # Servidor HTTP/SSE, instantáneas de solo lectura, API de diffs y UI web sin compilación
-├── tests/                       # Suite de pruebas nativa de Node (78 pruebas unitarias y de integración)
+│   ├── sidecar/                 # Servidor HTTP/SSE, instantáneas de solo lectura, API de diffs y UI web sin compilación
+│   └── vendor/                  # Runtime mínimo integrado en ESM puro (zod / yaml) para uso sin instalación previa
+├── tests/                       # Suite de pruebas nativa de Node (79 pruebas unitarias y de integración)
 └── docs/                        # Especificaciones de hitos y notas de implementación (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # Comprobación de tipos con TypeScript
 npm run typecheck
 
-# Ejecutar la suite completa de pruebas unitarias y de integración offline (78 pruebas, Git real + SQLite WAL + MCP + HTTP/SSE)
+# Ejecutar la suite completa de pruebas unitarias y de integración offline (79 pruebas, Git real + SQLite WAL + MCP + instalación sin dependencias + HTTP/SSE)
 npm test
 
 # Validar estrictamente el manifiesto del plugin de Antigravity

@@ -44,7 +44,7 @@ type Backend = {
   catalog: typeof import('../drivers/catalog.ts');
   defaults: typeof import('../orchestrator/defaults.ts');
   board: typeof import('../db/board.ts');
-  zod: typeof import('zod');
+  zod: typeof import('../vendor/zod.mjs');
 };
 let backendPromise: Promise<Backend> | null = null;
 let loadedBackend: Backend | null = null;
@@ -55,7 +55,7 @@ function loadBackend(): Promise<Backend> {
     import('../drivers/catalog.ts'),
     import('../orchestrator/defaults.ts'),
     import('../db/board.ts'),
-    import('zod'),
+    import('../vendor/zod.mjs'),
   ]).then(([snapshot, catalog, defaults, board, zod]) => {
     loadedBackend = { snapshot, catalog, defaults, board, zod };
     return loadedBackend;

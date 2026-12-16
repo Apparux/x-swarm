@@ -126,23 +126,45 @@
 
 ---
 
-## التثبيت
+## التثبيت والإزالة
+
+### التثبيت بسطر واحد (مُوصى به، دون اعتمادات وقت تشغيل خارجية)
+
+لا حاجة للاستنساخ اليدوي أو تشغيل `npm install`—ثبّت الإضافة مباشرةً عبر أمر إضافات Antigravity الرسمي:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+التحقق من التثبيت:
+
+```bash
+agy plugin list
+```
+
+> تضمّن X-Swarm أدوات مساعدة خفيفة لوقت التشغيل بنظام pure ESM دون أي اعتمادات انتقالية (`src/vendor/`، راجع [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md))، بحيث يعمل `/xswarm` وخادم MCP الخاص بالمنسّق وخطّاف Stop hook ولوحة Sidecar الأصلية فورًا دون أي إعداد إضافي.
+
+### تحديث الإضافة
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### التثبيت من المصدر المحلي (للتطوير)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### التثبيت كإضافة في Antigravity (على المستوى العام، مُوصى به)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-يقوم هذا الأمر بمزامنة هيكل الإضافة إلى `~/.gemini/config/plugins/x-swarm`، وربط المسارات المطلقة بخادم MCP وخادم Sidecar وخطّاف Stop hook لهذا المستودع، وتشغيل `agy plugin validate --strict` تلقائيًا.
+ثبّت اعتمادات التطوير فقط عند تشغيل `npm run typecheck` أو `npm test`:
 
-خيارات تثبيت أخرى:
+```bash
+npm install
+```
+
+خيارات التثبيت المحلي الأخرى:
 
 ```bash
 # التثبيت على نطاق مساحة عمل محددة (Workspace)
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # وضع Symlink (ملاحظة: قد تتجاهل بعض إصدارات agy الروابط الرمزية عبر الجذور؛ يُفضّل وضع المزامنة الافتراضي)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# إزالة نظيفة للإضافة (تحافظ على الملفات التي عدّلها المستخدم)
+### الإزالة الكاملة
+
+#### 1. إلغاء تثبيت الإضافة
+
+```bash
+# إذا تم التثبيت عبر `agy plugin install`:
+agy plugin uninstall x-swarm
+
+# إذا تم الربط من المصدر المحلي عبر `scripts/install-plugin.mjs`:
 node scripts/install-plugin.mjs --uninstall
+# (أضف `--scope workspace --target /path/to/your-repo` لعمليات التثبيت على نطاق مساحة العمل)
+```
+
+> يمكنك أيضًا تعطيل **X-Swarm** أو إلغاء تثبيتها مباشرةً من لوحة **Plugins / Customizations** في تطبيق Antigravity لسطح المكتب.
+
+#### 2. (اختياري) إزالة الإعدادات المحلية الدائمة وذاكرة التخزين المؤقت للنماذج
+
+```bash
+# إزالة الإعدادات الافتراضية العامة المحفوظة للأدوار (defaults.json) وذاكرة التخزين المؤقت لاكتشاف نماذج agy
+rm -rf ~/.gemini/config/x-swarm
+
+# إزالة مهارة الاختصار المكررة القديمة إذا بقيت من إصدارات سابقة
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (اختياري) تنظيف حالة السرب وأشجار العمل والفروع على مستوى المشروع
+
+> ⚠️ **تحذير**: تأكد من دمج جميع التغييرات المطلوبة من فروع العمال قبل التنظيف.
+
+```bash
+cd /path/to/your-git-repo
+
+# إزالة أي أشجار عمل متبقية خاصة بـ x-swarm
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# حذف فروع x-swarm/* المتبقية (يعمل على كلٍ من macOS وLinux)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# إزالة قاعدة بيانات اللوحة المحلية والخطة ومجلد وقت التشغيل
+rm -rf .x-swarm
+```
+
+#### 4. التحقق من الإزالة النظيفة
+
+```bash
+agy plugin list --json   # تأكد من أن x-swarm لم يعد مدرجًا في القائمة
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # مشغّلات agy وclaude وcodex واكتشاف الفهرس ومحلّل النشاط المباشر
 │   ├── mcp/                     # خادم stdio MCP موحّد للأعضاء والمنسّق ومخططات الأدوات
 │   ├── orchestrator/            # المشغّل، عزل أشجار العمل، إعدادات الأدوار الافتراضية، محمّل القوالب، CLI المنسّق
-│   └── sidecar/                 # خادم HTTP/SSE، لقطات للقراءة فقط، واجهة diff البرمجية وواجهة ويب بدون بناء
-├── tests/                       # حزمة اختبارات Node الأصلية (78 اختبار وحدة وتكامل)
+│   ├── sidecar/                 # خادم HTTP/SSE، لقطات للقراءة فقط، واجهة diff البرمجية وواجهة ويب بدون بناء
+│   └── vendor/                  # بيئة تشغيل pure ESM مصغّرة مدمجة (zod / yaml) للاستخدام دون تثبيت اعتمادات
+├── tests/                       # حزمة اختبارات Node الأصلية (79 اختبار وحدة وتكامل)
 └── docs/                        # مواصفات المراحل وملاحظات التنفيذ (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # فحص الأنواع باستخدام TypeScript
 npm run typecheck
 
-# تشغيل حزمة اختبارات الوحدة والتكامل الكاملة دون اتصال (78 اختبارًا، Git حقيقي + SQLite WAL + MCP + HTTP/SSE)
+# تشغيل حزمة اختبارات الوحدة والتكامل الكاملة دون اتصال (79 اختبارًا، Git حقيقي + SQLite WAL + MCP + تثبيت دون اعتمادات + HTTP/SSE)
 npm test
 
 # التحقق الصارم من بيان إضافة Antigravity

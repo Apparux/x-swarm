@@ -126,23 +126,45 @@
 
 ---
 
-## התקנה
+## התקנה והסרה
+
+### התקנה בשורה אחת (מומלץ, ללא תלויות זמן ריצה)
+
+אין צורך ב-clone ידני או ב-`npm install`—התקינו ישירות דרך פקודת התוספים הרשמית של Antigravity:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+אימות ההתקנה:
+
+```bash
+agy plugin list
+```
+
+> X-Swarm אורז כלי עזר מינימליים בזמן ריצה של pure ESM ללא תלויות טרנזיטיביות (`src/vendor/`, ראו [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)), כך ש-`/xswarm`, שרת ה-MCP של המתאם, ה-Stop hook ולוח ה-Sidecar הנייטיב פועלים מיד מהקופסה.
+
+### עדכון התוסף
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### התקנה ממקור מקומי (לפיתוח)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### התקנה כתוסף Antigravity (גלובלית, מומלץ)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-פקודה זו מסנכרנת את מעטפת התוסף אל `~/.gemini/config/plugins/x-swarm`, מקשרת נתיבים מוחלטים לשרת ה-MCP, לשרת ה-Sidecar ול-Stop hook של מאגר זה, ומריצה `agy plugin validate --strict` באופן אוטומטי.
+התקינו תלויות פיתוח רק בעת הרצת `npm run typecheck` או `npm test`:
 
-אפשרויות התקנה נוספות:
+```bash
+npm install
+```
+
+אפשרויות טעינה מקומית נוספות:
 
 ```bash
 # התקנה ברמת מרחב עבודה (Workspace)
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # מצב Symlink (הערה: גרסאות מסוימות של agy עשויות לדלג על קישורים סימבוליים חוצי-שורש; עדיף מצב הסנכרון כברירת מחדל)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# הסרה נקייה (שומרת על קבצים שנערכו על ידי המשתמש)
+### הסרה מלאה
+
+#### 1. הסרת התוסף
+
+```bash
+# אם הותקן דרך `agy plugin install`:
+agy plugin uninstall x-swarm
+
+# אם נטען ממקור מקומי דרך `scripts/install-plugin.mjs`:
 node scripts/install-plugin.mjs --uninstall
+# (הוסיפו `--scope workspace --target /path/to/your-repo` עבור התקנות ברמת workspace)
+```
+
+> ניתן גם להשבית או להסיר את **X-Swarm** ישירות מתוך החלונית **Plugins / Customizations** באפליקציית שולחן העבודה של Antigravity.
+
+#### 2. (אופציונלי) הסרת ברירות מחדל מקומיות קבועות ומטמון מודלים
+
+```bash
+# הסרת ברירות המחדל הגלובליות השמורות לתפקידים (defaults.json) ומטמון גילוי המודלים של agy
+rm -rf ~/.gemini/config/x-swarm
+
+# הסרת סקיל הקיצור הכפול הישן אם נשאר מגרסאות קודמות
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (אופציונלי) ניקוי מצב Swarm, עצי עבודה וענפים ברמת הפרויקט
+
+> ⚠️ **אזהרה**: ודאו שכל השינויים הרצויים מענפי ה-worker מוזגו לפני הניקוי.
+
+```bash
+cd /path/to/your-git-repo
+
+# הסרת עצי עבודה של x-swarm שנותרו
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# מחיקת ענפי x-swarm/* שנותרו (עובד הן ב-macOS והן ב-Linux)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# הסרת מסד הנתונים המקומי של הלוח, התוכנית ותיקיית זמן הריצה
+rm -rf .x-swarm
+```
+
+#### 4. אימות הסרה נקייה
+
+```bash
+agy plugin list --json   # ודאו ש-x-swarm אינו מופיע עוד ברשימה
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # דרייברים של agy, claude, codex, גילוי קטלוג ומפענח פעילות חיה
 │   ├── mcp/                     # שרת stdio MCP מאוחד לחברים ומתאם וסכימות כלים
 │   ├── orchestrator/            # מריץ, בידוד עצי עבודה, ברירות מחדל לתפקידים, טוען תבניות, CLI מתאם
-│   └── sidecar/                 # שרת HTTP/SSE, תמונות מצב לקריאה בלבד, API הפרשים וממשק ווב ללא בנייה
-├── tests/                       # חבילת בדיקות נייטיב של Node (78 בדיקות יחידה ואינטגרציה)
+│   ├── sidecar/                 # שרת HTTP/SSE, תמונות מצב לקריאה בלבד, API הפרשים וממשק ווב ללא בנייה
+│   └── vendor/                  # זמן ריצה מינימלי של pure ESM ארוז מראש (zod / yaml) לשימוש ללא התקנת תלויות
+├── tests/                       # חבילת בדיקות נייטיב של Node (79 בדיקות יחידה ואינטגרציה)
 └── docs/                        # מפרטי אבני דרך והערות מימוש (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # בדיקת טיפוסים עם TypeScript
 npm run typecheck
 
-# הרצת חבילת בדיקות היחידה והאינטגרציה הלא-מקוונת המלאה (78 בדיקות, Git אמיתי + SQLite WAL + MCP + HTTP/SSE)
+# הרצת חבילת בדיקות היחידה והאינטגרציה הלא-מקוונת המלאה (79 בדיקות, Git אמיתי + SQLite WAL + MCP + התקנה ללא תלויות + HTTP/SSE)
 npm test
 
 # אימות קפדני של מניפסט התוסף ב-Antigravity

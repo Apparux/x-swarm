@@ -2,7 +2,7 @@ import { closeSync, constants, lstatSync, openSync, readSync, realpathSync } fro
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { z } from 'zod';
+import { z } from '../vendor/zod.mjs';
 import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, openBoardDb, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
 import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
 import { schemas } from '../mcp/tools.ts';

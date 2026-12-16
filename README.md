@@ -125,23 +125,45 @@
 
 ---
 
-## 安装与挂载
+## 安装与卸载
+
+### 一键安装（推荐，零依赖开箱即用）
+
+无需预先克隆仓库或执行 `npm install`，直接通过 Antigravity 官方插件命令安装即可：
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+安装完成后验证是否生效：
+
+```bash
+agy plugin list
+```
+
+> X-Swarm 内置精简无外部传递依赖的纯 ESM 运行时（`src/vendor/`，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)），安装后即可直接在 Antigravity 中使用 `/xswarm`、Coordinator MCP Server、Stop Hook 与原生侧边栏看板。
+
+### 更新插件
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### 从源码本地挂载（开发 / 二次修改）
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### 全局挂载为 Antigravity 插件（推荐）
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-安装器会将轻量插件壳同步到 `~/.gemini/config/plugins/x-swarm`，把 MCP Server、Sidecar 服务与 Stop Hook 指向本仓库源码绝对路径，并自动执行 `agy plugin validate --strict` 校验。
+如需开发测试或静态类型检查（`npm run typecheck` / `npm test`），再按需安装开发依赖：
 
-其他挂载方式：
+```bash
+npm install
+```
+
+其他本地挂载选项：
 
 ```bash
 # 仅挂载到指定工作区
@@ -149,9 +171,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # 软链模式（部分 agy 版本可能跳过跨根软链，推荐默认 sync 模式）
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# 干净卸载（自动保护用户手动修改过的文件）
+### 完整卸载
+
+#### 1. 卸载插件本体
+
+```bash
+# 通过 `agy plugin install` 安装的：
+agy plugin uninstall x-swarm
+
+# 通过 `scripts/install-plugin.mjs` 本地挂载的：
 node scripts/install-plugin.mjs --uninstall
+# （工作区挂载则加：--scope workspace --target /path/to/your-repo）
+```
+
+> 也可以在 Antigravity 桌面端的 **Plugins / Customizations** 面板中找到 **X-Swarm** 直接禁用或卸载。
+
+#### 2. （可选）彻底清理本机策略配置与缓存
+
+```bash
+# 删除右侧栏保存的全局默认角色策略（defaults.json）与 agy 模型探测缓存
+rm -rf ~/.gemini/config/x-swarm
+
+# 清理早期版本可能遗留的重复短入口（如存在）
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. （可选）清理业务仓库中的历史看板、Worktree 与分支
+
+> ⚠️ **注意**：清理前请确认所有需要的 Worker 分支改动已合入目标分支。
+
+```bash
+cd /path/to/your-git-repo
+
+# 移除残留的 x-swarm worktree（如有）
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# 删除残留的 x-swarm/* 临时分支（兼容 macOS 与 Linux）
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# 删除仓库内的消息板数据库、计划与运行时目录
+rm -rf .x-swarm
+```
+
+#### 4. 验证已彻底卸载
+
+```bash
+agy plugin list --json   # 确认输出中已不再包含 x-swarm
 ```
 
 ---
@@ -257,10 +329,11 @@ x-swarm/
 ├── src/
 │   ├── db/                      # SQLite WAL Schema 与消息板事务核心
 │   ├── drivers/                 # agy/claude/codex 驱动、本机能力探测与实时活动流解析
-│   ├── mcp/                     # 成员/主控统一 stdio MCP Server 与工具校验
+│   ├── mcp/                     # 零依赖 stdio MCP Server（成员/主控统一）与工具校验
 │   ├── orchestrator/            # 派单编排器、Worktree 隔离、默认策略、预设加载与主控 CLI
-│   └── sidecar/                 # HTTP/SSE 服务、只读快照、Diff 接口与零构建前端看板
-├── tests/                       # Node 原生测试套件（78 条单元与集成测试）
+│   ├── sidecar/                 # HTTP/SSE 服务、只读快照、Diff 接口与零构建前端看板
+│   └── vendor/                  # 内置精简纯 ESM 运行时（zod / yaml），支持零 npm install 开箱即用
+├── tests/                       # Node 原生测试套件（79 条单元与集成测试）
 └── docs/                        # 里程碑规格与实施记录（M1–M3）
 ```
 
@@ -272,7 +345,7 @@ x-swarm/
 # TypeScript 静态类型检查
 npm run typecheck
 
-# 运行全量离线测试套件（78 条，覆盖真实 Git、SQLite WAL、MCP 与 HTTP/SSE）
+# 运行全量离线测试套件（79 条，覆盖真实 Git、SQLite WAL、MCP、零依赖安装与 HTTP/SSE）
 npm test
 
 # 严格校验 Antigravity 插件结构

@@ -126,23 +126,45 @@
 
 ---
 
-## Установка
+## Установка и удаление
+
+### Установка одной командой (рекомендуется, без зависимостей времени выполнения)
+
+Ручное клонирование или `npm install` не требуются — установите плагин напрямую через официальную команду Antigravity:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+Проверка установки:
+
+```bash
+agy plugin list
+```
+
+> X-Swarm поставляется с минимальными чистыми ESM-хелперами времени выполнения без транзитивных зависимостей (`src/vendor/`, см. [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)), поэтому `/xswarm`, MCP-сервер координатора, Stop-hook и нативная доска Sidecar работают сразу «из коробки».
+
+### Обновление плагина
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### Локальная установка из исходников (для разработки)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### Подключение как плагина Antigravity (глобально, рекомендуется)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-Эта команда синхронизирует оболочку плагина в `~/.gemini/config/plugins/x-swarm`, привязывает абсолютные пути к MCP-серверу, Sidecar-серверу и Stop-hook этого репозитория и автоматически выполняет `agy plugin validate --strict`.
+Устанавливайте dev-зависимости только для запуска `npm run typecheck` или `npm test`:
 
-Другие варианты установки:
+```bash
+npm install
+```
+
+Другие варианты локального подключения:
 
 ```bash
 # Установка в рамках рабочего пространства (workspace)
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # Режим символических ссылок (примечание: некоторые версии agy могут пропускать межкорневые symlink; предпочтителен режим sync по умолчанию)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# Чистое удаление (сохраняет файлы, изменённые пользователем)
+### Полное удаление
+
+#### 1. Удаление плагина
+
+```bash
+# Если установка выполнялась через `agy plugin install`:
+agy plugin uninstall x-swarm
+
+# Если плагин подключён из локальных исходников через `scripts/install-plugin.mjs`:
 node scripts/install-plugin.mjs --uninstall
+# (Добавьте `--scope workspace --target /path/to/your-repo` для установки уровня workspace)
+```
+
+> Вы также можете отключить или удалить **X-Swarm** напрямую на панели **Plugins / Customizations** в десктопном приложении Antigravity.
+
+#### 2. (Опционально) Удаление постоянных локальных настроек по умолчанию и кэша моделей
+
+```bash
+# Удалить сохранённые глобальные настройки ролей (defaults.json) и кэш обнаружения моделей agy
+rm -rf ~/.gemini/config/x-swarm
+
+# Удалить устаревший дубликат быстрого навыка (skill), если он остался от старых версий
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (Опционально) Очистка состояния роя, worktree и веток на уровне проекта
+
+> ⚠️ **Предупреждение**: перед очисткой убедитесь, что все нужные изменения из веток воркеров уже слиты (merged).
+
+```bash
+cd /path/to/your-git-repo
+
+# Удалить оставшиеся worktree x-swarm
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# Удалить оставшиеся ветки x-swarm/* (работает как на macOS, так и на Linux)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# Удалить локальную базу данных доски, план и директорию среды выполнения
+rm -rf .x-swarm
+```
+
+#### 4. Проверка чистого удаления
+
+```bash
+agy plugin list --json   # Убедитесь, что x-swarm больше не числится в списке
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # Драйверы agy, claude, codex, поиск каталога и парсер живой активности
 │   ├── mcp/                     # Единый stdio MCP-сервер участников и координатора и схемы инструментов
 │   ├── orchestrator/            # Раннер, изоляция worktree, настройки ролей, загрузчик пресетов, CLI координатора
-│   └── sidecar/                 # HTTP/SSE-сервер, read-only снимки, API diff и веб-интерфейс без сборки
-├── tests/                       # Нативный набор тестов Node (78 модульных и интеграционных тестов)
+│   ├── sidecar/                 # HTTP/SSE-сервер, read-only снимки, API diff и веб-интерфейс без сборки
+│   └── vendor/                  # Минимальная встроенная чистая ESM-среда (zod / yaml) для работы без установки зависимостей
+├── tests/                       # Нативный набор тестов Node (79 модульных и интеграционных тестов)
 └── docs/                        # Спецификации этапов и заметки по реализации (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # Проверка типов TypeScript
 npm run typecheck
 
-# Запуск полного офлайн-набора модульных и интеграционных тестов (78 тестов: реальный Git + SQLite WAL + MCP + HTTP/SSE)
+# Запуск полного офлайн-набора модульных и интеграционных тестов (79 тестов: реальный Git + SQLite WAL + MCP + установка без зависимостей + HTTP/SSE)
 npm test
 
 # Строгая валидация манифеста плагина Antigravity

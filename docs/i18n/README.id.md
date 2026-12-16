@@ -126,23 +126,45 @@ Tertanam secara native di panel samping tambahan Antigravity (`AUX_PANE`) dengan
 
 ---
 
-## Instalasi
+## Instalasi & Pencopotan
+
+### Instalasi Satu Baris (Direkomendasikan, Tanpa Dependensi Runtime)
+
+Tidak perlu clone manual atau `npm install`—pasang langsung melalui perintah plugin resmi Antigravity:
+
+```bash
+agy plugin install https://github.com/Apparux/x-swarm
+```
+
+Verifikasi instalasi:
+
+```bash
+agy plugin list
+```
+
+> X-Swarm membundel helper runtime pure ESM yang minimal dan tanpa dependensi transitif (`src/vendor/`, lihat [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md)), sehingga `/xswarm`, server MCP Coordinator, Stop hook, dan papan Sidecar bawaan langsung berfungsi siap pakai.
+
+### Perbarui Plugin
+
+```bash
+agy plugin uninstall x-swarm && agy plugin install https://github.com/Apparux/x-swarm
+```
+
+### Instalasi dari Sumber Lokal (Untuk Pengembangan)
 
 ```bash
 git clone https://github.com/Apparux/x-swarm.git
 cd x-swarm
-npm install
-```
-
-### Pasang sebagai Plugin Antigravity (Global, Direkomendasikan)
-
-```bash
 node scripts/install-plugin.mjs
 ```
 
-Perintah ini menyinkronkan shell plugin ke `~/.gemini/config/plugins/x-swarm`, mengikat jalur absolut ke server MCP, server Sidecar, dan Stop hook repositori ini, lalu menjalankan `agy plugin validate --strict` secara otomatis.
+Pasang dependensi dev hanya saat menjalankan `npm run typecheck` atau `npm test`:
 
-Opsi instalasi lainnya:
+```bash
+npm install
+```
+
+Opsi pemasangan lokal lainnya:
 
 ```bash
 # Instalasi lingkup workspace
@@ -150,9 +172,59 @@ node scripts/install-plugin.mjs --scope workspace --target /path/to/your-repo
 
 # Mode symlink (catatan: beberapa versi agy mungkin melewati symlink lintas-root; utamakan mode sinkronisasi bawaan)
 node scripts/install-plugin.mjs --mode symlink
+```
 
-# Pencopotan bersih (mempertahankan berkas yang dimodifikasi pengguna)
+### Pencopotan Lengkap
+
+#### 1. Copot Plugin
+
+```bash
+# Jika dipasang melalui `agy plugin install`:
+agy plugin uninstall x-swarm
+
+# Jika dipasang dari sumber lokal melalui `scripts/install-plugin.mjs`:
 node scripts/install-plugin.mjs --uninstall
+# (Tambahkan `--scope workspace --target /path/to/your-repo` untuk pemasangan lingkup workspace)
+```
+
+> Anda juga dapat menonaktifkan atau mencopot **X-Swarm** langsung dari panel **Plugins / Customizations** di aplikasi desktop Antigravity.
+
+#### 2. (Opsional) Hapus Pengaturan Bawaan Lokal & Cache Model Persisten
+
+```bash
+# Hapus pengaturan bawaan peran global tersimpan (defaults.json) dan cache penemuan model agy
+rm -rf ~/.gemini/config/x-swarm
+
+# Hapus skill pintasan duplikat lama jika masih tersisa dari versi sebelumnya
+rm -rf ~/.gemini/config/skills/xswarm
+```
+
+#### 3. (Opsional) Bersihkan State Swarm, Worktree & Branch Tingkat Proyek
+
+> ⚠️ **Peringatan**: Pastikan semua perubahan branch worker yang diinginkan telah di-merge sebelum membersihkan.
+
+```bash
+cd /path/to/your-git-repo
+
+# Hapus worktree x-swarm yang tersisa
+for wt in .x-swarm/wt/*; do
+  [ -e "$wt" ] && git worktree remove --force "$wt"
+done
+git worktree prune
+
+# Hapus branch x-swarm/* yang tersisa (berfungsi di macOS dan Linux)
+git for-each-ref --format='%(refname:short)' refs/heads/x-swarm/ | while read -r b; do
+  [ -n "$b" ] && git branch -D "$b"
+done
+
+# Hapus database papan lokal, rencana, dan direktori runtime
+rm -rf .x-swarm
+```
+
+#### 4. Verifikasi Penghapusan Bersih
+
+```bash
+agy plugin list --json   # Pastikan x-swarm tidak lagi terdaftar
 ```
 
 ---
@@ -260,8 +332,9 @@ x-swarm/
 │   ├── drivers/                 # Driver agy, claude, codex, penemuan katalog & parser aktivitas langsung
 │   ├── mcp/                     # Server stdio MCP terpadu member + coordinator & skema alat
 │   ├── orchestrator/            # Runner, isolasi worktree, default peran, pemuat preset, CLI coordinator
-│   └── sidecar/                 # Server HTTP/SSE, snapshot baca-saja, API diff & web UI tanpa build
-├── tests/                       # Rangkaian pengujian native Node (78 uji unit & integrasi)
+│   ├── sidecar/                 # Server HTTP/SSE, snapshot baca-saja, API diff & web UI tanpa build
+│   └── vendor/                  # Runtime pure ESM minimal bawaan (zod / yaml) untuk penggunaan tanpa instalasi
+├── tests/                       # Rangkaian pengujian native Node (79 uji unit & integrasi)
 └── docs/                        # Spesifikasi tonggak & catatan implementasi (M1–M3)
 ```
 
@@ -273,7 +346,7 @@ x-swarm/
 # Pemeriksaan tipe dengan TypeScript
 npm run typecheck
 
-# Jalankan seluruh rangkaian uji unit & integrasi offline (78 pengujian, Git asli + SQLite WAL + MCP + HTTP/SSE)
+# Jalankan seluruh rangkaian uji unit & integrasi offline (79 pengujian, Git asli + SQLite WAL + MCP + instalasi tanpa dependensi + HTTP/SSE)
 npm test
 
 # Validasi manifes plugin Antigravity secara ketat

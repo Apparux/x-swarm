@@ -1,7 +1,7 @@
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { z } from 'zod';
+import { z } from '../vendor/zod.mjs';
 import { BoardError } from '../db/board.ts';
 import { DRIVER_CLI_EFFORTS, isEffortSupportedByDriver, type DriverName, type EffortLevel } from '../drivers/types.ts';
 import { driverSchema, effortSchema, refineDriverEffort } from './preset.ts';
