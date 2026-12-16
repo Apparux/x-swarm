@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { appendEvent, BoardError, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, requireActive, type Member } from '../db/board.ts';
-import type { AgentRunResult, DriverMode, DriverName, EffortLevel, LiveActivity } from '../drivers/types.ts';
+import { DriverError, type AgentRunResult, type DriverMode, type DriverName, type EffortLevel, type LiveActivity } from '../drivers/types.ts';
 import { clearMemberActivity, writeMemberActivity } from '../drivers/activity.ts';
 import { getDriver } from '../drivers/index.ts';
 import { spawnCli } from '../drivers/spawn.ts';
@@ -97,7 +97,98 @@ export type DispatchOptions = Options & {
   wakeMentions?: boolean;
   maxMentionHops?: number;
   _mentionHop?: number;
+  runId?: string;
+  startedAt?: number;
+  onReserved?: () => void;
+  recordOnBoard?: boolean;
+  stage?: string;
+  round?: number;
 };
+
+const MAX_BOARD_CONTENT_BYTES = 65_536;
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  const buf = Buffer.from(input, 'utf8');
+  if (buf.length <= maxBytes) return input;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.toString('utf8', 0, end);
+}
+
+function recordDispatchReplyOnBoard(
+  db: DatabaseSync,
+  repoRoot: string,
+  swarmId: string,
+  memberId: string,
+  lastEventId: number,
+  result: AgentRunResult,
+  opts: { runId: string; stage: string; round: number; targetMemberId?: string },
+) {
+  try {
+    const existing = db.prepare(`SELECT id FROM board_events
+      WHERE swarm_id = ? AND id > ? AND sender_id = ? AND event_type = 'message'
+        AND COALESCE(json_extract(payload_json, '$.metadata.action'), '') != 'verify_workspace_modified'
+      ORDER BY id DESC LIMIT 1`).get(swarmId, lastEventId, memberId);
+    if (existing) {
+      result.boardEventId = Number(existing.id);
+      result.boardRecorded = 'member';
+      return;
+    }
+    const text = result.text ?? '';
+    if (!text.trim()) return;
+
+    const fullBytes = Buffer.byteLength(text, 'utf8');
+    let content = text;
+    let truncated = false;
+    let relReportPath: string | undefined;
+    if (fullBytes > MAX_BOARD_CONTENT_BYTES) {
+      truncated = true;
+      const safeRunId = opts.runId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const reportsDir = join(repoRoot, '.x-swarm', 'runtime', memberId, 'reports');
+      const fullPath = join(reportsDir, `${safeRunId}.md`);
+      try {
+        mkdirSync(reportsDir, { recursive: true });
+        writeFileSync(fullPath, text, { mode: 0o600 });
+        relReportPath = `.x-swarm/runtime/${memberId}/reports/${safeRunId}.md`;
+      } catch {
+        relReportPath = undefined;
+      }
+      const suffix = relReportPath
+        ? `\n\n…[回复共 ${fullBytes} 字节，超过 64 KiB 已截断；完整原文已落盘：${relReportPath}]`
+        : `\n\n…[回复共 ${fullBytes} 字节，超过 64 KiB 已截断]`;
+      const budget = Math.max(256, MAX_BOARD_CONTENT_BYTES - Buffer.byteLength(suffix, 'utf8'));
+      content = truncateUtf8Bytes(text, budget) + suffix;
+    }
+
+    const metadata: Record<string, unknown> = {
+      action: 'dispatch_reply',
+      auto_recorded: true,
+      run_id: opts.runId,
+      driver: result.driver,
+    };
+    if (opts.targetMemberId) metadata.target_member_id = opts.targetMemberId;
+    if (truncated) {
+      metadata.truncated = true;
+      metadata.full_bytes = fullBytes;
+      if (relReportPath) metadata.report_path = relReportPath;
+    }
+
+    const ev = immediate(db, () => {
+      if (getSwarm(db, swarmId).status !== 'ACTIVE') return null;
+      return appendEvent({ db, swarmId, callerId: memberId }, 'message', { content, metadata }, {
+        stage: opts.stage,
+        round: opts.round,
+        target_id: 'coordinator',
+      });
+    });
+    if (ev) {
+      result.boardEventId = Number(ev.event_id);
+      result.boardRecorded = 'auto';
+      if (truncated) result.boardTruncated = true;
+      if (relReportPath) result.reportPath = relReportPath;
+    }
+  } catch { /* Non-fatal board auto-record failure must not discard agent output. */ }
+}
 
 function requireSession(session: string | null, id: string) {
   if (!session?.trim()) throw new BoardError('NO_SESSION', `No session to resume for ${id}`);
@@ -142,11 +233,22 @@ function runPidPath(repoRoot: string, memberId: string) {
   return join(repoRoot, '.x-swarm', 'runtime', memberId, 'run.pid');
 }
 
-function writeRunPid(repoRoot: string, swarmId: string, memberId: string) {
+function writeRunPid(
+  repoRoot: string,
+  swarmId: string,
+  memberId: string,
+  meta?: { runId?: string; startedAt?: number; timeoutMs?: number },
+) {
   try {
     const dir = join(repoRoot, '.x-swarm', 'runtime', memberId);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(runPidPath(repoRoot, memberId), JSON.stringify({ pid: process.pid, swarm_id: swarmId }), { mode: 0o600 });
+    writeFileSync(runPidPath(repoRoot, memberId), JSON.stringify({
+      pid: process.pid,
+      swarm_id: swarmId,
+      run_id: meta?.runId ?? null,
+      started_at: meta?.startedAt ?? Date.now(),
+      timeout_ms: meta?.timeoutMs ?? null,
+    }), { mode: 0o600 });
   } catch { /* Best-effort liveness marker. */ }
 }
 
@@ -238,16 +340,20 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     return { swarm, member, resumeSessionId, targetWorktreePath, lastEventId };
   });
   const repoRoot = swarm.repo_root;
+  const runId = opts.runId ?? randomUUID();
+  const startedAt = opts.startedAt ?? Date.now();
   const mode: DriverMode = opts.readonly ? 'readonly' : member.mode;
   let keepWorktree = Boolean(opts.keepWorktree);
   let worktreeBound = Boolean(member.worktree_path);
   let verifyBefore: string | null = null;
   let verifyDir: string | null = null;
+  let observedSessionId: string | null = null;
   let result: AgentRunResult | undefined;
   let runError: unknown;
   let cleanupError: unknown;
   try {
-    writeRunPid(repoRoot, swarmId, memberId);
+    writeRunPid(repoRoot, swarmId, memberId, { runId, startedAt, timeoutMs: opts.timeoutMs });
+    opts.onReserved?.();
     if (mode === 'write' && !member.worktree_path) {
       keepWorktree = false;
       const wt = await createWorktree(repoRoot, swarmId, memberId, swarm.base_commit);
@@ -272,6 +378,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       const pending = driver.run({
         prompt, mode, targetDir, model: member.model, effort: member.effort, resumeSessionId, timeoutMs: opts.timeoutMs,
         onActivity,
+        onSessionId: sid => { observedSessionId ??= sid; },
         mcp: {
           serverScriptPath: fileURLToPath(new URL('../mcp/server.ts', import.meta.url)),
           dbPath: join(repoRoot, '.x-swarm', 'board.db'), swarmId, memberId, repoRoot,
@@ -317,10 +424,12 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       cleanupError = error;
     }
     const status = result && !cleanupError && !verifyError ? 'waiting' : 'error';
+    const sessionToSave = result?.sessionId
+      ?? (!opts.resume && runError instanceof DriverError && runError.timedOut ? observedSessionId : null);
     let statusError: unknown;
     try {
       db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
-        WHERE swarm_id = ? AND member_id = ?`).run(status, result?.sessionId ?? null, ...ids);
+        WHERE swarm_id = ? AND member_id = ?`).run(status, sessionToSave, ...ids);
     } catch (error) {
       statusError = error;
     }
@@ -345,6 +454,14 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
         _mentionHop: hop + 1,
       });
     }
+  }
+  if (opts.recordOnBoard && !opts.blind && result) {
+    recordDispatchReplyOnBoard(db, repoRoot, swarmId, memberId, lastEventId, result, {
+      runId,
+      stage: opts.stage ?? 'default',
+      round: opts.round ?? 1,
+      targetMemberId: opts.targetMemberId,
+    });
   }
   return result!;
 }

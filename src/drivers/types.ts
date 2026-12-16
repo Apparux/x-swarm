@@ -56,6 +56,7 @@ export interface AgentRunRequest {
   timeoutMs?: number;       // 默认 180_000 ms
   mcp: McpBinding;
   onActivity?: (activity: LiveActivity) => void;
+  onSessionId?: (sessionId: string) => void;
 }
 
 export interface AgentRunResult {
@@ -67,6 +68,10 @@ export interface AgentRunResult {
   exitCode: number;
   durationMs: number;
   workspaceModified?: boolean;
+  boardEventId?: number;
+  boardRecorded?: 'auto' | 'member';
+  boardTruncated?: boolean;
+  reportPath?: string;
 }
 
 export interface AgentDriver {
@@ -81,7 +86,7 @@ export const X_SWARM_TOOLS = [
 
 export const X_SWARM_COORDINATOR_TOOLS = [
   'swarm_init', 'swarm_status', 'add_member', 'remove_member',
-  'swarm_dispatch', 'swarm_blind_round', 'swarm_resume_feedback', 'swarm_wake_mentions', 'swarm_finish',
+  'swarm_dispatch', 'swarm_wait', 'swarm_blind_round', 'swarm_resume_feedback', 'swarm_wake_mentions', 'swarm_finish',
 ] as const;
 
 export function mcpEnv(binding: McpBinding) {

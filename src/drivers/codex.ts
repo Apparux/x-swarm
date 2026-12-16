@@ -27,6 +27,7 @@ export const codexDriver: AgentDriver = {
     const args = resumeSessionId
       ? ['exec', 'resume', '--json', '-c', `sandbox_mode="${sandbox}"`]
       : ['exec', '--json', '-s', sandbox, '-C', targetDir];
+    args.push('-c', 'approval_policy="never"');
     if (model) args.push('-m', model);
     if (effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`);
     const prefix = 'mcp_servers.x_swarm';

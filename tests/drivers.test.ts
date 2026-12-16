@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { extractActivityFromLine, readMemberActivity, writeMemberActivity, clearMemberActivity } from '../src/drivers/activity.ts';
+import { extractActivityFromLine, extractSessionIdFromLine, readMemberActivity, writeMemberActivity, clearMemberActivity } from '../src/drivers/activity.ts';
 import { parseAgy } from '../src/drivers/agy.ts';
 import { parseClaude } from '../src/drivers/claude.ts';
 import { parseCodex } from '../src/drivers/codex.ts';
@@ -39,6 +39,7 @@ test('exact fresh and resume matrix in both permission modes, including isolated
     const sandbox = write ? 'workspace-write' : 'read-only';
     assert.deepEqual(codex, { spawnCwd: targetDir, args: [
       ...resumeSessionId ? ['exec', 'resume', '--json', '-c', `sandbox_mode="${sandbox}"`] : ['exec', '--json', '-s', sandbox, '-C', targetDir],
+      '-c', 'approval_policy="never"',
       '-m', 'model', '-c', 'model_reasoning_effort="high"', '-c', 'mcp_servers.x_swarm.command="node"',
       '-c', `mcp_servers.x_swarm.args=[${JSON.stringify(serverScriptPath)}]`,
       '-c', `mcp_servers.x_swarm.env={X_SWARM_DB_PATH=${JSON.stringify(dbPath)},X_SWARM_SWARM_ID="s",X_SWARM_MEMBER_ID="worker-a",X_SWARM_REPO_ROOT=${JSON.stringify(root)}}`,
@@ -118,6 +119,11 @@ test('live activity extractors parse agy, claude, codex NDJSON and stream callba
     item: { type: 'command_execution', command: 'node --test tests/board.test.ts' },
   }));
   assert.equal(codexCmd?.text, 'Running node --test tests/board.test.ts');
+
+  assert.equal(extractSessionIdFromLine('codex', JSON.stringify({ type: 'thread.started', thread_id: 'th-1' })), 'th-1');
+  assert.equal(extractSessionIdFromLine('claude', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-1' })), 'cl-1');
+  assert.equal(extractSessionIdFromLine('agy', JSON.stringify({ event: 'init', conversation_id: 'ag-1' })), 'ag-1');
+  assert.equal(extractSessionIdFromLine('codex', 'not-json'), null);
 
   // Verify live stdout line streaming & activity file persistence
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-act-'));

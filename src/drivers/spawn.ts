@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DriverError, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS, mcpEnv } from './types.ts';
 import type { AgentDriver, AgentRunRequest, AgentRunResult, McpBinding } from './types.ts';
-import { extractActivityFromLine } from './activity.ts';
+import { extractActivityFromLine, extractSessionIdFromLine } from './activity.ts';
 
 export function writeMcpConfig(binding: McpBinding, agy = false) {
   const dir = agy ? join(binding.runtimeDir, '.agents') : binding.runtimeDir;
@@ -54,6 +54,7 @@ export const RAW_STDERR_LIMIT = 1024 * 1024;
 export const RAW_STDERR_HEAD = 64 * 1024;
 export const EXIT_CLOSE_GRACE_MS = 1000;
 export const MCP_DISPATCH_TIMEOUT_MS = 150_000;
+export const MCP_SAFE_WAIT_MS = 120_000;
 
 export function capRawOutput(text: string, limit: number, head: number): string {
   if (text.length <= limit) return text;
@@ -178,10 +179,20 @@ export function sessionId(value: unknown) {
 export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
   parse: (stdout: string) => { sessionId: string; text: string }): Promise<AgentRunResult> {
   const { args, spawnCwd } = driver.buildArgs(req);
-  const onLine = req.onActivity
+  let reportedSession = false;
+  const onLine = req.onActivity || req.onSessionId
     ? (line: string) => {
-        const act = extractActivityFromLine(driver.name, line);
-        if (act) req.onActivity!(act);
+        if (req.onSessionId && !reportedSession) {
+          const sid = extractSessionIdFromLine(driver.name, line);
+          if (sid) {
+            reportedSession = true;
+            req.onSessionId(sid);
+          }
+        }
+        if (req.onActivity) {
+          const act = extractActivityFromLine(driver.name, line);
+          if (act) req.onActivity(act);
+        }
       }
     : undefined;
   const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs, process.env, true, onLine);

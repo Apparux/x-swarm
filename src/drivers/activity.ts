@@ -4,6 +4,8 @@ import type { DriverName, LiveActivity } from './types.ts';
 
 const MAX_TEXT = 120;
 const MAX_ACTIVITY_BYTES = 4096;
+const MAX_RUN_META_BYTES = 4096;
+const MAX_LAST_RUN_BYTES = 512 * 1024;
 const STALE_MS = 15 * 60 * 1000;
 
 function compactPath(raw: unknown) {
@@ -129,6 +131,36 @@ export function extractActivityFromLine(driver: DriverName, line: string): LiveA
   return null;
 }
 
+export function extractSessionIdFromLine(driver: DriverName, line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return null;
+  let ev: Record<string, any>;
+  try { ev = JSON.parse(trimmed); } catch { return null; }
+
+  if (driver === 'codex') {
+    if (ev.type === 'thread.started' && typeof ev.thread_id === 'string' && ev.thread_id.trim()) {
+      return ev.thread_id.trim();
+    }
+    return null;
+  }
+  if (driver === 'claude') {
+    if (typeof ev.session_id === 'string' && ev.session_id.trim()) {
+      return ev.session_id.trim();
+    }
+    return null;
+  }
+  if (driver === 'agy') {
+    if (ev.event === 'init' && typeof ev.conversation_id === 'string' && ev.conversation_id.trim()) {
+      return ev.conversation_id.trim();
+    }
+    if (ev.event === 'result' && typeof ev.result?.conversation_id === 'string' && ev.result.conversation_id.trim()) {
+      return ev.result.conversation_id.trim();
+    }
+    return null;
+  }
+  return null;
+}
+
 export function activityFilePath(runtimeDir: string) {
   return join(runtimeDir, 'activity.json');
 }
@@ -178,4 +210,85 @@ export function statActivityRev(repoRoot: string, workingMemberIds: string[]): s
     } catch { /* ignore */ }
   }
   return parts.length ? parts.join(',') : '0';
+}
+
+export type MemberRunMeta = {
+  pid: number;
+  swarm_id: string;
+  run_id: string | null;
+  started_at: number | null;
+  timeout_ms: number | null;
+};
+
+export function readMemberRunMeta(repoRoot: string, swarmId: string, memberId: string): MemberRunMeta | null {
+  try {
+    const file = join(repoRoot, '.x-swarm', 'runtime', memberId, 'run.pid');
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info || !info.isFile() || info.nlink !== 1 || info.size > MAX_RUN_META_BYTES) return null;
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed?.swarm_id !== swarmId || typeof parsed?.pid !== 'number' || !Number.isInteger(parsed.pid) || parsed.pid <= 0) {
+      return null;
+    }
+    return {
+      pid: parsed.pid,
+      swarm_id: swarmId,
+      run_id: typeof parsed.run_id === 'string' && parsed.run_id.trim() ? parsed.run_id : null,
+      started_at: typeof parsed.started_at === 'number' && Number.isFinite(parsed.started_at) ? parsed.started_at : null,
+      timeout_ms: typeof parsed.timeout_ms === 'number' && Number.isFinite(parsed.timeout_ms) ? parsed.timeout_ms : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type PersistedRunRecord = {
+  swarm_id: string;
+  member_id: string;
+  run_id: string;
+  started_at: number;
+  finished_at: number;
+  timeout_ms: number;
+  ok: boolean;
+  result?: Record<string, unknown>;
+  error?: {
+    code: string;
+    message: string;
+    details: Record<string, unknown>;
+  };
+};
+
+export function writeLastRunRecord(runtimeDir: string, record: PersistedRunRecord) {
+  const file = join(runtimeDir, 'last-run.json');
+  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    mkdirSync(runtimeDir, { recursive: true });
+    let serialized = JSON.stringify(record);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_LAST_RUN_BYTES && record.ok && record.result && typeof record.result.text === 'string') {
+      const capped = Buffer.from(record.result.text, 'utf8');
+      let end = Math.min(capped.length, 256 * 1024);
+      while (end > 0 && (capped[end] & 0xc0) === 0x80) end--;
+      const trimmedRecord: PersistedRunRecord = {
+        ...record,
+        result: { ...record.result, text: capped.toString('utf8', 0, end) + '\n…[truncated in last-run cache]' },
+      };
+      serialized = JSON.stringify(trimmedRecord);
+    }
+    writeFileSync(tmp, serialized, { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+  }
+}
+
+export function readLastRunRecord(repoRoot: string, swarmId: string, memberId: string): PersistedRunRecord | null {
+  try {
+    const file = join(repoRoot, '.x-swarm', 'runtime', memberId, 'last-run.json');
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info || !info.isFile() || info.nlink !== 1 || info.size > MAX_LAST_RUN_BYTES) return null;
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed?.swarm_id !== swarmId || parsed?.member_id !== memberId || typeof parsed?.run_id !== 'string') return null;
+    return parsed as PersistedRunRecord;
+  } catch {
+    return null;
+  }
 }

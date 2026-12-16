@@ -1,15 +1,20 @@
 import { execFileSync } from 'node:child_process';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { z } from '../vendor/zod.mjs';
 import { startStdioMcpServer } from './stdio.ts';
-import { addMember, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
-import { MCP_DISPATCH_TIMEOUT_MS, terminateActiveChildren } from '../drivers/spawn.ts';
+import { addMember, appendEvent, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
+import { readLastRunRecord, readMemberActivity, readMemberRunMeta, writeLastRunRecord } from '../drivers/activity.ts';
+import { MCP_DISPATCH_TIMEOUT_MS, MCP_SAFE_WAIT_MS, terminateActiveChildren } from '../drivers/spawn.ts';
 import { DriverError, X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
 import { getEnabledAgentPool, profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
+import type { DispatchOptions } from '../orchestrator/runner.ts';
+import { summarizeWorktreeDirtyState } from '../orchestrator/worktree.ts';
 import { callTool, schemas } from './tools.ts';
 
 function bindMember() {
@@ -26,6 +31,7 @@ const member = process.argv.slice(2).includes('--coordinator') ? null : bindMemb
 const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo_root/.x-swarm/board.db 已有 ACTIVE Swarm 时调用；严禁普通对话自行 swarm_init 或拉起外部 CLI 消耗配额。';
 const text = z.string().trim().min(1);
 const timeoutMs = z.int().min(5_000).max(600_000).optional();
+const waitMsSchema = z.int().min(1_000).max(MCP_SAFE_WAIT_MS).optional();
 const repoOnly = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required') });
 const location = repoOnly.extend({ swarm_id: text.optional() });
 const profileIdSchema = z.string().trim().regex(profileIdPattern);
@@ -70,23 +76,36 @@ const control = {
     target_member_id: text.optional(),
     wake_mentions: z.boolean().optional(),
     timeout_ms: timeoutMs,
+    async: z.boolean().optional(),
+    wait_ms: waitMsSchema,
+    record_on_board: z.boolean().default(true),
+    stage: text.optional(),
+    round: z.int().min(1).default(1),
     keepWorktree: z.literal(true).default(true),
+  }),
+  swarm_wait: z.object({
+    member_id: text,
+    run_id: text.optional(),
+    timeout_ms: waitMsSchema,
   }),
   swarm_blind_round: z.object({
     blind_group: text,
     prompts: z.record(z.string().regex(memberIdPattern), text),
     timeout_ms: timeoutMs,
+    wait_ms: waitMsSchema,
   }),
   swarm_resume_feedback: z.object({
     member_ids: z.array(text).min(1),
     summary: text,
     user_verbatim: z.string().min(1),
     timeout_ms: timeoutMs,
+    wait_ms: waitMsSchema,
   }),
   swarm_wake_mentions: z.object({
     event_id: z.int().min(1),
     wake_mentions: z.boolean().optional(),
     timeout_ms: timeoutMs,
+    wait_ms: waitMsSchema,
   }),
   swarm_finish: z.object({}),
 };
@@ -99,13 +118,14 @@ const descriptions = {
   get_worktree_diff: 'Inspect one member’s diff and untracked paths relative to the swarm base.',
   switch_member: 'Coordinator: change an idle member’s agent profile (profile_id) or driver/model/effort settings.',
   swarm_init: 'Create a swarm dynamically by default (coordinator-only, returning configured candidate agent_pool for flexible on-demand dispatch) or from an explicit preset_path / repo roster.yaml.',
-  swarm_status: 'Inspect swarm, active members, and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
+  swarm_status: 'Inspect swarm, active members (including live activity, elapsed_ms, and run_id while working), and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
   add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode). Choose profile_id from agent_pool to match subtask specialty, or specify driver/model/effort directly.',
   remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
-  swarm_dispatch: 'Dispatch one member. Supports target_member_id for verifiers to inspect/test a worker worktree, and wake_mentions to auto-resume @mentioned members (optional timeout_ms 5000–600000, default 150000).',
-  swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID. Reveal separately (optional timeout_ms 5000–600000, default 150000).',
-  swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback (optional timeout_ms 5000–600000, default 150000).',
-  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically (optional timeout_ms 5000–600000, default 150000).',
+  swarm_dispatch: 'Dispatch one member. Supports target_member_id for verifiers, wake_mentions, async:true or bounded wait_ms (1000–120000, default 120000) so long runs (timeout_ms 5000–600000, default 150000) return status="working"+run_id before MCP 180s timeout (continue via swarm_wait). Defaults record_on_board=true (with optional stage/round) to auto-post the reply and return event_id for cast_verdict.finding_ref. Prefer resume=true only for same-stage, same-directory follow-ups; use a fresh session when switching stages (e.g. PRE_AUDIT -> FINAL_AUDIT) or changing target_member_id.',
+  swarm_wait: 'Coordinator: wait up to timeout_ms (1000–120000, default 120000) for an active or recently finished member dispatch. Returns the final result (including event_id) when done, or {status:"working", elapsed_ms, activity} if still running.',
+  swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID. Reveal separately (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000, continue via swarm_wait if still working).',
+  swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000, continue via swarm_wait if still working).',
+  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000).',
   swarm_finish: 'After both approvals, verify integration, remove clean worktrees and mark COMPLETED.',
 };
 const all = { ...schemas, ...control,
@@ -228,8 +248,335 @@ function finish(ctx: ToolContext) {
   return { swarm_id: swarmId, status: 'COMPLETED' };
 }
 
-const resultText = ({ driver, text, durationMs, workspaceModified }: AgentRunResult) =>
-  workspaceModified ? { driver, text, durationMs, workspace_modified: true } : { driver, text, durationMs };
+class StructuredMcpError extends Error {
+  code: string;
+  details: Record<string, unknown>;
+
+  constructor(code: string, message: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.code = code;
+    this.details = details;
+  }
+}
+
+type ManagedOutcome =
+  | { ok: true; payload: Record<string, unknown> }
+  | { ok: false; error: { code: string; message: string; details: Record<string, unknown> } };
+
+type ManagedRun = {
+  key: string;
+  root: string;
+  swarmId: string;
+  memberId: string;
+  runId: string;
+  startedAt: number;
+  timeoutMs: number;
+  blind: boolean;
+  settled: boolean;
+  outcome?: ManagedOutcome;
+  done: Promise<ManagedOutcome>;
+};
+
+const MAX_RECENT_RUNS = 64;
+const activeRuns = new Map<string, ManagedRun>();
+const recentRunsById = new Map<string, ManagedRun>();
+const latestRunByKey = new Map<string, ManagedRun>();
+const backgroundJobs = new Set<Promise<unknown>>();
+
+function runKey(root: string, swarmId: string, memberId: string) {
+  return `${root}\0${swarmId}\0${memberId}`;
+}
+
+function rememberFinishedRun(run: ManagedRun) {
+  if (activeRuns.get(run.key) === run) activeRuns.delete(run.key);
+  recentRunsById.delete(run.runId);
+  recentRunsById.set(run.runId, run);
+  while (recentRunsById.size > MAX_RECENT_RUNS) {
+    const oldest = recentRunsById.keys().next().value;
+    if (oldest === undefined) break;
+    recentRunsById.delete(oldest);
+  }
+  latestRunByKey.delete(run.key);
+  latestRunByKey.set(run.key, run);
+  while (latestRunByKey.size > MAX_RECENT_RUNS) {
+    const oldest = latestRunByKey.keys().next().value;
+    if (oldest === undefined) break;
+    latestRunByKey.delete(oldest);
+  }
+}
+
+async function drainManagedRuns(graceMs = 1500) {
+  const pending: Promise<unknown>[] = [
+    ...[...activeRuns.values()].map(r => r.done),
+    ...backgroundJobs,
+  ];
+  if (!pending.length) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, graceMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isProcessAlive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function precheckMemberIdle(db: DatabaseSync, root: string, memberId: string) {
+  const rows = db.prepare(`SELECT m.swarm_id FROM members m
+    JOIN swarms s ON s.id = m.swarm_id
+    WHERE m.member_id = ? AND m.status = 'working' AND s.status = 'ACTIVE'`).all(memberId);
+  if (!rows.length) return;
+  const pidPath = join(root, '.x-swarm', 'runtime', memberId, 'run.pid');
+  let deadSwarmId: string | null = null;
+  try {
+    const info = lstatSync(pidPath, { throwIfNoEntry: false });
+    if (info?.isFile() && info.nlink === 1) {
+      const parsed = JSON.parse(readFileSync(pidPath, 'utf8'));
+      if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0
+          && parsed.pid !== process.pid && typeof parsed?.swarm_id === 'string' && !isProcessAlive(parsed.pid)) {
+        deadSwarmId = parsed.swarm_id;
+      }
+    }
+  } catch { /* Treat unreadable pid file conservatively as busy. */ }
+  for (const row of rows) {
+    if (!deadSwarmId || String(row.swarm_id) !== deadSwarmId) {
+      throw new BoardError('MEMBER_BUSY', `${memberId} is working`);
+    }
+  }
+}
+
+const TIMED_OUT_WAIT = Symbol('TIMED_OUT_WAIT');
+async function raceWithTimeout<T>(promise: Promise<T>, waitMs: number): Promise<T | typeof TIMED_OUT_WAIT> {
+  if (waitMs <= 0) return TIMED_OUT_WAIT;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof TIMED_OUT_WAIT>(resolve => {
+        timer = setTimeout(() => resolve(TIMED_OUT_WAIT), waitMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function formatDispatchResult(res: AgentRunResult, extra?: { runId?: string; memberId?: string }) {
+  const out: Record<string, unknown> = {
+    driver: res.driver,
+    text: res.text,
+    durationMs: res.durationMs,
+  };
+  if (extra?.runId) {
+    out.status = 'completed';
+    out.run_id = extra.runId;
+  }
+  if (extra?.memberId) out.member_id = extra.memberId;
+  if (res.workspaceModified) out.workspace_modified = true;
+  if (res.boardEventId !== undefined) out.event_id = res.boardEventId;
+  if (res.boardRecorded) out.board_recorded = res.boardRecorded;
+  if (res.boardTruncated) out.board_truncated = true;
+  if (res.reportPath) out.report_path = res.reportPath;
+  return out;
+}
+
+function buildWorkingResponse(
+  root: string,
+  swarmId: string,
+  memberId: string,
+  runId: string | null,
+  startedAt: number | null,
+  timeoutMs: number | null,
+) {
+  const activity = readMemberActivity(root, swarmId, memberId);
+  const elapsed_ms = startedAt !== null && Number.isFinite(startedAt) ? Math.max(0, Date.now() - startedAt) : null;
+  const waitArgs = runId
+    ? `member_id=${JSON.stringify(memberId)}, run_id=${JSON.stringify(runId)}`
+    : `member_id=${JSON.stringify(memberId)}`;
+  return {
+    status: 'working',
+    in_progress: true,
+    run_id: runId,
+    member_id: memberId,
+    elapsed_ms,
+    timeout_ms: timeoutMs,
+    activity,
+    hint: `Member ${memberId} is still running in the background. Call swarm_wait(${waitArgs}) to continue waiting (up to ${Math.round(MCP_SAFE_WAIT_MS / 1000)}s per call) without hitting MCP client timeout.`,
+  };
+}
+
+function unwrapOutcome(outcome: ManagedOutcome) {
+  if (outcome.ok) return outcome.payload;
+  throw new StructuredMcpError(outcome.error.code, outcome.error.message, outcome.error.details);
+}
+
+async function formatManagedFailure(
+  db: DatabaseSync,
+  swarmId: string,
+  memberId: string,
+  runId: string,
+  startedAt: number,
+  error: unknown,
+): Promise<{ code: string; message: string; details: Record<string, unknown> }> {
+  const code = error instanceof StructuredMcpError ? error.code
+    : error instanceof BoardError ? error.code
+    : error instanceof DriverError ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
+    : error instanceof z.ZodError ? 'INVALID_ARGUMENT'
+    : 'TOOL_ERROR';
+  const baseDetails: Record<string, unknown> = error instanceof StructuredMcpError ? { ...error.details }
+    : error instanceof BoardError ? { ...(error.details as Record<string, unknown>) }
+    : error instanceof DriverError ? { driver: error.driver, exitCode: error.exitCode, timed_out: error.timedOut }
+    : {};
+  const message = error instanceof Error ? error.message : String(error);
+  const details: Record<string, unknown> = {
+    ...baseDetails,
+    run_id: runId,
+    member_id: memberId,
+    elapsed_ms: Math.max(0, Date.now() - startedAt),
+  };
+
+  try {
+    if (db.isOpen) {
+      const memberRow = getMember(db, swarmId, memberId);
+      const swarmRow = getSwarm(db, swarmId);
+      const canResume = Boolean(memberRow.session_id?.trim());
+      details.can_resume = canResume;
+      if (memberRow.worktree_path) {
+        const wt = await summarizeWorktreeDirtyState(memberRow.worktree_path, memberRow.branch_name, swarmRow.base_commit);
+        if (wt) {
+          details.worktree_summary = wt;
+          const aheadNote = wt.commits_ahead !== null ? ` (${wt.commits_ahead} commit(s) ahead)` : '';
+          if (!wt.clean) {
+            details.hint = canResume
+              ? `Worktree has ${wt.total_dirty_files} uncommitted change(s)${aheadNote}. Call swarm_dispatch(member_id=${JSON.stringify(memberId)}, resume=true, ...) to finish tests and git commit.`
+              : `Worktree has ${wt.total_dirty_files} uncommitted change(s)${aheadNote}. Start a fresh swarm_dispatch(member_id=${JSON.stringify(memberId)}, ...) in the preserved worktree to finish tests and git commit.`;
+          } else {
+            details.hint = `Worktree is clean${aheadNote}.`
+              + (canResume ? ` Call swarm_dispatch(member_id=${JSON.stringify(memberId)}, resume=true, ...) if follow-up is needed.` : '');
+          }
+        }
+      } else if (canResume && error instanceof DriverError && error.timedOut) {
+        details.hint = `Session was saved before timeout. You can resume with swarm_dispatch(member_id=${JSON.stringify(memberId)}, resume=true, ...), or start a fresh session if switching stages.`;
+      }
+    }
+  } catch { /* Never mask original failure when collecting diagnostics. */ }
+
+  return { code, message, details };
+}
+
+async function startManagedDispatch(params: {
+  root: string;
+  dbPath: string;
+  swarmId: string;
+  memberId: string;
+  prompt: string;
+  dispatchOpts: DispatchOptions;
+}): Promise<ManagedRun> {
+  const { root, dbPath, swarmId, memberId, prompt, dispatchOpts } = params;
+  const runner = await import('../orchestrator/runner.ts');
+  const runId = dispatchOpts.runId ?? randomUUID();
+  const startedAt = Date.now();
+  const timeoutMs = dispatchOpts.timeoutMs ?? MCP_DISPATCH_TIMEOUT_MS;
+  const blind = Boolean(dispatchOpts.blind);
+  const key = runKey(root, swarmId, memberId);
+  const runtimeDir = join(root, '.x-swarm', 'runtime', memberId);
+
+  const jobDb = openBoardDb(dbPath);
+  let reserved = false;
+  let rawPromise: Promise<AgentRunResult>;
+  try {
+    rawPromise = runner.dispatchMember(jobDb, swarmId, memberId, prompt, {
+      ...dispatchOpts,
+      runId,
+      startedAt,
+      timeoutMs,
+      onReserved: () => { reserved = true; },
+    });
+  } catch (syncError) {
+    jobDb.close();
+    throw syncError;
+  }
+
+  if (!reserved) {
+    try {
+      await rawPromise;
+    } finally {
+      if (jobDb.isOpen) jobDb.close();
+    }
+  }
+
+  const run: ManagedRun = {
+    key,
+    root,
+    swarmId,
+    memberId,
+    runId,
+    startedAt,
+    timeoutMs,
+    blind,
+    settled: false,
+    done: null as unknown as Promise<ManagedOutcome>,
+  };
+  activeRuns.set(key, run);
+
+  run.done = (async (): Promise<ManagedOutcome> => {
+    try {
+      const res = await rawPromise;
+      const payload = formatDispatchResult(res, { runId, memberId });
+      const outcome: ManagedOutcome = { ok: true, payload };
+      run.outcome = outcome;
+      run.settled = true;
+      writeLastRunRecord(runtimeDir, {
+        swarm_id: swarmId,
+        member_id: memberId,
+        run_id: runId,
+        started_at: startedAt,
+        finished_at: Date.now(),
+        timeout_ms: timeoutMs,
+        ok: true,
+        result: blind
+          ? { ...payload, text: '[blind draft run completed; call blind_reveal and board_read]' }
+          : payload,
+      });
+      return outcome;
+    } catch (error) {
+      const structured = await formatManagedFailure(jobDb, swarmId, memberId, runId, startedAt, error);
+      const outcome: ManagedOutcome = { ok: false, error: structured };
+      run.outcome = outcome;
+      run.settled = true;
+      writeLastRunRecord(runtimeDir, {
+        swarm_id: swarmId,
+        member_id: memberId,
+        run_id: runId,
+        started_at: startedAt,
+        finished_at: Date.now(),
+        timeout_ms: timeoutMs,
+        ok: false,
+        error: structured,
+      });
+      return outcome;
+    } finally {
+      rememberFinishedRun(run);
+      try { if (jobDb.isOpen) jobDb.close(); } catch { /* ignore */ }
+    }
+  })();
+
+  return run;
+}
+
 async function coordinate(name: string, args: unknown) {
   if (!Object.hasOwn(all, name)) throw new BoardError('UNKNOWN_TOOL', `Unknown tool: ${name}`);
   const { repo_root, swarm_id } = location.parse(args);
@@ -287,10 +634,142 @@ async function coordinate(name: string, args: unknown) {
       throw new BoardError('FORBIDDEN_ROLE', 'Mismatched coordinator binding');
     }
     if (name === 'swarm_status') {
-      const members = db.prepare(`SELECT member_id, role, driver, model, effort, mode, status, worktree_path, branch_name
-        FROM members WHERE swarm_id = ? ORDER BY rowid`).all(swarmId);
+      const rawMembers = db.prepare(`SELECT member_id, role, driver, model, effort, mode, status, worktree_path, branch_name, updated_at
+        FROM members WHERE swarm_id = ? ORDER BY rowid`).all(swarmId) as Array<Record<string, unknown>>;
+      const members = rawMembers.map(m => {
+        const memberId = String(m.member_id);
+        const isWorking = m.status === 'working';
+        const activity = isWorking ? readMemberActivity(root, swarmId, memberId) : null;
+        const active = isWorking ? activeRuns.get(runKey(root, swarmId, memberId)) : undefined;
+        const meta = isWorking ? readMemberRunMeta(root, swarmId, memberId) : null;
+        const startedAt = active?.startedAt ?? meta?.started_at ?? (isWorking ? Date.parse(String(m.updated_at ?? '')) : NaN);
+        const elapsed_ms = isWorking && Number.isFinite(startedAt) ? Math.max(0, Date.now() - startedAt) : null;
+        const run_id = isWorking ? (active?.runId ?? meta?.run_id ?? null) : null;
+        const { updated_at: _updatedAt, ...rest } = m;
+        return { ...rest, activity, elapsed_ms, run_id };
+      });
       const agent_pool = getEnabledAgentPool(readRoleDefaults().defaults);
       return { ...swarm, swarm_id: swarmId, members, agent_pool };
+    }
+    if (name === 'swarm_wait') {
+      const { member_id, run_id, timeout_ms } = control.swarm_wait.parse(args);
+      const memberRow = getMember(db, swarmId, member_id);
+      const waitMs = timeout_ms ?? MCP_SAFE_WAIT_MS;
+      const key = runKey(root, swarmId, member_id);
+
+      if (run_id) {
+        const byId = recentRunsById.get(run_id);
+        if (byId && byId.key === key && byId.settled && byId.outcome) {
+          return unwrapOutcome(byId.outcome);
+        }
+      }
+
+      const active = activeRuns.get(key);
+      if (active) {
+        if (run_id && active.runId !== run_id) {
+          throw new BoardError('RUN_MISMATCH', `Active run for ${member_id} is ${active.runId}, not ${run_id}`, {
+            active_run_id: active.runId,
+            requested_run_id: run_id,
+          });
+        }
+        const raced = await raceWithTimeout(active.done, waitMs);
+        if (raced === TIMED_OUT_WAIT) {
+          return buildWorkingResponse(root, swarmId, member_id, active.runId, active.startedAt, active.timeoutMs);
+        }
+        return unwrapOutcome(raced);
+      }
+
+      if (memberRow.status !== 'working') {
+        const latest = latestRunByKey.get(key);
+        if (latest && latest.settled && latest.outcome && (!run_id || latest.runId === run_id)) {
+          return unwrapOutcome(latest.outcome);
+        }
+        const persisted = readLastRunRecord(root, swarmId, member_id);
+        if (persisted && (!run_id || persisted.run_id === run_id)) {
+          if (persisted.ok && persisted.result) return persisted.result;
+          if (!persisted.ok && persisted.error) {
+            throw new StructuredMcpError(persisted.error.code, persisted.error.message, persisted.error.details);
+          }
+        }
+        if (run_id) {
+          throw new BoardError('UNKNOWN_RUN', `No recorded run ${run_id} for ${member_id}`);
+        }
+        const worktreeSummary = memberRow.worktree_path
+          ? await summarizeWorktreeDirtyState(memberRow.worktree_path, memberRow.branch_name, swarm.base_commit)
+          : null;
+        return {
+          status: memberRow.status,
+          in_progress: false,
+          member_id,
+          can_resume: Boolean(memberRow.session_id?.trim()),
+          ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
+        };
+      }
+
+      // Cross-process fallback: member is marked working by another dispatcher process.
+      const deadline = Date.now() + waitMs;
+      for (;;) {
+        const current = getMember(db, swarmId, member_id);
+        const runMeta = readMemberRunMeta(root, swarmId, member_id);
+        if (current.status !== 'working') {
+          let persisted = readLastRunRecord(root, swarmId, member_id);
+          if ((!persisted || (run_id && persisted.run_id !== run_id)) && Date.now() < deadline) {
+            await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+            persisted = readLastRunRecord(root, swarmId, member_id);
+          }
+          if (persisted && (!run_id || persisted.run_id === run_id)) {
+            if (persisted.ok && persisted.result) return persisted.result;
+            if (!persisted.ok && persisted.error) {
+              throw new StructuredMcpError(persisted.error.code, persisted.error.message, persisted.error.details);
+            }
+          }
+          const worktreeSummary = current.worktree_path
+            ? await summarizeWorktreeDirtyState(current.worktree_path, current.branch_name, swarm.base_commit)
+            : null;
+          return {
+            status: current.status,
+            in_progress: false,
+            member_id,
+            can_resume: Boolean(current.session_id?.trim()),
+            ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
+          };
+        }
+        if (run_id && runMeta?.run_id && runMeta.run_id !== run_id) {
+          throw new BoardError('RUN_MISMATCH', `Active run for ${member_id} is ${runMeta.run_id}, not ${run_id}`, {
+            active_run_id: runMeta.run_id,
+            requested_run_id: run_id,
+          });
+        }
+        if (runMeta && runMeta.pid !== process.pid && !isProcessAlive(runMeta.pid)) {
+          const worktreeSummary = current.worktree_path
+            ? await summarizeWorktreeDirtyState(current.worktree_path, current.branch_name, swarm.base_commit)
+            : null;
+          throw new StructuredMcpError(
+            'PROCESS_EXITED',
+            `Dispatcher process (pid=${runMeta.pid}) for ${member_id} exited unexpectedly while member was working`,
+            {
+              member_id,
+              run_id: runMeta.run_id,
+              stale_pid: runMeta.pid,
+              can_resume: Boolean(current.session_id?.trim()),
+              ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
+              hint: `Re-dispatching ${member_id} will automatically reap the stale working lock.`,
+            },
+          );
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          const rawUpdated = db.prepare('SELECT updated_at FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, member_id)?.updated_at;
+          const startedAt = runMeta?.started_at ?? Date.parse(String(rawUpdated ?? ''));
+          return buildWorkingResponse(
+            root, swarmId, member_id,
+            runMeta?.run_id ?? null,
+            Number.isFinite(startedAt) ? startedAt : null,
+            runMeta?.timeout_ms ?? null,
+          );
+        }
+        await delay(Math.min(300, remaining));
+      }
     }
     if (name === 'swarm_finish') return finish(ctx);
     if (name === 'add_member') {
@@ -337,42 +816,181 @@ async function coordinate(name: string, args: unknown) {
       if (m.role === 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Cannot dispatch a coordinator');
       if (!readonly && m.mode === 'write') requireApproval(ctx, 'PRE_AUDIT');
     };
-    const runner = await import('../orchestrator/runner.ts');
     if (name === 'swarm_dispatch') {
-      const { member_id, prompt, target_member_id, wake_mentions, timeout_ms, ...options } = control.swarm_dispatch.parse(args);
+      const {
+        member_id, prompt, target_member_id, wake_mentions, timeout_ms,
+        async: runAsync, wait_ms, record_on_board, stage, round, ...options
+      } = control.swarm_dispatch.parse(args);
       check(member_id, options.readonly);
-      return resultText(await runner.dispatchMember(db, swarmId, member_id, prompt, {
-        ...options,
-        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
-        targetMemberId: target_member_id,
-        wakeMentions: wake_mentions,
-      }));
+      const run = await startManagedDispatch({
+        root,
+        dbPath: path,
+        swarmId,
+        memberId: member_id,
+        prompt,
+        dispatchOpts: {
+          ...options,
+          timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+          targetMemberId: target_member_id,
+          wakeMentions: wake_mentions,
+          recordOnBoard: record_on_board,
+          stage,
+          round,
+        },
+      });
+      if (runAsync) {
+        return buildWorkingResponse(root, swarmId, member_id, run.runId, run.startedAt, run.timeoutMs);
+      }
+      const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
+      const raced = await raceWithTimeout(run.done, waitBudget);
+      if (raced === TIMED_OUT_WAIT) {
+        return buildWorkingResponse(root, swarmId, member_id, run.runId, run.startedAt, run.timeoutMs);
+      }
+      return unwrapOutcome(raced);
     }
     if (name === 'swarm_wake_mentions') {
-      const { event_id, wake_mentions, timeout_ms } = control.swarm_wake_mentions.parse(args);
-      const woken = await runner.wakeMentionedMembers(db, swarmId, event_id, {
-        keepWorktree: true,
-        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
-        wakeMentions: wake_mentions,
-      });
-      return { event_id, woken: woken.map(w => ({ member_id: w.member_id, resumed: w.resumed, ...resultText(w.result) })) };
+      const { event_id, wake_mentions, timeout_ms, wait_ms } = control.swarm_wake_mentions.parse(args);
+      const runner = await import('../orchestrator/runner.ts');
+      const jobDb = openBoardDb(path);
+      const jobPromise = (async (): Promise<ManagedOutcome> => {
+        try {
+          const woken = await runner.wakeMentionedMembers(jobDb, swarmId, event_id, {
+            keepWorktree: true,
+            timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+            wakeMentions: wake_mentions,
+          });
+          return {
+            ok: true,
+            payload: {
+              event_id,
+              woken: woken.map(w => ({ member_id: w.member_id, resumed: w.resumed, ...formatDispatchResult(w.result) })),
+            },
+          };
+        } catch (error) {
+          const code = error instanceof BoardError ? error.code
+            : error instanceof DriverError ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
+            : 'TOOL_ERROR';
+          const details = error instanceof BoardError ? { ...(error.details as Record<string, unknown>) }
+            : error instanceof DriverError ? { driver: error.driver, exitCode: error.exitCode, timed_out: error.timedOut }
+            : {};
+          return { ok: false, error: { code, message: error instanceof Error ? error.message : String(error), details } };
+        } finally {
+          try { if (jobDb.isOpen) jobDb.close(); } catch { /* ignore */ }
+        }
+      })();
+      backgroundJobs.add(jobPromise);
+      void jobPromise.finally(() => backgroundJobs.delete(jobPromise));
+      const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
+      const raced = await raceWithTimeout(jobPromise, waitBudget);
+      if (raced === TIMED_OUT_WAIT) {
+        const working = db.prepare(`SELECT member_id FROM members WHERE swarm_id = ? AND status = 'working' AND role != 'coordinator' ORDER BY rowid`)
+          .all(swarmId).map(r => String(r.member_id));
+        return {
+          status: 'working',
+          in_progress: true,
+          event_id,
+          working_members: working,
+          hint: 'Mentioned members are still running in the background. Inspect swarm_status or call swarm_wait(member_id=...) for each working member.',
+        };
+      }
+      return unwrapOutcome(raced);
     }
     if (name === 'swarm_blind_round') {
-      const { blind_group, prompts, timeout_ms } = control.swarm_blind_round.parse(args);
+      const { blind_group, prompts, timeout_ms, wait_ms } = control.swarm_blind_round.parse(args);
       const ids = Object.keys(prompts);
       if (ids.length < 2) throw new BoardError('INVALID_ARGUMENT', 'Blind round requires at least two members');
-      for (const id of ids) check(id, true);
-      return (await runner.dispatchBlindRound(db, swarmId, blind_group, prompts, {
-        keepWorktree: true,
-        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
-      })).map(resultText);
+      for (const id of ids) {
+        check(id, true);
+        precheckMemberIdle(db, root, id);
+      }
+      const runs = await Promise.all(ids.map(id => startManagedDispatch({
+        root,
+        dbPath: path,
+        swarmId,
+        memberId: id,
+        prompt: `${prompts[id]}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(blind_group)}, then call board_read.`,
+        dispatchOpts: {
+          readonly: true,
+          blind: true,
+          keepWorktree: true,
+          recordOnBoard: false,
+          timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+        },
+      })));
+      const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
+      const raced = await raceWithTimeout(Promise.all(runs.map(r => r.done)), waitBudget);
+      if (raced === TIMED_OUT_WAIT) {
+        return {
+          status: 'working',
+          in_progress: true,
+          blind_group,
+          members: runs.map(r => r.settled
+            ? { member_id: r.memberId, run_id: r.runId, status: r.outcome?.ok ? 'completed' : 'error' }
+            : buildWorkingResponse(root, swarmId, r.memberId, r.runId, r.startedAt, r.timeoutMs)),
+          hint: 'One or more blind-round members are still running. Call swarm_wait(member_id=..., run_id=...) for each working member, then call blind_reveal.',
+        };
+      }
+      const failures = raced.filter((o): o is Extract<ManagedOutcome, { ok: false }> => !o.ok);
+      if (failures.length === 1) throw new StructuredMcpError(failures[0].error.code, failures[0].error.message, failures[0].error.details);
+      if (failures.length > 1) {
+        throw new StructuredMcpError(failures[0].error.code, failures.map(f => f.error.message).join('; '), {
+          failures: failures.map(f => f.error),
+        });
+      }
+      return raced.map(o => (o as Extract<ManagedOutcome, { ok: true }>).payload);
     }
-    const { member_ids, summary, user_verbatim, timeout_ms } = control.swarm_resume_feedback.parse(args);
+    const { member_ids, summary, user_verbatim, timeout_ms, wait_ms } = control.swarm_resume_feedback.parse(args);
+    if (new Set(member_ids).size !== member_ids.length) {
+      throw new BoardError('INVALID_ARGUMENT', 'Duplicate member_ids');
+    }
     for (const id of member_ids) check(id);
-    return (await runner.resumeWithUserFeedback(db, swarmId, member_ids, summary, user_verbatim, {
-      keepWorktree: true,
-      timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
-    })).map(resultText);
+    immediate(db, () => {
+      requireActive(db, swarmId);
+      for (const id of member_ids) {
+        precheckMemberIdle(db, root, id);
+        const m = getMember(db, swarmId, id);
+        if (!m.session_id?.trim()) throw new BoardError('NO_SESSION', `No session to resume for ${id}`);
+      }
+      appendEvent({ db, swarmId, callerId: 'user' }, 'user_feedback', {
+        summary,
+        user_verbatim,
+        target_members: member_ids,
+      });
+    });
+    const feedbackPrompt = `【上轮汇总结论】\n${summary}\n\n【用户原话（请逐字核对响应）】\n${user_verbatim}`;
+    const runs = await Promise.all(member_ids.map(id => startManagedDispatch({
+      root,
+      dbPath: path,
+      swarmId,
+      memberId: id,
+      prompt: feedbackPrompt,
+      dispatchOpts: {
+        resume: true,
+        keepWorktree: true,
+        recordOnBoard: false,
+        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+      },
+    })));
+    const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
+    const raced = await raceWithTimeout(Promise.all(runs.map(r => r.done)), waitBudget);
+    if (raced === TIMED_OUT_WAIT) {
+      return {
+        status: 'working',
+        in_progress: true,
+        members: runs.map(r => r.settled
+          ? { member_id: r.memberId, run_id: r.runId, status: r.outcome?.ok ? 'completed' : 'error' }
+          : buildWorkingResponse(root, swarmId, r.memberId, r.runId, r.startedAt, r.timeoutMs)),
+        hint: 'One or more resumed members are still running. Call swarm_wait(member_id=..., run_id=...) for each working member.',
+      };
+    }
+    const failures = raced.filter((o): o is Extract<ManagedOutcome, { ok: false }> => !o.ok);
+    if (failures.length === 1) throw new StructuredMcpError(failures[0].error.code, failures[0].error.message, failures[0].error.details);
+    if (failures.length > 1) {
+      throw new StructuredMcpError(failures[0].error.code, failures.map(f => f.error.message).join('; '), {
+        failures: failures.map(f => f.error),
+      });
+    }
+    return raced.map(o => (o as Extract<ManagedOutcome, { ok: true }>).payload);
   } finally { db.close(); }
 }
 
@@ -386,17 +1004,27 @@ startStdioMcpServer({
       const result = member ? await callTool(member, params.name, args) : await coordinate(params.name, args);
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
-      const code = error instanceof BoardError ? error.code
+      const code = error instanceof StructuredMcpError ? error.code
+        : error instanceof BoardError ? error.code
         : error instanceof DriverError ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
         : error instanceof z.ZodError ? 'INVALID_ARGUMENT'
         : 'TOOL_ERROR';
-      const details = error instanceof BoardError ? error.details
+      const details = error instanceof StructuredMcpError ? error.details
+        : error instanceof BoardError ? error.details
         : error instanceof DriverError ? { driver: error.driver, exitCode: error.exitCode, timed_out: error.timedOut }
         : {};
       const message = error instanceof Error ? error.message : String(error);
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: message, code, details }) }] };
     }
   },
-  onSignal: () => terminateActiveChildren(1200),
-  onClose: () => member?.db.close(),
+  onSignal: async () => {
+    await terminateActiveChildren(1200);
+    await drainManagedRuns(1500);
+  },
+  onClose: () => {
+    member?.db.close();
+    if (!member && (activeRuns.size > 0 || backgroundJobs.size > 0)) {
+      void terminateActiveChildren(1200);
+    }
+  },
 });

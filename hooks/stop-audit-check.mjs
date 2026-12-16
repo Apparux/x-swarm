@@ -4,6 +4,52 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 const allow = { decision: 'allow' };
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
 
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+function inspectWorkingMember(xSwarmDir, swarmId, row) {
+  const memberId = String(row.member_id);
+  const rtDir = join(xSwarmDir, 'runtime', memberId);
+  let alive = true;
+  let startedAt = Date.parse(String(row.updated_at ?? ''));
+  try {
+    const pidFile = join(rtDir, 'run.pid');
+    const info = stat(pidFile);
+    if (info?.isFile() && info.nlink === 1 && info.size <= 4096) {
+      const parsed = JSON.parse(readFileSync(pidFile, 'utf8'));
+      if (parsed?.swarm_id === swarmId) {
+        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          alive = isProcessAlive(parsed.pid);
+        }
+        if (typeof parsed.started_at === 'number' && Number.isFinite(parsed.started_at)) {
+          startedAt = parsed.started_at;
+        }
+      }
+    }
+  } catch { /* Treat unreadable pid file conservatively as alive. */ }
+
+  let activityText = '';
+  try {
+    const actFile = join(rtDir, 'activity.json');
+    const info = stat(actFile);
+    if (info?.isFile() && info.nlink === 1 && info.size <= 4096 && Date.now() - info.mtimeMs <= 15 * 60 * 1000) {
+      const parsed = JSON.parse(readFileSync(actFile, 'utf8'));
+      if (parsed?.swarm_id === swarmId && typeof parsed.text === 'string' && parsed.text.trim()) {
+        activityText = parsed.text.replace(/\s+/g, ' ').trim().slice(0, 80);
+      }
+    }
+  } catch { /* Non-fatal telemetry read. */ }
+
+  const elapsedSec = Number.isFinite(startedAt) ? Math.max(0, Math.round((Date.now() - startedAt) / 1000)) : null;
+  return { member_id: memberId, alive, elapsedSec, activityText };
+}
+
 function boardPath(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return;
   const start = resolve(cwd);
@@ -42,7 +88,9 @@ function inspect(path) {
       (SELECT COUNT(*) FROM members WHERE swarm_id = ? AND worktree_path IS NOT NULL) AS open_worktrees,
       (SELECT GROUP_CONCAT(member_id, ' / ') FROM members WHERE swarm_id = ? AND role = 'verifier') AS verifiers`)
       .get(swarm.id, swarm.id, swarm.id);
-    return { swarm, counts: { ...counts, pre_approved: preId > 0, final_approved: preId > 0 && finalId > preId } };
+    const working_members = db.prepare(`SELECT member_id, updated_at FROM members
+      WHERE swarm_id = ? AND status = 'working' AND role != 'coordinator' ORDER BY rowid`).all(swarm.id);
+    return { swarm, counts: { ...counts, working_members, pre_approved: preId > 0, final_approved: preId > 0 && finalId > preId } };
   } finally { db.close(); }
 }
 
@@ -74,11 +122,29 @@ function stop({ cwd, workspacePaths, terminationReason, conversationId, continua
   }
 
   const missing = {};
-  const verifierLabel = counts.verifiers || '只读 Verifier';
-  if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = `缺主控 PRE_AUDIT APPROVE：派 ${verifierLabel} 只读预审，主控逐条 cast_verdict，验证修复后批准`;
-  if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺有效预审之后的主控 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 ${verifierLabel} 复核真实 Diff 与测试回归，主控逐条 cast_verdict，闭环后批准`;
-  if (counts.open_worktrees) missing.OPEN_WORKTREES = `残留 ${counts.open_worktrees} 个 Worktree：确认已提交且合入目标分支，回归通过再 swarm_finish，禁止强删`;
-  if (!Object.keys(missing).length) missing.SWARM_NOT_COMPLETED = '审查已通过但仍 ACTIVE：确认合入与回归结果，调用 swarm_finish 标记 COMPLETED';
+  const workingRows = Array.isArray(counts.working_members) ? counts.working_members : [];
+  if (workingRows.length) {
+    const inspected = workingRows.map(row => inspectWorkingMember(dirname(path), swarm.id, row));
+    const live = inspected.filter(m => m.alive);
+    const labels = inspected.map(m => {
+      if (!m.alive) return `${m.member_id}（进程已退出，疑似异常中断）`;
+      const meta = [];
+      if (m.elapsedSec !== null) meta.push(`已运行 ${m.elapsedSec}s`);
+      if (m.activityText) meta.push(`当前：${m.activityText}`);
+      return meta.length ? `${m.member_id}（${meta.join('，')}）` : m.member_id;
+    });
+    if (live.length) {
+      missing.WORKING_MEMBERS = `成员 ${labels.join('、')} 仍在后台执行中；请调用 swarm_wait(member_id="${live[0].member_id}") 等待其完成或用 swarm_status 查看实时进度，勿直接结束任务（此拦截与审查阶段独立计数，不消耗审查熔断额度）`;
+    } else {
+      missing.WORKING_MEMBERS = `成员 ${labels.join('、')} 仍标记为 working 但后台进程已退出；请调用 swarm_status / swarm_wait 检查状态并续跑或收尾（此拦截与审查阶段独立计数，不消耗审查熔断额度）`;
+    }
+  } else {
+    const verifierLabel = counts.verifiers || '只读 Verifier';
+    if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = `缺主控 PRE_AUDIT APPROVE：派 ${verifierLabel} 只读预审，主控逐条 cast_verdict，验证修复后批准`;
+    if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺有效预审之后的主控 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 ${verifierLabel} 复核真实 Diff 与测试回归，主控逐条 cast_verdict，闭环后批准`;
+    if (counts.open_worktrees) missing.OPEN_WORKTREES = `残留 ${counts.open_worktrees} 个 Worktree：确认已提交且合入目标分支，回归通过再 swarm_finish，禁止强删`;
+    if (!Object.keys(missing).length) missing.SWARM_NOT_COMPLETED = '审查已通过但仍 ACTIVE：确认合入与回归结果，调用 swarm_finish 标记 COMPLETED';
+  }
   const key = `${swarm.id}:${Object.keys(missing).join(',')}`;
   let previous;
   if (hasState) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openBoardDb } from '../src/db/board.ts';
@@ -158,4 +158,55 @@ test('latest row wins on timestamp ties; HALTED hands off, FAILED and legacy DON
     assert.equal(stop({ cwd }).decision, 'allow');
     db.exec("PRAGMA ignore_check_constraints=ON; UPDATE swarms SET status='DONE' WHERE id='new'");
     assert.equal(stop({ cwd }).decision, 'allow');
+  }));
+
+test('active working non-coordinator members get dedicated swarm_wait guidance without consuming audit fuse quota', () =>
+  withBoard((db, cwd, state) => {
+    db.exec(`${active};
+      INSERT INTO members(swarm_id, member_id, role, driver, mode, status, worktree_path)
+      VALUES('s','coordinator','coordinator','agy','verify','working',NULL),
+            ('s','ui_worker','worker','agy','write','working','/wt')`);
+    const rtDir = join(cwd, '.x-swarm/runtime/ui_worker');
+    mkdirSync(rtDir, { recursive: true });
+    writeFileSync(join(rtDir, 'run.pid'), JSON.stringify({
+      pid: process.pid,
+      swarm_id: 's',
+      run_id: 'run-live',
+      started_at: Date.now() - 45_000,
+    }));
+    writeFileSync(join(rtDir, 'activity.json'), JSON.stringify({
+      swarm_id: 's',
+      text: 'Editing …/CopyBadge.tsx',
+      kind: 'tool',
+      updated_at: new Date().toISOString(),
+    }));
+
+    const w1 = stop({ cwd });
+    assert.equal(w1.decision, 'continue');
+    assert.match(w1.reason, /第 1\/3 次.*ui_worker.*swarm_wait\(member_id="ui_worker"\)/);
+    assert.match(w1.reason, /Editing …\/CopyBadge\.tsx/);
+    assert.doesNotMatch(w1.reason, /FINAL_AUDIT APPROVE|Worktree/);
+    assert.equal(JSON.parse(readFileSync(state, 'utf8')).stage_key, 's:WORKING_MEMBERS');
+
+    const w2 = stop({ cwd });
+    assert.match(w2.reason, /第 2\/3 次.*ui_worker/);
+
+    // Once ui_worker finishes, audit gate starts fresh at 1/3 (working blocks never spend audit fuse blocks).
+    // Even though coordinator itself is still marked 'working', it does not trigger WORKING_MEMBERS.
+    db.exec("UPDATE members SET status='waiting' WHERE member_id='ui_worker'");
+    const auditFirst = stop({ cwd });
+    assert.equal(auditFirst.decision, 'continue');
+    assert.match(auditFirst.reason, /第 1\/3 次.*PRE_AUDIT APPROVE/);
+    assert.doesNotMatch(auditFirst.reason, /swarm_wait/);
+
+    // Dead PID on a working member is called out explicitly and still trips the 3-block fuse if stuck.
+    db.exec("UPDATE members SET status='working' WHERE member_id='ui_worker'");
+    writeFileSync(join(rtDir, 'run.pid'), JSON.stringify({ pid: 999999, swarm_id: 's', started_at: Date.now() - 10_000 }));
+    const dead1 = stop({ cwd });
+    assert.match(dead1.reason, /第 1\/3 次.*进程已退出/);
+    assert.match(stop({ cwd }).reason, /第 2\/3 次/);
+    assert.match(stop({ cwd }).reason, /第 3\/3 次/);
+    const tripped = stop({ cwd });
+    assert.equal(tripped.decision, 'allow');
+    assert.match(tripped.stderr, /熔断放行/);
   }));

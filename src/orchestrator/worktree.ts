@@ -76,6 +76,67 @@ export async function listWorktreeCommits(worktreePath: string, baseCommit: stri
   return out.split('\n').map(l => l.trim()).filter(Boolean);
 }
 
+export type WorktreeDirtySummary = {
+  worktree_path: string;
+  branch_name: string | null;
+  clean: boolean;
+  staged: number;
+  modified: number;
+  untracked: number;
+  total_dirty_files: number;
+  dirty_files: string[];
+  commits_ahead: number | null;
+};
+
+export async function summarizeWorktreeDirtyState(
+  worktreePath: string,
+  branchName: string | null = null,
+  baseCommit?: string,
+): Promise<WorktreeDirtySummary | null> {
+  if (!existsSync(worktreePath)) return null;
+  try {
+    const status = await git(worktreePath, ['status', '--porcelain', '--untracked-files=all', '-z'], { detached: false, timeoutMs: 5000 });
+    const entries = status.split('\0');
+    let staged = 0, modified = 0, untracked = 0;
+    const dirtyFiles: string[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      const xy = entry.slice(0, 2);
+      const filePath = entry.slice(3);
+      if (xy === '??') {
+        untracked++;
+      } else {
+        if (xy[0] !== ' ' && xy[0] !== '?') staged++;
+        if (xy[1] !== ' ' && xy[1] !== '?') modified++;
+      }
+      if (filePath) dirtyFiles.push(filePath);
+      if (/[RC]/.test(xy)) i++; // skip original pathname in rename/copy
+    }
+    let commitsAhead: number | null = null;
+    if (baseCommit) {
+      try {
+        const countRaw = await git(worktreePath, ['rev-list', '--count', `${baseCommit}..HEAD`], { detached: false, timeoutMs: 5000 });
+        const parsed = Number.parseInt(countRaw.trim(), 10);
+        if (Number.isInteger(parsed) && parsed >= 0) commitsAhead = parsed;
+      } catch { /* ignore */ }
+    }
+    return {
+      worktree_path: worktreePath,
+      branch_name: branchName,
+      clean: dirtyFiles.length === 0,
+      staged,
+      modified,
+      untracked,
+      total_dirty_files: dirtyFiles.length,
+      dirty_files: dirtyFiles.slice(0, 20),
+      commits_ahead: commitsAhead,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function getWorktreeDiff(worktreePath: string, baseCommit: string, maxBytes = 65536) {
   const bytes = Buffer.from(await git(worktreePath, ['diff', baseCommit], { detached: false }));
   // NUL delimiters preserve spaces, non-ASCII names and literal newlines without Git quoting.

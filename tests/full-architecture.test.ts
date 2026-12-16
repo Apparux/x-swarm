@@ -47,6 +47,8 @@ test('verify mode and coordinator MCP bindings build exact CLI flags across agy,
 
   const codexVerify = getDriver('codex').buildArgs({ prompt: 'test', mode: 'verify', targetDir: wtDir, mcp });
   assert.equal(codexVerify.args[codexVerify.args.indexOf('-s') + 1], 'read-only');
+  assert.ok(codexVerify.args.includes('approval_policy="never"'));
+  assert.ok(!codexVerify.args.includes('--dangerously-bypass-approvals-and-sandbox'));
 
   // Coordinator MCP binding: exposes --coordinator and all coordinator tools
   const coordMcp = { ...mcp, memberId: 'coordinator', runtimeDir: join(root, '.x-swarm/runtime/coordinator'), coordinator: true };
@@ -62,7 +64,9 @@ test('verify mode and coordinator MCP bindings build exact CLI flags across agy,
   }
 
   const codexCoord = getDriver('codex').buildArgs({ prompt: 'lead', mode: 'verify', targetDir: root, mcp: coordMcp });
+  assert.ok(codexCoord.args.includes('approval_policy="never"'));
   assert.ok(codexCoord.args.includes(`mcp_servers.x_swarm.args=${JSON.stringify([coordMcp.serverScriptPath, '--coordinator'])}`));
+  assert.ok(codexCoord.args.includes('mcp_servers.x_swarm.tools.swarm_wait.approval_mode="approve"'));
   assert.ok(codexCoord.args.includes('mcp_servers.x_swarm.tools.swarm_wake_mentions.approval_mode="approve"'));
   assert.ok(!codexCoord.args.some(a => a.startsWith('mcp_servers.x_swarm.env=')));
 });
