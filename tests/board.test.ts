@@ -122,7 +122,7 @@ test('verdict guard, transaction rollback, distinct rounds per stage and zero-di
 
 test('keepWorktree cleans an unbound checkout and allows the same member to rebuild immediately', async t => {
   const { db, root, swarmId } = await setup(t);
-  const path = join(root, '.x-swarm/wt', a);
+  const path = join(root, '.x-swarm/wt', swarmId, a);
   const driver = getDriver('claude');
   const run = t.mock.method(driver, 'run', async () => ({
     driver: driver.name, sessionId: 'ok', text: '', rawStdout: '', rawStderr: '', exitCode: 0, durationMs: 1,

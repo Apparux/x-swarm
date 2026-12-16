@@ -17,7 +17,10 @@ export async function createWorktree(repoRoot: string, swarmId: string, memberId
   const parent = join(realpathSync(repoRoot), '.x-swarm', 'wt');
   mkdirSync(parent, { recursive: true });
   if (realpathSync(parent) !== parent) throw new Error('Unexpected worktree parent');
-  const worktreePath = join(parent, memberId);
+  const swarmDir = join(parent, swarmId);
+  mkdirSync(swarmDir, { recursive: true });
+  if (realpathSync(swarmDir) !== swarmDir) throw new Error('Unexpected worktree parent');
+  const worktreePath = join(swarmDir, memberId);
   const branchName = `x-swarm/${swarmId}/${memberId}`;
   if ((await git(repoRoot, ['branch', '--list', branchName])).trim()) throw new Error(`Branch already exists: ${branchName}`);
   try {
@@ -93,9 +96,12 @@ export async function getWorktreeDiff(worktreePath: string, baseCommit: string, 
 export async function cleanupWorktree(repoRoot: string, worktreePath: string, branchName: string) {
   const [, swarmId, memberId] = branchName.split('/');
   const parent = join(realpathSync(repoRoot), '.x-swarm', 'wt');
+  const swarmDir = join(parent, swarmId);
   worktreePath = resolve(worktreePath);
+  const allowed = [join(swarmDir, memberId), join(parent, memberId)];
   if (!/^x-swarm\/[a-zA-Z0-9_-]+\/[a-z0-9][a-z0-9_-]{0,31}$/.test(branchName) ||
-      worktreePath !== join(parent, memberId) || (existsSync(parent) && realpathSync(parent) !== parent)) {
+      !allowed.includes(worktreePath) || (existsSync(parent) && realpathSync(parent) !== parent) ||
+      (worktreePath === join(swarmDir, memberId) && existsSync(swarmDir) && realpathSync(swarmDir) !== swarmDir)) {
     throw new Error('Refusing to clean an unrelated worktree');
   }
   const list = await git(repoRoot, ['worktree', 'list', '--porcelain', '-z']);

@@ -376,22 +376,24 @@ export async function readDiffs({ roots, swarmId }: Selection, params = new URLS
     throw boardError(e);
   } finally { db.close(); }
 
+  const id = String(swarm!.id);
   const baseCommit = String(swarm!.base_commit);
   const wtParent = join(repo_root!, '.x-swarm', 'wt');
   const { getWorktreeDiff, listWorktreeCommits } = rows.length ? await import('../orchestrator/worktree.ts') : { getWorktreeDiff: null, listWorktreeCommits: null };
   const diffs = await Promise.all(rows.map(async m => {
     const memberId = String(m.member_id);
     const wtPath = String(m.worktree_path);
-    const expected = join(wtParent, memberId);
+    const allowed = [join(wtParent, id, memberId), join(wtParent, memberId)];
     let error: string | null = null;
     try {
       const info = stat(wtPath);
-      if (!info?.isDirectory() || realpathSync(wtPath) !== expected) {
+      const real = info?.isDirectory() ? realpathSync(wtPath) : null;
+      if (!real || !allowed.includes(real)) {
         throw new Error('Worktree missing or outside managed directory');
       }
       const [diffRes, commits] = await Promise.all([
-        getWorktreeDiff!(expected, baseCommit, maxBytes),
-        listWorktreeCommits!(expected, baseCommit),
+        getWorktreeDiff!(real, baseCommit, maxBytes),
+        listWorktreeCommits!(real, baseCommit),
       ]);
       return {
         member_id: memberId,

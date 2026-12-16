@@ -52,4 +52,4 @@ disable-model-invocation: true
 
 ## 任一阶段 HALTED：立即交还用户
 
-同阶段 `ACCEPT_FIX` 满 3 个不同轮次即熔断。见 `halted: true` 或 `HALTED` 立即停止派单与写入，不轮询、不再消耗子代理配额。只读 `board_read`、`swarm_status` 汇总三轮分歧、分支和剩余风险。请用户决定：① 拍板后人工重置或新开一轮；② 人工恢复或新建后按指示 `switch_member` 换人重做；③ 放弃并授权人工清理。等待决定，不把熔断当完成。
+同阶段 `ACCEPT_FIX` 满 3 个不同轮次即熔断。见 `halted: true` 或 `HALTED` 立即停止派单与写入，不轮询、不再消耗子代理配额。只读 `board_read`、`swarm_status` 汇总三轮分歧、分支和剩余风险。请用户决定：① 拍板后人工重置或新开一轮；② 人工恢复或新建后按指示 `switch_member` 换人重做；③ 放弃并授权人工清理。等待决定，不把熔断当完成。新建写成员 Worktree 按 Swarm 隔离在 `.x-swarm/wt/<swarm_id>/<member_id>`（兼容存量 `.x-swarm/wt/<member_id>` 绑定），因此 `HALTED` 保留的 Worktree 不会阻塞新 Swarm 复派同名成员。

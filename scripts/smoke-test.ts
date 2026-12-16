@@ -58,7 +58,7 @@ async function smoke() {
     const codexSession = member(b).session_id;
     assert.ok(session && codexSession);
     for (const [worker, file] of [[a, 'alpha'], [b, 'beta']]) {
-      const wt = join(root, '.x-swarm/wt', worker);
+      const wt = join(root, '.x-swarm/wt', id, worker);
       assert.equal(member(worker).worktree_path, wt);
       const diff = await call('get_worktree_diff', { member_id: worker });
       assert.deepEqual(diff.untracked_files, [`${file}.txt`]);

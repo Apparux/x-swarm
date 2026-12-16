@@ -10,7 +10,7 @@ test('failed post-checkout restores the branch and path for immediate reuse with
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-add-'));
   const hook = join(root, '.git/hooks/post-checkout');
   const branch = 'x-swarm/s/worker-a';
-  const path = join(root, '.x-swarm/wt/worker-a');
+  const path = join(root, '.x-swarm/wt/s/worker-a');
   try {
     await initRepo(root);
     const base = (await git(root, 'rev-parse', 'HEAD')).trim();
@@ -28,7 +28,7 @@ test('failed post-checkout restores the branch and path for immediate reuse with
     const wt = await create();
     try {
       assert.equal(wt.worktreePath, path);
-      await assert.rejects(cleanupWorktree(root, path, 'x-swarm/other/worker-a'), /branch mismatch/);
+      await assert.rejects(cleanupWorktree(root, path, 'x-swarm/other/worker-a'), /unrelated worktree/);
       await git(path, 'switch', '--detach');
     } finally { await cleanupWorktree(root, path, branch); }
     assert.ok(!existsSync(path));
@@ -53,7 +53,7 @@ test('worktree add timeout kills its hanging post-checkout hook and cleans the c
       return true;
     });
     assert.ok(performance.now() - start < timeoutMs + 3000 + 500, 'waited for hook instead of killing its group');
-    assert.ok(!existsSync(join(root, '.x-swarm/wt/worker-a')));
+    assert.ok(!existsSync(join(root, '.x-swarm/wt/s/worker-a')));
     await assertClean(root);
   } finally { rmSync(root, { recursive: true }); }
 });
@@ -95,7 +95,7 @@ test('parallel worktrees: baseline, committed + dirty diff, UTF-8 boundary, untr
     for (const [i, tree] of trees.entries()) {
       const id = i ? 'worker-b' : 'worker-a';
       const dir = tree.worktreePath;
-      assert.equal(dir, join(root, '.x-swarm/wt', id));
+      assert.equal(dir, join(root, '.x-swarm/wt', 's', id));
       assert.equal(tree.branchName, `x-swarm/s/${id}`);
       assert.equal((await git(dir, 'branch', '--show-current')).trim(), tree.branchName);
       assert.equal((await git(dir, 'rev-parse', 'HEAD')).trim(), base);
