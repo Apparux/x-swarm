@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Member } from '../db/board.ts';
@@ -57,11 +58,14 @@ export function resolveMemberTargetDir(member: Pick<Member, 'mode' | 'worktree_p
 }
 
 export async function snapshotWorktreeState(dir: string) {
-  const [head, status] = await Promise.all([
+  const [head, status, diff, cachedDiff] = await Promise.all([
     git(dir, ['rev-parse', 'HEAD'], { detached: false }),
-    git(dir, ['status', '--porcelain', '--untracked-files=all', '-z'], { detached: false }),
+    git(dir, ['-c', 'core.excludesfile=', 'status', '--porcelain', '--untracked-files=all', '-z'], { detached: false }),
+    git(dir, ['diff', '--no-ext-diff', '--binary'], { detached: false }),
+    git(dir, ['diff', '--cached', '--no-ext-diff', '--binary'], { detached: false }),
   ]);
-  return `${head.trim()}\n${status}`;
+  const digest = createHash('sha256').update(diff).update('\0').update(cachedDiff).digest('hex');
+  return `${head.trim()}\n${digest}\n${status}`;
 }
 
 export async function listWorktreeCommits(worktreePath: string, baseCommit: string, limit = 20) {

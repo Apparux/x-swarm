@@ -216,8 +216,9 @@ export async function createSidecarServer(options: { port?: number; repoRoot?: s
   if (options.lazyBackend) void loadBackend().catch(() => {});
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing TCP address');
-  function close() {
+  async function close() {
     hub.close();
+    if (loadedBackend) await loadedBackend.snapshot.shutdownBackgroundTasks(1200);
     return new Promise<void>(resolve => {
       server.close(() => resolve());
       server.closeAllConnections();

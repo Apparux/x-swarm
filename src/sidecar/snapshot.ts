@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from '../vendor/zod.mjs';
-import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, openBoardDb, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
+import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
 import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
 import { schemas } from '../mcp/tools.ts';
 import { readRoleDefaults, resolveMemberAgent } from '../orchestrator/defaults.ts';
@@ -428,6 +428,41 @@ export async function readDiffs({ roots, swarmId }: Selection, params = new URLS
   return { empty: false, reason: null, repo_root, swarm_id: String(swarm!.id), base_commit: baseCommit, diffs };
 }
 
+const backgroundTasks = new Set<Promise<void>>();
+
+function trackBackground(task: Promise<void>) {
+  backgroundTasks.add(task);
+  void task.finally(() => backgroundTasks.delete(task));
+}
+
+export async function shutdownBackgroundTasks(graceMs = 1500): Promise<void> {
+  if (!backgroundTasks.size) return;
+  try {
+    const { terminateActiveChildren } = await import('../drivers/spawn.ts');
+    await terminateActiveChildren(graceMs);
+  } catch { /* ignore */ }
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.allSettled([...backgroundTasks]),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, 1000); timer.unref?.(); }),
+  ]);
+  if (timer) clearTimeout(timer);
+}
+
+// Open an existing board.db without creating directories/tables or switching journal_mode (CR-01).
+function openExistingBoardDb(dbPath: string) {
+  const info = stat(dbPath);
+  if (!info?.isFile() || info.nlink !== 1) throw new BoardError('UNKNOWN_SWARM', 'Missing board database');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;');
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 const boardPostInput = z.object({
   content: z.string().trim().min(1).refine(v => Buffer.byteLength(v, 'utf8') <= 65536, '正文超过 64 KiB'),
   stage: z.string().trim().min(1).default('default'),
@@ -468,29 +503,32 @@ export function postBoardMessage(input: unknown, onWakeUpdate?: (root: string) =
 
   if (result.waking.length > 0) {
     const dbPath = join(root, '.x-swarm', 'board.db');
-    void (async () => {
-      const db = openBoardDb(dbPath);
+    trackBackground((async () => {
+      let db: DatabaseSync | null = null;
       try {
         const { wakeMentionedMembers } = await import('../orchestrator/runner.ts');
+        db = openExistingBoardDb(dbPath);
         await wakeMentionedMembers(db, result.swarm_id, result.event_id, {
           keepWorktree: true,
           includeCoordinator: parsed.include_coordinator,
           wakeMentions: true,
         });
       } catch (error) {
-        try {
-          immediate(db, () => {
-            appendEvent({ db, swarmId: result.swarm_id, callerId: 'system' }, 'message', {
-              content: `@mention 自动唤醒失败：${error instanceof Error ? error.message : String(error)}`,
-              metadata: { action: 'mention_wake_error', event_id: result.event_id },
-            }, { stage: parsed.stage, round: parsed.round });
-          });
-        } catch { /* ignore */ }
+        if (db?.isOpen) {
+          try {
+            immediate(db, () => {
+              appendEvent({ db: db!, swarmId: result.swarm_id, callerId: 'system' }, 'message', {
+                content: `@mention 自动唤醒失败：${error instanceof Error ? error.message : String(error)}`,
+                metadata: { action: 'mention_wake_error', event_id: result.event_id },
+              }, { stage: parsed.stage, round: parsed.round });
+            });
+          } catch { /* ignore */ }
+        }
       } finally {
-        db.close();
-        onWakeUpdate?.(root);
+        try { if (db?.isOpen) db.close(); } catch { /* ignore */ }
+        try { onWakeUpdate?.(root); } catch { /* ignore */ }
       }
-    })();
+    })());
   }
   return { root, result };
 }
@@ -519,34 +557,37 @@ export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string)
   });
 
   const dbPath = join(root, '.x-swarm', 'board.db');
-  void (async () => {
-    const db = openBoardDb(dbPath);
+  trackBackground((async () => {
+    let db: DatabaseSync | null = null;
     try {
       const [{ buildCoordinatorPrompt }, { dispatchCoordinator }] = await Promise.all([
         import('../orchestrator/coordinator.ts'),
         import('../orchestrator/runner.ts'),
       ]);
+      db = openExistingBoardDb(dbPath);
       const prompt = result.resumed && parsed.instruction
         ? parsed.instruction
         : buildCoordinatorPrompt(root, result.swarm_id, result.goal, parsed.instruction);
-      onUpdate?.(root);
+      try { onUpdate?.(root); } catch { /* ignore */ }
       await dispatchCoordinator(db, result.swarm_id, prompt, {
         resume: result.resumed,
         mode: parsed.mode,
       });
     } catch (error) {
-      try {
-        immediate(db, () => {
-          appendEvent({ db, swarmId: result.swarm_id, callerId: 'coordinator' }, 'message', {
-            content: `主控（${result.driver}）执行失败：${error instanceof Error ? error.message : String(error)}`,
-            metadata: { action: 'coordinator_run_error', driver: result.driver },
+      if (db?.isOpen) {
+        try {
+          immediate(db, () => {
+            appendEvent({ db: db!, swarmId: result.swarm_id, callerId: 'coordinator' }, 'message', {
+              content: `主控（${result.driver}）执行失败：${error instanceof Error ? error.message : String(error)}`,
+              metadata: { action: 'coordinator_run_error', driver: result.driver },
+            });
           });
-        });
-      } catch { /* ignore */ }
+        } catch { /* ignore */ }
+      }
     } finally {
-      db.close();
-      onUpdate?.(root);
+      try { if (db?.isOpen) db.close(); } catch { /* ignore */ }
+      try { onUpdate?.(root); } catch { /* ignore */ }
     }
-  })();
+  })());
   return { root, result };
 }

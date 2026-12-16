@@ -2,9 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { assertClean, git, initRepo, peer, trackChildren } from '../scripts/smoke-test.ts';
+import { assertClean, createMcpClient, git, initRepo, peer, trackChildren } from './helpers.ts';
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
 import { X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS } from '../src/drivers/types.ts';
 import { createWorktree } from '../src/orchestrator/worktree.ts';
@@ -13,8 +11,11 @@ type Call = (name: string, args?: Record<string, unknown>, error?: string) => Pr
 async function withControl(run: (call: Call, db: ReturnType<typeof openBoardDb>, root: string, id: string) => Promise<void>) {
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-control-'));
   const children = trackChildren();
-  const client = new Client({ name: 'm2-test', version: '1' });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [resolve('src/mcp/server.ts'), '--coordinator'] });
+  const { client, transport } = createMcpClient({
+    name: 'm2-test',
+    command: process.execPath,
+    args: [resolve('src/mcp/server.ts'), '--coordinator'],
+  });
   const call: Call = async (name, args = {}, error) => {
     const result = await client.callTool({ name, arguments: { repo_root: root, ...args } });
     assert.ok(Array.isArray(result.content));
@@ -214,11 +215,11 @@ test('dynamic swarm_init starts coordinator-only and add_member/remove_member ro
     ],
     verifier: { driver: 'claude', model: 'opus', effort: 'max' },
   }));
-  const client = new Client({ name: 'm4-test', version: '1' });
-  const transport = new StdioClientTransport({
+  const { client, transport } = createMcpClient({
+    name: 'm4-test',
     command: process.execPath,
     args: [resolve('src/mcp/server.ts'), '--coordinator'],
-    env: { ...process.env, X_SWARM_DEFAULTS_PATH: defaultsPath },
+    env: { X_SWARM_DEFAULTS_PATH: defaultsPath },
   });
   const call: Call = async (name, args = {}, error) => {
     const result = await client.callTool({ name, arguments: { repo_root: root, ...args } });

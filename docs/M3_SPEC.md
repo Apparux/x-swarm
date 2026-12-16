@@ -1,12 +1,35 @@
-# x-swarm M3 工程规格说明书（Antigravity App 原生右侧栏 Sidecar UI 看板）
+# x-swarm M3 工程规格说明书（Antigravity App 原生右侧栏 Sidecar UI 看板 · 已同步 v0.4.0+ 演进）
 
-> **状态**：待人工拍板（Spec Freeze 前，仅工程方案文档，未写业务代码）
-> **前置基线**：M1 最小可运行内核 + M2 Antigravity 原生插件封装与 `/xswarm` 强控流程均已合入 `main` 并打标签 `v0.2.0-m2`（39/39 自动化测试通过，`agy plugin validate . --strict --json` 0 error / 0 warning）
-> **本机实测环境**（2026-12-15）：
-> - `Antigravity.app`: `2.40.0`（`/Applications/Antigravity.app`）
-> - `Antigravity Helper`（Sidecar 实际运行时）: Electron `44.9.1` / 内置 **Node `v24.22.0`**
-> - `agy` CLI: `1.5.30`（`<HOME>/.local/bin/agy`）
-> - 系统 `node`: `v25.9.0`（原生 TS 类型剥离、内置 `node:sqlite` `DatabaseSync`、内置 `node:test`）
+> **状态**：`v0.3.0-m3` 历史交付基线（已归档）· **已于 2026-12-16 同步 `v0.4.0+` 当前生效基线**
+> **前置基线**：M1 + M2 合入 `main`（`v0.2.0-m2`）时编写
+> **原始本机实测环境**（2026-12-15）：
+> - `Antigravity.app`: `2.40.0`（`Antigravity Helper` Electron `44.9.1` / 内置 Node `v24.22.0`）
+> - `agy` CLI: `1.5.30`（现 `1.5.31`）；系统 `node`: `v25.9.0`
+
+---
+
+## 0. v0.4.0+ 演进同步说明（当前生效基线）
+
+下文 §1–§9 保留 `v0.3.0-m3` 初版看板设计记录；自 `v0.4.0` 起，Sidecar 已正式演进为**原生全宽看板 + 本地控制面（保留并加固）**，后续审查与开发请以本节为准，**严禁以旧 M3 行数预算或早期只读边界倒退裁剪功能**：
+
+### 已被 v0.4.0+ 演进取代的早期条款（不再作为违规或剪枝依据）
+1. **定位升级为“实时看板 + 本地控制面”**：除原有 `GET /api/swarm`、`/messages`、`/raw`、`/events` 与 `POST /api/swarm/member` 外，正式纳入并加固：
+   - 动态编队：`POST /api/swarm/member/add`、`POST /api/swarm/member/remove`
+   - 发帖与 `@mention` 唤醒：`POST /api/swarm/board/post`
+   - 侧边栏主控执行：`POST /api/swarm/coordinator/run`
+   - Worktree Diff 检视：`GET /api/swarm/diffs`
+   - 本机 CLI 模型目录与默认角色策略：`GET /api/swarm/catalog`、`POST /api/swarm/catalog/refresh`、`GET/POST /api/swarm/defaults`
+2. **6 大视图与原生对齐富可视化**：由 4 Tab + Raw 抽屉升级为 **Overview / Board / Members / Graph / Diff / Raw** 6 Tab；正式引入时间轴回放（`graph.js`）、像素蜜蜂精灵与蜂巢视图（`bees.js`）及多色 `assets/logo.svg`；为兼容宿主 Webview 环境采用经典 `<script>` 加载（`tests/sidecar-http.test.ts` 显式断言禁止 `type="module"`）。
+3. **实时活动流与 `fs.watch` 加速**：消费 `.x-swarm/runtime/<id>/activity.json` 临时活动文件展示成员实时步骤，并结合轻量文件监听降低 SSE 延迟（注意不得递归监听 `.x-swarm/wt/*`）。
+4. **M3 阶段性体量预算已归档**：原“6–10 文件 / 600–1,200 行”仅适用于 `v0.3.0-m3` 初版看板（当时 9 文件 1,034 行）；当前 v0.4.0+ 共 10 文件 ~6,815 行，不以旧行数红线评判或剪枝。
+
+### 持续生效的永久硬约束（严禁违背）
+- **严格回环与零重型依赖**：仅绑定 `127.0.0.1`；零前端构建链（无 React/Vue/Vite/Tailwind/D3）；零新增第三方后端依赖（无 Express/chokidar）。
+- **前端零 XSS 汇点 + 严格 CSP**：全程禁用 `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `eval`。
+- **盲思物理脱敏**：`blind_locked = 1` 草案在 `/messages`、`/raw`、SSE 及前端均不得泄露正文。
+- **只读零副作用与 CR-01**：读接口与后台异步任务均不得初始化建库/建表或切换 WAL；关闭态无 WAL 库走 `?immutable=1`。
+- **插件清单规范**：`sidecar.json` 保持 `SIDECAR_UI_ENTRYPOINT_AUX_PANE` 且省略 `agent_permissions`，`plugin.json` 严禁 `"sidecars"`，通过 `agy plugin validate . --strict --json`。
+- **优雅关闭与控制面安全**：`SIGTERM`/`SIGINT` 立即关闭 SSE、定时器、Watcher 并回收后台 CLI 进程组，退出码 `0`；执行类与写接口须持续加固 Token 鉴权、Origin 校验与 `repo_root` 边界。
 
 ---
 
@@ -505,7 +528,9 @@ Sidecar 是插件级常驻单进程（整个 Antigravity App 共享一个实例�
 
 ## 8. Explicit Non-Goals（M3 严禁实现与防过度设计红线）
 
-### 8.1 核心红线（必须严格遵守）
+> **同步说明（v0.4.0+）**：下表第 **3** 条（允许临时 `activity.json` 活动摘要，仍禁建第二套 DB 或 `narrator`）、第 **4** 条（升级为本地单工作区控制面并加固鉴权，仍禁远程公网/多租户/多项目大盘）、第 **5、6** 条（M3 初版不改 M1 及 600–1,200 行预算已归档）及第 **10** 条（时间轴回放与像素蜜蜂已在 v0.4.0 正式引入，仍禁 GIF 导出、沙箱自定义 HTML 与远程多机桥接）已按顶部 **§0** 更新；第 **1、2、7、8、9** 条继续严格生效。
+
+### 8.1 核心红线（M3 初始版本记录）
 
 1. **严禁引入前端构建链与重型框架**：禁止 React / Vue / Svelte / Next.js / Vite / Webpack / esbuild 前端打包 / Tailwind / D3 / Cytoscape；前端一律使用零构建的原生 HTML + ES Module JS + 极简 CSS。
 2. **严禁新增第三方后端依赖**：禁止引入 Express / Fastify / Koa / Socket.io / `chokidar` 等库；服务端直接使用 Node 原生 `http` 与现有 SQLite 驱动，M3 新增第三方 npm 依赖必须为 **0**。

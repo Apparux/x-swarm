@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import { constants } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { assertClean, git, initRepo } from '../scripts/smoke-test.ts';
+import { assertClean, git, initRepo } from './helpers.ts';
 import { getDriver } from '../src/drivers/index.ts';
 import { DriverError, type AgentRunRequest } from '../src/drivers/types.ts';
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';

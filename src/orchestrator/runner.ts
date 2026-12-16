@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -109,6 +109,85 @@ function createActivityWriter(runtimeDir: string, swarmId: string) {
   };
 }
 
+function runPidPath(repoRoot: string, memberId: string) {
+  return join(repoRoot, '.x-swarm', 'runtime', memberId, 'run.pid');
+}
+
+function writeRunPid(repoRoot: string, swarmId: string, memberId: string) {
+  try {
+    const dir = join(repoRoot, '.x-swarm', 'runtime', memberId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(runPidPath(repoRoot, memberId), JSON.stringify({ pid: process.pid, swarm_id: swarmId }), { mode: 0o600 });
+  } catch { /* Best-effort liveness marker. */ }
+}
+
+function clearRunPid(repoRoot: string, swarmId: string, memberId: string) {
+  const file = runPidPath(repoRoot, memberId);
+  try {
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info?.isFile() || info.nlink !== 1) return;
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed?.pid === process.pid && parsed?.swarm_id === swarmId) rmSync(file, { force: true });
+  } catch { /* Ignore cleanup failure. */ }
+}
+
+function isProcessAlive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function assertMemberIdle(db: DatabaseSync, repoRoot: string, memberId: string) {
+  // Only ACTIVE swarms can hold a live working slot; ignore stale rows from HALTED/COMPLETED/FAILED swarms.
+  const rows = db.prepare(`SELECT m.swarm_id FROM members m
+    JOIN swarms s ON s.id = m.swarm_id
+    WHERE m.member_id = ? AND m.status = 'working' AND s.status = 'ACTIVE'`).all(memberId);
+  if (!rows.length) return;
+  const file = runPidPath(repoRoot, memberId);
+  let deadSwarmId: string | null = null;
+  try {
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (info?.isFile() && info.nlink === 1) {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0
+          && parsed.pid !== process.pid && typeof parsed?.swarm_id === 'string' && !isProcessAlive(parsed.pid)) {
+        deadSwarmId = parsed.swarm_id;
+      }
+    }
+  } catch { /* Treat unreadable pid file conservatively as busy. */ }
+  let stillBusy = false;
+  for (const row of rows) {
+    const sid = String(row.swarm_id);
+    if (deadSwarmId && sid === deadSwarmId) {
+      db.prepare(`UPDATE members SET status = 'error', updated_at = ${now}
+        WHERE swarm_id = ? AND member_id = ? AND status = 'working'`).run(sid, memberId);
+      try { rmSync(file, { force: true }); } catch { /* ignore */ }
+    } else {
+      stillBusy = true;
+    }
+  }
+  if (stillBusy) throw new BoardError('MEMBER_BUSY', `${memberId} is working`);
+}
+
+function writeCoordinatorRunToken(runtimeDir: string, swarmId: string, token: string) {
+  mkdirSync(runtimeDir, { recursive: true });
+  writeFileSync(join(runtimeDir, 'coordinator-run.json'),
+    JSON.stringify({ swarm_id: swarmId, token, pid: process.pid }), { mode: 0o600 });
+}
+
+function clearCoordinatorRunToken(runtimeDir: string, token: string) {
+  const file = join(runtimeDir, 'coordinator-run.json');
+  try {
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info?.isFile() || info.nlink !== 1) return;
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed?.token === token) rmSync(file, { force: true });
+  } catch { /* Ignore cleanup failure. */ }
+}
+
 export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId: string, prompt: string,
                                      opts: DispatchOptions = {}): Promise<AgentRunResult> {
   const ids = [swarmId, memberId] as const;
@@ -116,9 +195,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     const swarm = requireActive(db, swarmId);
     const member = getMember(db, ...ids);
     // runtime/<member_id> is shared by swarms in one repo. Never overwrite a live MCP binding.
-    if (db.prepare("SELECT 1 FROM members WHERE member_id = ? AND status = 'working'").get(memberId)) {
-      throw new BoardError('MEMBER_BUSY', `${memberId} is working`);
-    }
+    assertMemberIdle(db, swarm.repo_root, memberId);
     const resumeSessionId = opts.resume ? requireSession(member.session_id, memberId) : undefined;
     let targetWorktreePath: string | null = null;
     if (opts.targetMemberId) {
@@ -132,13 +209,14 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     return { swarm, member, resumeSessionId, targetWorktreePath, lastEventId };
   });
   const repoRoot = swarm.repo_root;
-  const mode: DriverMode = opts.readonly ? (member.mode === 'verify' ? 'verify' : 'readonly') : member.mode;
+  const mode: DriverMode = opts.readonly ? 'readonly' : member.mode;
   let keepWorktree = Boolean(opts.keepWorktree);
   let worktreeBound = Boolean(member.worktree_path);
   let result: AgentRunResult | undefined;
   let runError: unknown;
   let cleanupError: unknown;
   try {
+    writeRunPid(repoRoot, swarmId, memberId);
     if (mode === 'write' && !member.worktree_path) {
       keepWorktree = false;
       const wt = await createWorktree(repoRoot, swarmId, memberId, swarm.base_commit);
@@ -187,6 +265,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     runError = error;
     throw error;
   } finally {
+    clearRunPid(repoRoot, swarmId, memberId);
     clearMemberActivity(join(repoRoot, '.x-swarm', 'runtime', memberId));
     try {
       if (mode === 'write' && !keepWorktree && member.worktree_path && member.branch_name) {
@@ -308,9 +387,7 @@ export async function dispatchCoordinator(
     const swarm = requireActive(db, swarmId);
     const member = getMember(db, ...ids);
     if (member.role !== 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Mismatched coordinator role');
-    if (db.prepare("SELECT 1 FROM members WHERE member_id = 'coordinator' AND status = 'working'").get()) {
-      throw new BoardError('MEMBER_BUSY', 'coordinator is working');
-    }
+    assertMemberIdle(db, swarm.repo_root, 'coordinator');
     const resumeSessionId = opts.resume ? requireSession(member.session_id, 'coordinator') : undefined;
     db.prepare(`UPDATE members SET status = 'working', updated_at = ${now} WHERE swarm_id = ? AND member_id = ?`)
       .run(...ids);
@@ -319,11 +396,14 @@ export async function dispatchCoordinator(
   const repoRoot = swarm.repo_root;
   // Default coordinator execution mode is 'verify': read repo + run git merge/test commands + full coordinator MCP, no direct business file edits.
   const mode: DriverMode = opts.mode ?? 'verify';
+  const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', 'coordinator');
+  const coordinatorRunToken = randomUUID();
   let result: AgentRunResult | undefined;
   let runError: unknown;
   try {
+    writeRunPid(repoRoot, swarmId, 'coordinator');
+    writeCoordinatorRunToken(runtimeDir, swarmId, coordinatorRunToken);
     const driver = getDriver(member.driver);
-    const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', 'coordinator');
     const onActivity = createActivityWriter(runtimeDir, swarmId);
     const { pending } = immediate(db, () => {
       requireActive(db, swarmId);
@@ -344,6 +424,7 @@ export async function dispatchCoordinator(
           repoRoot,
           runtimeDir,
           coordinator: true,
+          coordinatorRunToken,
         },
       });
       return { pending };
@@ -354,7 +435,9 @@ export async function dispatchCoordinator(
     runError = error;
     throw error;
   } finally {
-    clearMemberActivity(join(repoRoot, '.x-swarm', 'runtime', 'coordinator'));
+    clearCoordinatorRunToken(runtimeDir, coordinatorRunToken);
+    clearRunPid(repoRoot, swarmId, 'coordinator');
+    clearMemberActivity(runtimeDir);
     const status = result ? 'waiting' : 'error';
     try {
       db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}

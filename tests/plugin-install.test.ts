@@ -154,7 +154,7 @@ test('official agy plugin install works out of the box with ZERO node_modules (M
   const { cpSync } = await import('node:fs');
   const { spawn } = await import('node:child_process');
   const { once } = await import('node:events');
-  const { initRepo } = await import('../scripts/smoke-test.ts');
+  const { initRepo } = await import('./helpers.ts');
 
   const tmp = realpathSync(mkdtempSync('/tmp/x-swarm-zerodep-'));
   const staging = join(tmp, 'repo');

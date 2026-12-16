@@ -1,77 +1,14 @@
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { channel } from 'node:diagnostics_channel';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
-import { spawnCli } from '../src/drivers/spawn.ts';
-import { mcpEnv } from '../src/drivers/types.ts';
 import {
   cleanupSwarmWorktrees, dispatchBlindRound, dispatchMember, initSwarm, resumeWithUserFeedback, SwarmHaltedError,
 } from '../src/orchestrator/runner.ts';
+import { assertClean, git, initRepo, peer, trackChildren } from '../tests/helpers.ts';
 
-export async function git(root: string, ...args: string[]) {
-  return (await spawnCli('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], root)).rawStdout;
-}
-
-export async function initRepo(root: string) {
-  await git(root, 'init', '-q');
-  writeFileSync(join(root, '.gitignore'), '.x-swarm/\n');
-  writeFileSync(join(root, 'base.txt'), 'base\n');
-  await git(root, 'add', '.gitignore', 'base.txt');
-  await git(root, 'commit', '-qm', 'base');
-}
-
-export async function assertClean(root: string) {
-  const list = await git(root, 'worktree', 'list', '--porcelain');
-  assert.deepEqual(list.match(/^worktree .+$/gm), [`worktree ${root}`]);
-  assert.equal(await git(root, 'branch', '--list', 'x-swarm/*'), '');
-  assert.equal(await git(root, 'status', '--porcelain'), '');
-}
-
-export function peer(repoRoot: string, swarmId: string, memberId: string) {
-  const serverScriptPath = fileURLToPath(new URL('../src/mcp/server.ts', import.meta.url));
-  const client = new Client({ name: 'm1-test', version: '1' });
-  const transport = new StdioClientTransport({
-    command: process.execPath, args: [serverScriptPath], cwd: repoRoot,
-    env: mcpEnv({ swarmId, memberId, repoRoot, serverScriptPath,
-      runtimeDir: join(repoRoot, '.x-swarm/runtime', memberId), dbPath: join(repoRoot, '.x-swarm/board.db') }),
-  });
-  return {
-    client, transport,
-    async call(name: string, args: Record<string, unknown> = {}, expectedError?: string) {
-      const result = await client.callTool({ name, arguments: args });
-      assert.ok(Array.isArray(result.content));
-      const [block] = result.content;
-      assert.equal(block.type, 'text');
-      const value = JSON.parse(block.text);
-      assert.equal(result.isError === true, !!expectedError, `${name}: ${value.error ?? 'expected rejection'}`);
-      if (expectedError) assert.equal(value.code, expectedError);
-      return value;
-    },
-  };
-}
-
-export function trackChildren() {
-  const events = channel('child_process');
-  const pids: number[] = [];
-  const record = (event: unknown) => {
-    const child = (event as { process: ChildProcess }).process;
-    child.once('spawn', () => {
-      if (child.pid) pids.push(['agy', 'claude', 'codex'].includes(child.spawnfile) ? -child.pid : child.pid);
-    });
-  };
-  events.subscribe(record);
-  return { pids, check() {
-    events.unsubscribe(record);
-    assert.ok(pids.length > 0);
-    for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `Live process/group ${pid}`);
-  } };
-}
+export { assertClean, git, initRepo, peer, trackChildren };
 
 async function smoke() {
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-smoke-'));

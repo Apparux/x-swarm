@@ -1,11 +1,29 @@
-# x-swarm M2 工程规格说明书（Antigravity 原生插件封装 + `/xswarm` 强控流程）
+# x-swarm M2 工程规格说明书（Antigravity 原生插件封装 + `/xswarm` 强控流程 · 已同步 v0.4.0+ 演进）
 
-> **状态**：待人工拍板（Spec Freeze 前，仅方案文档，未写业务代码）
-> **前置基线**：M1 最小可运行内核已合并至 `main`（12 个核心 TS 文件、869 行，19 项单测 + 7 步真机冒烟全过）
-> **本机实测基线**（2026-12-13 ~ 2026-12-14）：
-> - `agy`: `1.5.30`（`<HOME>/.local/bin/agy`），已安装桌面端 `/Applications/Antigravity.app`
+> **状态**：`v0.2.0-m2` 历史交付基线（已归档）· **已于 2026-12-16 同步 `v0.4.0+` 当前生效基线**
+> **前置基线**：M1 最小可运行内核已合并至 `main`（当时 12 个核心 TS 文件、869 行）
+> **原始本机实测基线**（2026-12-13 ~ 2026-12-14）：
+> - `agy`: `1.5.30`（现 `1.5.31`），已安装桌面端 `/Applications/Antigravity.app`
 > - `node`: `v25.9.0`（原生 TS 类型剥离、内置 `node:sqlite` `DatabaseSync`、内置 `node:test`）
-> - `claude`: `2.1.346`，`codex`: `0.177.4`，`git`: `2.54.0`
+> - `claude`: `2.1.346`（现 `2.1.348`），`codex`: `0.177.4`（现 `0.178.0`），`git`: `2.54.0`
+
+---
+
+## 0. v0.4.0+ 演进同步说明（当前生效基线）
+
+下文 §1–§9 保留 `v0.2.0-m2` 初始设计记录；自 `v0.4.0` 与零依赖打包起，插件层已完成以下**有意演进**，后续迭代与审查请以本节为准：
+
+### 已被 v0.4.0+ 演进取代的早期条款
+1. **短命令副本已退场**：新版 Antigravity 已直接把插件内 `skills/xswarm/SKILL.md` 暴露为 `/xswarm`，`scripts/install-plugin.mjs` 不再创建 `~/.gemini/config/skills/xswarm/SKILL.md` 重复副本，仅在安装/卸载时自动清理历史残留托管副本。
+2. **官方零依赖一键安装**：支持 `agy plugin install <url>` 直接安装运行（零 `node_modules`），`scripts/install-plugin.mjs` 保留作为本地源码开发同步/软链挂载工具。
+3. **主控 MCP 工具集扩展至 16 个**：新增 `add_member`、`remove_member`、`swarm_wake_mentions`；`swarm_init` 支持 `dynamic`/`members` 动态建队；`swarm_dispatch` 支持 `target_member_id`（V2 验证器定向测试）与 `wake_mentions`（`@mention` 唤醒续聊）；`dispatchCoordinator` 支持一次性运行令牌 `X_SWARM_COORDINATOR_RUN_TOKEN`，允许外部主控回合内完成 `swarm_finish` 自收尾。
+4. **M2 阶段性增量预算已归档**：原“不改 M1 内核、新增 300–600 行”仅适用于 `v0.2.0-m2` 验收，已随 v0.4.0 架构扩展更新。
+
+### 持续生效的永久硬约束（严禁违背）
+- **§1.2 #4 `@mention` 代码块免匹配红线持续严格生效**：`extractMentions` 等任何从正文提取 `@member_id` 的逻辑，必须先剥离围栏代码块与行内反引号。
+- **`disable-model-invocation: true` + `rules/gatekeeper.md`（`trigger: model_decision`）** 防普通对话误触发。
+- **Stop Hook 零依赖扁平脚本**：退出码恒为 `0`，`stdout` 仅单行 protojson，非目标目录零误拦零写入，无 WAL 闭库走 `?immutable=1`，连续 3 次拦截自动熔断放行。
+- **插件清单严格合规**：`agy plugin validate . --strict --json` 0 error / 0 warning / 0 note；安装器绝不触碰用户全局 CLI 配置与内置插件目录。
 
 ---
 
@@ -457,7 +475,9 @@ description: >-
 
 ## 8. Explicit Non-Goals（M2 严禁实现与防过度设计红线）
 
-以下 **12 条红线**（含初始 6 条 + 架构剪枝 4 条 + 本机实测陷阱 2 条）在 M2 实现与代码审查中必须逐条核查，任何一条越界即判返工：
+> **同步说明（v0.4.0+）**：下表第 **1** 条（M3 已落地）、第 **4** 条（v0.4.0 已正式扩展动态编队/验证器/唤醒）与第 **6** 条（M2 阶段性行数预算）为历史阶段门槛，已由顶部 **§0** 演进基线取代；其余红线（第 **2、3、5、7、8、9、10、11、12** 条）作为永久约束持续生效。
+
+以下 **12 条红线**为 M2 阶段原始约束：
 
 1. **严禁越界到 M3**：不写 `sidecar.json`、不做 HTTP/WebSocket/SSE 服务、不写任何前端 HTML/CSS/JS 或 TUI 看板。
 2. **严禁手写自然语言解析器**：`/xswarm` 的动态编队覆盖直接由主控 LLM 遵循 `SKILL.md` 调 M1 的 `switch_member` 完成，禁止写正则/AST/DSL 语法解析器。

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { assertClean, git, initRepo, trackChildren } from '../scripts/smoke-test.ts';
+import { assertClean, git, initRepo, trackChildren } from './helpers.ts';
 import { DriverError } from '../src/drivers/types.ts';
 import { cleanupWorktree, createWorktree, getWorktreeDiff, resolveMemberTargetDir } from '../src/orchestrator/worktree.ts';
 

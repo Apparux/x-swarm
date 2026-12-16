@@ -1,18 +1,21 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
-import { git, initRepo } from '../scripts/smoke-test.ts';
-import { addMember, appendEvent, extractMentions, getMember, openBoardDb } from '../src/db/board.ts';
+import { git, initRepo } from './helpers.ts';
+import { addMember, appendEvent, extractMentions, getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
 import { getDriver } from '../src/drivers/index.ts';
 import { X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS } from '../src/drivers/types.ts';
 import { buildCoordinatorPrompt, resolveRosterPath } from '../src/orchestrator/coordinator.ts';
 import { loadPreset } from '../src/orchestrator/preset.ts';
-import { initSwarm } from '../src/orchestrator/runner.ts';
+import { dispatchBlindRound, dispatchCoordinator, dispatchMember, initSwarm } from '../src/orchestrator/runner.ts';
 import { createWorktree, resolveMemberTargetDir, snapshotWorktreeState } from '../src/orchestrator/worktree.ts';
 import { createSidecarServer } from '../src/sidecar/server.ts';
+import { triggerCoordinatorTurn } from '../src/sidecar/snapshot.ts';
 
 function tmpRepo(t: TestContext) {
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-arch-'));
@@ -97,6 +100,13 @@ test('full-roster.yaml, project roster.yaml auto-discovery, and verify target wo
   writeFileSync(join(wt.worktreePath, 'leak.tmp'), 'dirty');
   const after = await snapshotWorktreeState(wt.worktreePath);
   assert.notEqual(before, after);
+
+  // Also detects content mutations on an already-dirty tracked file (U-09a)
+  writeFileSync(join(wt.worktreePath, 'base.txt'), 'dirty-v1\n');
+  const dirtyBefore = await snapshotWorktreeState(wt.worktreePath);
+  writeFileSync(join(wt.worktreePath, 'base.txt'), 'dirty-v2\n');
+  const dirtyAfter = await snapshotWorktreeState(wt.worktreePath);
+  assert.notEqual(dirtyBefore, dirtyAfter);
 
   const prompt = buildCoordinatorPrompt(root, swarmId, 'full-roster-goal', '推进预审');
   assert.match(prompt, /Gatekeeper/);
@@ -278,4 +288,201 @@ test('stop-audit-check.mjs dynamically names actual verifiers instead of hardcod
   assert.equal(decision.decision, 'continue');
   assert.match(decision.reason, /auditor \/ tester/);
   assert.doesNotMatch(decision.reason, /派 v1/);
+});
+
+function makeFakeBin(t: TestContext, name: string, script: string) {
+  const binDir = realpathSync(mkdtempSync('/tmp/x-swarm-bin-'));
+  t.after(() => rmSync(binDir, { recursive: true, force: true }));
+  const target = join(binDir, name);
+  writeFileSync(target, script, { mode: 0o755 });
+  chmodSync(target, 0o755);
+  return binDir;
+}
+
+test('P0 U-01: MCP SIGTERM kills detached CLI process groups, resets working status, and never cross-swarm deadlocks', { timeout: 10000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  t.after(() => { if (db.isOpen) db.close(); });
+  const swarm1 = await initSwarm(db, root, 'sigterm-test', {
+    dynamic: true,
+    members: [{ member_id: 'w1', role: 'worker', driver: 'codex', mode: 'readonly' }],
+  });
+
+  const pidFile = join(root, '.x-swarm/fake-codex.pid');
+  const binDir = makeFakeBin(t, 'codex', `#!/bin/sh
+echo $$ > "${pidFile}"
+sleep 20
+`);
+  const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+  const mcp = spawn(process.execPath, [resolve('src/mcp/server.ts'), '--coordinator'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => { if (mcp.exitCode === null && !mcp.killed) mcp.kill('SIGKILL'); });
+
+  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } }) + '\n');
+  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'swarm_dispatch', arguments: { repo_root: root, swarm_id: swarm1, member_id: 'w1', prompt: 'wait', readonly: true } } }) + '\n');
+
+  for (let i = 0; i < 80 && !existsSync(pidFile); i++) await delay(50);
+  assert.ok(existsSync(pidFile), 'fake codex should have started');
+  const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+  assert.ok(childPid > 0);
+
+  const exited = once(mcp, 'exit');
+  mcp.kill('SIGTERM');
+  const [exitCode] = await exited;
+  assert.equal(exitCode, 0);
+  assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' }, 'detached CLI child must be terminated');
+  assert.equal(getMember(db, swarm1, 'w1').status, 'error');
+
+  // Even if an old HALTED swarm has a stale working row, a new ACTIVE swarm must NOT be blocked
+  db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id = 'w1'").run(swarm1);
+  db.prepare("UPDATE swarms SET status = 'HALTED' WHERE id = ?").run(swarm1);
+  const swarm2 = await initSwarm(db, root, 'next-swarm', {
+    dynamic: true,
+    members: [{ member_id: 'w1', role: 'worker', driver: 'codex', mode: 'readonly' }],
+  });
+
+  const okBin = makeFakeBin(t, 'codex', `#!/bin/sh
+echo '{"type":"thread.started","thread_id":"t-1"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"OK","phase":"final_answer"}}'
+`);
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${okBin}${delimiter}${prevPath ?? ''}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const res = await dispatchMember(db, swarm2, 'w1', 'ping', { readonly: true });
+  assert.equal(res.text, 'OK');
+
+  // Dead dispatcher PID in run.pid within the SAME ACTIVE swarm is automatically reaped
+  db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id = 'w1'").run(swarm2);
+  mkdirSync(join(root, '.x-swarm/runtime/w1'), { recursive: true });
+  writeFileSync(join(root, '.x-swarm/runtime/w1/run.pid'), JSON.stringify({ pid: 999999, swarm_id: swarm2 }));
+  const reaped = await dispatchMember(db, swarm2, 'w1', 'ping-again', { readonly: true });
+  assert.equal(reaped.text, 'OK');
+});
+
+test('P0 U-02: dispatched coordinator can call swarm_finish via one-time run token while external callers remain blocked', { timeout: 10000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  t.after(() => { if (db.isOpen) db.close(); });
+  const swarmId = await initSwarm(db, root, 'coord-self-finish', {
+    dynamic: true,
+    members: [{ member_id: 'w1', role: 'worker', driver: 'claude', mode: 'readonly' }],
+  });
+  db.prepare("UPDATE members SET driver = 'claude' WHERE swarm_id = ? AND member_id = 'coordinator'").run(swarmId);
+  const cast = db.prepare(`INSERT INTO audit_verdicts (swarm_id, stage, round, reviewer_id, target_member_id, verdict, reason, finding_ref)
+    VALUES (?, ?, 1, 'coordinator', 'w1', 'APPROVE', 'ok', 'ref')`);
+  cast.run(swarmId, 'PRE_AUDIT');
+  cast.run(swarmId, 'FINAL_AUDIT');
+
+  const logFile = join(root, '.x-swarm/coord-finish.json');
+  const script = `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+const mcpIdx = process.argv.indexOf('--mcp-config');
+const cfg = JSON.parse(readFileSync(process.argv[mcpIdx + 1], 'utf8'));
+const srv = cfg.mcpServers.x_swarm;
+const reqs = [
+  JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } }),
+  JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'swarm_finish', arguments: { repo_root: ${JSON.stringify(root)}, swarm_id: ${JSON.stringify(swarmId)} } } }),
+].join('\\n') + '\\n';
+const withoutToken = spawnSync(srv.command, srv.args, { input: reqs, encoding: 'utf8', env: { ...process.env, X_SWARM_COORDINATOR_RUN_TOKEN: '' } });
+const withToken = spawnSync(srv.command, srv.args, { input: reqs, encoding: 'utf8', env: { ...process.env, ...srv.env } });
+writeFileSync(${JSON.stringify(logFile)}, JSON.stringify({ without: withoutToken.stdout, with: withToken.stdout }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'coord-sess-1', result: 'DONE' }));
+`;
+  const binDir = makeFakeBin(t, 'claude', script);
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${binDir}${delimiter}${prevPath ?? ''}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const res = await dispatchCoordinator(db, swarmId, 'finish now');
+  assert.equal(res.text, 'DONE');
+  const recorded = JSON.parse(readFileSync(logFile, 'utf8'));
+  const externalReply = recorded.without.trim().split('\n').map((l: string) => JSON.parse(l)).find((m: any) => m.id === 2);
+  assert.equal(externalReply.result.isError, true);
+  assert.equal(JSON.parse(externalReply.result.content[0].text).code, 'MEMBER_BUSY');
+
+  const ownReply = recorded.with.trim().split('\n').map((l: string) => JSON.parse(l)).find((m: any) => m.id === 2);
+  assert.ok(!ownReply.result.isError, recorded.with);
+  assert.equal(JSON.parse(ownReply.result.content[0].text).status, 'COMPLETED');
+
+  assert.equal(getSwarm(db, swarmId).status, 'COMPLETED');
+  assert.equal(getMember(db, swarmId, 'coordinator').status, 'waiting');
+  assert.ok(!existsSync(join(root, '.x-swarm/runtime/coordinator/coordinator-run.json')));
+});
+
+test('P0 U-03: opts.readonly=true forces readonly mode even on verify members (no Bash/command)', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  t.after(() => { if (db.isOpen) db.close(); });
+  const swarmId = await initSwarm(db, root, 'readonly-guard', 'presets/full-roster.yaml');
+
+  const argsLog = join(root, '.x-swarm/claude-args.json');
+  const script = `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'v2-sess', result: 'OK' }));
+`;
+  const binDir = makeFakeBin(t, 'claude', script);
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${binDir}${delimiter}${prevPath ?? ''}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  // Direct readonly dispatch on verify member v2
+  await dispatchMember(db, swarmId, 'v2', 'audit only', { readonly: true });
+  // Blind round involving verify member v2 and write member worker_b
+  await dispatchBlindRound(db, swarmId, 'g1', { v2: 'blind v2', worker_b: 'blind b' });
+
+  const calls = readFileSync(argsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as string[]);
+  assert.equal(calls.length, 3);
+  for (const argv of calls) {
+    assert.ok(argv.includes('Read,Glob,Grep'), `expected readonly tools in ${JSON.stringify(argv)}`);
+    assert.ok(!argv.some(a => a.includes('Bash')), `Bash must never be granted when readonly=true: ${JSON.stringify(argv)}`);
+  }
+});
+
+test('P0 U-04: Sidecar background tasks handle missing board.db inside try without unhandledRejection or recreating DB', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const dbPath = join(root, '.x-swarm/board.db');
+  const db = openBoardDb(dbPath);
+  const swarmId = await initSwarm(db, root, 'sidecar-bg-safe', { dynamic: true });
+  db.close();
+
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => rejections.push(reason);
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+
+  let finished!: () => void;
+  const done = new Promise<void>(r => { finished = r; });
+  const { result } = triggerCoordinatorTurn({ repo_root: root, swarm_id: swarmId }, () => finished());
+  assert.equal(result.started, true);
+  // Delete board.db immediately after 202 before the async import resolves: must neither crash nor recreate DB (CR-01)
+  rmSync(dbPath, { force: true });
+  rmSync(`${dbPath}-wal`, { force: true });
+  rmSync(`${dbPath}-shm`, { force: true });
+  await done;
+  await delay(50);
+
+  assert.deepEqual(rejections, []);
+  assert.ok(!existsSync(dbPath), 'Sidecar background task must not recreate missing board.db');
+});
+
+test('P1 U-10: stdio MCP server drains in-flight async tool calls before closing on stdin EOF', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const reqs = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'eof', version: '1' } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'swarm_init', arguments: { repo_root: root, goal: 'eof-drain', dynamic: true } } }),
+  ].join('\n') + '\n';
+  const run = spawnSync(process.execPath, [resolve('src/mcp/server.ts'), '--coordinator'], { input: reqs, encoding: 'utf8', timeout: 10000 });
+  assert.equal(run.status, 0, run.stderr);
+  const replies = run.stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(replies.length, 2);
+  assert.equal(replies[1].id, 2);
+  assert.ok(!replies[1].result.isError);
+  assert.equal(JSON.parse(replies[1].result.content[0].text).status, 'ACTIVE');
 });

@@ -25,6 +25,7 @@ export interface McpBinding {
   repoRoot: string;
   runtimeDir: string;       // <repoRoot>/.x-swarm/runtime/<member_id>
   coordinator?: boolean;    // true 时挂载 --coordinator 全套主控工具
+  coordinatorRunToken?: string; // dispatchCoordinator 一次性令牌，允许当前主控回合内自收尾
 }
 
 export interface LiveActivity {

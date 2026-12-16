@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { timingSafeEqual } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from '../vendor/zod.mjs';
 import { startStdioMcpServer } from './stdio.ts';
 import { addMember, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
+import { terminateActiveChildren } from '../drivers/spawn.ts';
 import { X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 import { callTool, schemas } from './tools.ts';
@@ -97,6 +99,23 @@ function requireApproval({ db, swarmId }: ToolContext, stage: string, after = 0)
   return id;
 }
 
+function isActiveCoordinatorRun(root: string, swarmId: string): boolean {
+  const envToken = process.env.X_SWARM_COORDINATOR_RUN_TOKEN;
+  if (!envToken) return false;
+  const file = join(root, '.x-swarm', 'runtime', 'coordinator', 'coordinator-run.json');
+  try {
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info?.isFile() || info.nlink !== 1) return false;
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed?.swarm_id !== swarmId || typeof parsed?.token !== 'string') return false;
+    const a = Buffer.from(parsed.token, 'utf8');
+    const b = Buffer.from(envToken, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
 // M1's disposable-worktree cleanup uses --force. Keep dispatch excluded through non-forced removal.
 function finish(ctx: ToolContext) {
   const { db, swarmId } = ctx;
@@ -115,7 +134,9 @@ function finish(ctx: ToolContext) {
     const trees = [];
     for (const { member_id } of db.prepare('SELECT member_id FROM members WHERE swarm_id = ?').all(swarmId)) {
       const m = getMember(db, swarmId, String(member_id));
-      if (m.status === 'working') throw new BoardError('MEMBER_BUSY', `${member_id} is working`);
+      if (m.status === 'working' && !(m.member_id === 'coordinator' && isActiveCoordinatorRun(root, swarmId))) {
+        throw new BoardError('MEMBER_BUSY', `${member_id} is working`);
+      }
       const path = m.worktree_path;
       if (!path && !m.branch_name) continue;
       const branch = `x-swarm/${swarmId}/${member_id}`, ref = `refs/heads/${branch}`;
@@ -274,5 +295,6 @@ startStdioMcpServer({
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: message, code, details }) }] };
     }
   },
+  onSignal: () => terminateActiveChildren(1200),
   onClose: () => member?.db.close(),
 });

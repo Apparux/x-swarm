@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { assertClean, initRepo, peer, trackChildren } from '../scripts/smoke-test.ts';
+import { assertClean, initRepo, peer, trackChildren } from './helpers.ts';
 import { getSwarm, openBoardDb } from '../src/db/board.ts';
 import { X_SWARM_TOOLS } from '../src/drivers/types.ts';
 import { cleanupSwarmWorktrees, initSwarm } from '../src/orchestrator/runner.ts';

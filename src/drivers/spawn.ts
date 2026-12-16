@@ -12,13 +12,41 @@ export function writeMcpConfig(binding: McpBinding, agy = false) {
   const toolList = binding.coordinator ? [...X_SWARM_TOOLS, ...X_SWARM_COORDINATOR_TOOLS] : [...X_SWARM_TOOLS];
   const tools = agy ? Object.fromEntries(toolList.map(name => [name, { eager: true }])) : undefined;
   const args = binding.coordinator ? [binding.serverScriptPath, '--coordinator'] : [binding.serverScriptPath];
-  const env = binding.coordinator ? {} : mcpEnv(binding);
+  const env = binding.coordinator
+    ? (binding.coordinatorRunToken ? { X_SWARM_COORDINATOR_RUN_TOKEN: binding.coordinatorRunToken } : {})
+    : mcpEnv(binding);
   const x_swarm = { command: 'node', args, env, tools };
   writeFileSync(path, JSON.stringify({ mcpServers: { x_swarm } }));
   return path;
 }
 
 type Output = Pick<AgentRunResult, 'rawStdout' | 'rawStderr' | 'durationMs' | 'exitCode'>;
+
+type ActiveChild = {
+  pid: number;
+  detached: boolean;
+  terminate: (signal: NodeJS.Signals) => void;
+  closed: Promise<void>;
+};
+const activeChildren = new Set<ActiveChild>();
+
+export async function terminateActiveChildren(graceMs = 1500): Promise<void> {
+  const snapshot = [...activeChildren];
+  if (!snapshot.length) return;
+  for (const entry of snapshot) entry.terminate('SIGTERM');
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.allSettled(snapshot.map(entry => entry.closed)),
+    new Promise<void>(resolve => {
+      timer = setTimeout(resolve, graceMs);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  for (const entry of snapshot) {
+    if (activeChildren.has(entry)) entry.terminate('SIGKILL');
+  }
+}
 
 export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 180_000,
                          env: NodeJS.ProcessEnv = process.env, detached = true,
@@ -47,15 +75,26 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
     const terminate = (signal: NodeJS.Signals) => {
       if (!child.pid) return;
       if (!detached) {
-        child.kill(signal);
+        try { child.kill(signal); } catch { /* ignore */ }
         return;
       }
       try {
         process.kill(-child.pid, signal);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ESRCH' && code !== 'EPERM') throw error;
       }
     };
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>(r => { resolveClosed = r; });
+    let activeEntry: ActiveChild | undefined;
+    const track = () => {
+      if (activeEntry || !child.pid) return;
+      activeEntry = { pid: child.pid, detached, terminate, closed };
+      activeChildren.add(activeEntry);
+    };
+    track();
+    child.once('spawn', track);
     let grace: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       terminate('SIGTERM');
@@ -63,6 +102,8 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
     }, timeoutMs);
 
     child.once('close', (exitCode, signal) => {
+      if (activeEntry) activeChildren.delete(activeEntry);
+      resolveClosed();
       if (onStdoutLine && lineBuf.trim()) {
         try { onStdoutLine(lineBuf); } catch { /* Non-fatal trailing line. */ }
         lineBuf = '';

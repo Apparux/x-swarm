@@ -1,14 +1,31 @@
-# x-swarm M1 工程规格说明书（最小可运行内核）
+# x-swarm M1 工程规格说明书（最小可运行内核 · 已同步 v0.4.0+ 演进）
 
-> **状态**：待人工拍板（Spec Freeze 前）
-> **目标分支**：`feat/m1-core`
-> **本机实测基线**（2026-12-13）：
+> **状态**：`v0.1.0-m1` 历史交付基线（已归档）· **已于 2026-12-16 同步 `v0.4.0+` 当前生效基线**
+> **原始本机实测基线**（2026-12-13）：
 > - `node`: `v25.9.0`（内置 `node:sqlite` `DatabaseSync` 零告警、原生 TS 类型剥离、内置 `node:test`）
 > - `npm`: `11.21.1`
 > - `git`: `2.54.0 (Apple Git-157)`
-> - `claude`: `2.1.346 (Claude Code)` (`/Users/amin/.local/bin/claude`)
-> - `codex`: `codex-cli 0.177.4` (`/opt/homebrew/bin/codex`)
-> - `agy`: `1.5.30` (`/Users/amin/.local/bin/agy`)
+> - `claude`: `2.1.346`（现 `2.1.348`）、`codex`: `0.177.4`（现 `0.178.0`）、`agy`: `1.5.30`（现 `1.5.31`）
+
+---
+
+## 0. v0.4.0+ 演进同步说明（当前生效基线）
+
+下文 §1–§8 保留 `v0.1.0-m1` 初始设计记录；自 `v0.4.0`（及零依赖打包）起，内核已完成以下**有意演进**，后续审查与迭代请以本节为准，**切勿拿旧 M1 预算或早期约束倒退删减功能**：
+
+### 已被 v0.4.0+ 演进取代的早期条款（不再作为违规或剪枝依据）
+1. **零运行期 `node_modules`**：运行时 `zod` / `yaml` 已内联至 `src/vendor/`，自研轻量 `src/mcp/stdio.ts` 取代运行期 `@modelcontextprotocol/sdk`（`package.json` 0 `dependencies`，仅保留 `devDependencies` 用于类型检查与 SDK 互操作单测）。
+2. **流式活动追踪**：`claude`（`--output-format stream-json --verbose`）与 `agy`（`--output-format stream-json`）已升级为 NDJSON 实时流输出，并新增 `src/drivers/activity.ts` 将实时工具/思考摘要写入 `.x-swarm/runtime/<id>/activity.json`。
+3. **双模验证器与按厂商分档推理强度**：`DriverMode` 扩展为 `'write' | 'readonly' | 'verify'`（`verifier` 允许 `readonly` 静态证伪与 `verify` 测试回归，但显式 `opts.readonly = true` 与盲思回合仍强制收窄为 `'readonly'`）；`EffortLevel` 扩展支持 `minimal` / `ultra` / `persistent`，由 `DRIVER_CLI_EFFORTS` 按厂商校验。
+4. **动态编队、独立主控与本机配置探测**：新增 `src/drivers/catalog.ts`、`src/orchestrator/defaults.ts`、`src/orchestrator/coordinator.ts`；`board.ts` 新增 `addMember` / `removeMember` / `extractMentions`；`worktree.ts` 补充 `snapshotWorktreeState` / `listWorktreeCommits`；`runner.ts` 补充 `dispatchCoordinator` / `wakeMentionedMembers`。
+5. **M1 阶段性规模预算已归档**：原“10–14 文件 / 800–1,500 行 / 2,000 行硬上限 / ≤3 层调用”仅用于 `v0.1.0-m1` 封板验收；当前非 Sidecar 内核共 17 个 TS 文件（~2,974 行），不以旧行数红线衡量 v0.4.0+。
+
+### 持续生效的永久硬约束（严禁违背）
+- SQLite WAL + `busy_timeout=5000` + `foreign_keys=ON` + `synchronous=NORMAL` + `BEGIN IMMEDIATE` 同步写事务（无 ORM）。
+- 双线盲思 SQL 物理隔离（HC1）与 `opts.readonly = true` 禁 Shell 契约。
+- 三家 CLI 参数数组 `shell: false`、stdout/stderr 分离、`--` 位置边界、全部禁用参数红线（§7 #7）、超时及 `SIGTERM`/`SIGINT` 退出时子进程组回收。
+- 携带原话精准续聊（HC2）、Git Worktree 隔离与禁自动 rebase/stash（HC3）、四态裁决与 3 轮自动 `HALTED` 熔断（HC4）。
+- 驱动映射直接 `switch (driver)`，严禁引入 Factory/Registry/BaseClass 继承树或多余运行期第三方依赖。
 
 ---
 
@@ -403,7 +420,9 @@ export interface AgentDriver {
 
 ## 7. Explicit Non-Goals（防过度设计红线）
 
-以下 7 条为 M1 阶段不可逾越的红线，实现与审查均须逐条核查：
+> **同步说明（v0.4.0+）**：下表第 **1** 条（仅限 M1 阶段范围，M2/M3/v0.4.0 已正式落地）与第 **6** 条（M1 阶段性 10–14 文件 / 2,000 行预算）为历史阶段门槛，已由顶部 **§0** 演进基线取代；第 **2、3、4、5、7** 条作为内核永久工程纪律持续生效。
+
+以下 7 条为 M1 阶段原始红线：
 
 1. **严禁越界到 M2 / M3**：不做 HTTP/WS/SSE、Sidecar Web 看板、TUI 仪表盘；不写 `plugin.json`、`sidecar.json`、`SKILL.md`、`hooks/`、`rules/`，也不改用户全局 `~/.claude.json`、`~/.codex/config.toml` 或 `~/.gemini/config/mcp_config.json`（M1 仅生成临时 MCP 配置文件供测试传入）。
 2. **严禁空抽象**：不写 DI 容器、插件注册表、事件总线继承树；3 个驱动直接用 `switch (driver)` 映射，禁止 `DriverFactory + DriverRegistry + BaseAbstractDriver` 三层继承；不引入 ORM / Migration Runner / `StorageAdapter`，直接执行幂等 `schema.sql` + 同步 SQL 函数。

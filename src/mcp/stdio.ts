@@ -20,6 +20,7 @@ export interface StdioMcpServerOptions {
   version: string;
   listTools: () => Promise<{ tools: McpToolDefinition[] }> | { tools: McpToolDefinition[] };
   callTool: (req: McpToolRequest) => Promise<McpToolResult> | McpToolResult;
+  onSignal?: () => Promise<void> | void;
   onClose?: () => void;
 }
 
@@ -112,14 +113,47 @@ export function startStdioMcpServer(options: StdioMcpServerOptions) {
     }
   };
 
+  const inFlight = new Set<Promise<void>>();
+  let stdinEnded = false;
+  let shuttingDown = false;
+  const maybeFinishOnEof = () => {
+    if (stdinEnded && !shuttingDown && inFlight.size === 0) finish();
+  };
+
   process.stdout.on('error', err => {
     if ((err as NodeJS.ErrnoException).code === 'EPIPE') finish();
   });
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', line => { void handleMessage(line); });
-  rl.once('close', finish);
-  process.stdin.once('end', finish);
-  process.once('SIGTERM', () => { finish(); process.exit(0); });
-  process.once('SIGINT', () => { finish(); process.exit(0); });
+  rl.on('line', line => {
+    const task = handleMessage(line).finally(() => {
+      inFlight.delete(task);
+      maybeFinishOnEof();
+    });
+    inFlight.add(task);
+  });
+  const onEof = () => {
+    stdinEnded = true;
+    maybeFinishOnEof();
+  };
+  rl.once('close', onEof);
+  process.stdin.once('end', onEof);
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    rl.close();
+    try { await options.onSignal?.(); } catch { /* ignore cleanup error */ }
+    if (inFlight.size) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled([...inFlight]),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, 2500); timer.unref?.(); }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    finish();
+    process.exit(0);
+  };
+  process.once('SIGTERM', () => { void shutdown(); });
+  process.once('SIGINT', () => { void shutdown(); });
 }

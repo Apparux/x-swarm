@@ -1,4 +1,6 @@
-# M3 实施记录 · feat/m3-sidecar
+# M3 实施记录 · feat/m3-sidecar（`v0.3.0-m3` 历史归档）
+
+> **历史快照说明**：本文仅记录 `v0.3.0-m3` 初版只读看板封板时的实现数据（9 文件 / 1,034 行、61 项单测）；当前主干已演进至 `v0.4.0+`（6 Tab 面板、Sidecar 本地控制面、时间轴回放、像素蜜蜂、Diff/Catalog/Defaults 面板），现行基线以 [M3_SPEC.md](./M3_SPEC.md) 顶部 §0 及根目录 [README.md](../README.md) 为准。
 
 ## 1. 范围与行数
 

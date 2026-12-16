@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { initRepo } from '../scripts/smoke-test.ts';
+import { initRepo } from './helpers.ts';
 import { appendEvent, getMember, immediate, openBoardDb } from '../src/db/board.ts';
 import { clearMemberActivity, writeMemberActivity } from '../src/drivers/activity.ts';
 import { initSwarm } from '../src/orchestrator/runner.ts';

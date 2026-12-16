@@ -32,8 +32,11 @@ export const codexDriver: AgentDriver = {
     const prefix = 'mcp_servers.x_swarm';
     const serverArgs = mcp.coordinator ? [mcp.serverScriptPath, '--coordinator'] : [mcp.serverScriptPath];
     args.push('-c', `${prefix}.command="node"`, '-c', `${prefix}.args=${JSON.stringify(serverArgs)}`);
-    if (!mcp.coordinator) {
-      const env = Object.entries(mcpEnv(mcp)).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(',');
+    const envEntries = mcp.coordinator
+      ? (mcp.coordinatorRunToken ? { X_SWARM_COORDINATOR_RUN_TOKEN: mcp.coordinatorRunToken } : null)
+      : mcpEnv(mcp);
+    if (envEntries) {
+      const env = Object.entries(envEntries).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(',');
       args.push('-c', `${prefix}.env={${env}}`);
     }
     const tools = mcp.coordinator ? [...X_SWARM_TOOLS, ...X_SWARM_COORDINATOR_TOOLS] : [...X_SWARM_TOOLS];
