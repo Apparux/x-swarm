@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { getMember, openBoardDb, switchMember } from '../db/board.ts';
+import { getMember, immediate, openBoardDb, requireActive, switchMember } from '../db/board.ts';
 import { isEffortLevel, type DriverMode, type DriverName, type EffortLevel } from '../drivers/types.ts';
 import { dispatchCoordinator, initSwarm } from './runner.ts';
 
@@ -74,19 +74,24 @@ export async function runCoordinatorCli(options: {
       goal = goal ?? String(row.goal);
     }
 
-    if (options.driver) {
-      const current = getMember(db, swarmId, 'coordinator');
-      const changed = current.driver !== options.driver
-        || (options.model !== undefined && current.model !== options.model)
-        || (options.effort !== undefined && current.effort !== options.effort);
-      if (changed) {
-        switchMember({ db, swarmId, callerId: 'coordinator' }, {
-          member_id: 'coordinator',
-          driver: options.driver,
-          model: options.model,
-          effort: options.effort,
-        });
-      }
+    if (options.driver !== undefined || options.model !== undefined || options.effort !== undefined) {
+      const sid = swarmId;
+      immediate(db, () => {
+        requireActive(db, sid);
+        const current = getMember(db, sid, 'coordinator');
+        const driver = options.driver ?? current.driver;
+        const changed = current.driver !== driver
+          || (options.model !== undefined && current.model !== options.model)
+          || (options.effort !== undefined && current.effort !== options.effort);
+        if (changed) {
+          switchMember({ db, swarmId: sid, callerId: 'coordinator' }, {
+            member_id: 'coordinator',
+            driver,
+            model: options.model,
+            effort: options.effort,
+          });
+        }
+      });
     }
 
     const coord = getMember(db, swarmId, 'coordinator');

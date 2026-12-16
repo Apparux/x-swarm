@@ -212,6 +212,8 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
   const mode: DriverMode = opts.readonly ? 'readonly' : member.mode;
   let keepWorktree = Boolean(opts.keepWorktree);
   let worktreeBound = Boolean(member.worktree_path);
+  let verifyBefore: string | null = null;
+  let verifyDir: string | null = null;
   let result: AgentRunResult | undefined;
   let runError: unknown;
   let cleanupError: unknown;
@@ -228,7 +230,10 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       keepWorktree = Boolean(opts.keepWorktree);
     }
     const targetDir = resolveMemberTargetDir({ ...member, mode }, repoRoot, targetWorktreePath);
-    const verifyBefore = mode === 'verify' ? await snapshotWorktreeState(targetDir) : null;
+    if (mode === 'verify') {
+      verifyDir = targetDir;
+      verifyBefore = await snapshotWorktreeState(targetDir);
+    }
     const driver = getDriver(member.driver);
     const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', memberId);
     const onActivity = createActivityWriter(runtimeDir, swarmId);
@@ -247,24 +252,28 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       return { pending };
     });
     result = await pending;
-    if (verifyBefore !== null) {
-      const verifyAfter = await snapshotWorktreeState(targetDir);
-      if (verifyAfter !== verifyBefore) {
-        result.workspaceModified = true;
-        try {
-          immediate(db, () => {
-            appendEvent({ db, swarmId, callerId: memberId }, 'message', {
-              content: `[verify-guard] 警告：验证器 ${memberId} 在 ${targetDir} 运行测试期间产生了工作区变更，请检查并保持工作区干净。`,
-              metadata: { action: 'verify_workspace_modified', targetDir, targetMemberId: opts.targetMemberId ?? null },
-            }, { stage: 'FINAL_AUDIT' });
-          });
-        } catch { /* Non-fatal warning log. */ }
-      }
-    }
   } catch (error) {
     runError = error;
     throw error;
   } finally {
+    let verifyError: unknown;
+    if (verifyBefore !== null && verifyDir) {
+      try {
+        if (await snapshotWorktreeState(verifyDir) !== verifyBefore) {
+          if (result) result.workspaceModified = true;
+          try {
+            immediate(db, () => {
+              appendEvent({ db, swarmId, callerId: memberId }, 'message', {
+                content: `[verify-guard] 警告：验证器 ${memberId} 在 ${verifyDir} 运行测试期间产生了工作区变更，请检查并保持工作区干净。`,
+                metadata: { action: 'verify_workspace_modified', targetDir: verifyDir, targetMemberId: opts.targetMemberId ?? null },
+              }, { stage: 'FINAL_AUDIT' });
+            });
+          } catch { /* Non-fatal warning log. */ }
+        }
+      } catch (error) {
+        if (runError == null) verifyError = error;
+      }
+    }
     clearRunPid(repoRoot, swarmId, memberId);
     clearMemberActivity(join(repoRoot, '.x-swarm', 'runtime', memberId));
     try {
@@ -278,7 +287,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     } catch (error) {
       cleanupError = error;
     }
-    const status = result && !cleanupError ? 'waiting' : 'error';
+    const status = result && !cleanupError && !verifyError ? 'waiting' : 'error';
     let statusError: unknown;
     try {
       db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
@@ -286,7 +295,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     } catch (error) {
       statusError = error;
     }
-    const errors = [runError, cleanupError, statusError].filter(error => error != null);
+    const errors = [runError, verifyError, cleanupError, statusError].filter(error => error != null);
     if (errors.length > 1) throw new AggregateError(errors, `Dispatch finalization failed: ${memberId}`);
     if (runError == null && errors.length) throw errors[0];
   }
@@ -352,28 +361,34 @@ export async function wakeMentionedMembers(
     + `发送者：${ev.sender_id}\n内容：\n${content}\n\n`
     + `请先调用 x_swarm board_read 读取最新上下文，并按自身角色职责在消息板回应。`;
 
-  return finishAll(wakeable.map(async id => {
-    const m = getMember(db, swarmId, id);
-    const hasSession = Boolean(m.session_id?.trim());
-    if (m.role === 'coordinator') {
-      const result = await dispatchCoordinator(db, swarmId, prompt, {
-        resume: hasSession,
+  const woken = await finishAll(wakeable.map(async id => {
+    try {
+      const m = getMember(db, swarmId, id);
+      const hasSession = Boolean(m.session_id?.trim());
+      if (m.role === 'coordinator') {
+        const result = await dispatchCoordinator(db, swarmId, prompt, {
+          resume: hasSession,
+          timeoutMs: opts.timeoutMs,
+        });
+        return { member_id: id, resumed: hasSession, result };
+      }
+      const forceReadonly = m.mode === 'write' && !preApproved;
+      const result = await dispatchMember(db, swarmId, id, prompt, {
         timeoutMs: opts.timeoutMs,
+        keepWorktree: opts.keepWorktree ?? true,
+        readonly: forceReadonly,
+        resume: hasSession,
+        wakeMentions: opts.wakeMentions,
+        maxMentionHops: opts.maxMentionHops,
+        _mentionHop: opts._mentionHop,
       });
       return { member_id: id, resumed: hasSession, result };
+    } catch (error) {
+      if (error instanceof BoardError && error.code === 'MEMBER_BUSY') return null;
+      throw error;
     }
-    const forceReadonly = m.mode === 'write' && !preApproved;
-    const result = await dispatchMember(db, swarmId, id, prompt, {
-      timeoutMs: opts.timeoutMs,
-      keepWorktree: opts.keepWorktree ?? true,
-      readonly: forceReadonly,
-      resume: hasSession,
-      wakeMentions: opts.wakeMentions,
-      maxMentionHops: opts.maxMentionHops,
-      _mentionHop: opts._mentionHop,
-    });
-    return { member_id: id, resumed: hasSession, result };
   }));
+  return woken.filter((w): w is NonNullable<typeof w> => w !== null);
 }
 
 export async function dispatchCoordinator(

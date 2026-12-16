@@ -67,8 +67,9 @@ export function extractMentions(content: string, knownMemberIds: readonly string
     found.push(id);
   };
   push(targetId);
+  const text = content.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
   // Match @member_id only when not preceded by an email/identifier character.
-  for (const match of content.matchAll(/(?<![a-zA-Z0-9._-])@([a-z0-9][a-z0-9_-]{0,31})(?![a-z0-9_-])/g)) {
+  for (const match of text.matchAll(/(?<![a-zA-Z0-9._-])@([a-z0-9][a-z0-9_-]{0,31})(?![a-z0-9_-])/g)) {
     push(match[1]);
   }
   return found;
@@ -249,6 +250,12 @@ export function addMember(ctx: ToolContext, input: {
   if (db.prepare('SELECT 1 FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, member_id)) {
     throw new BoardError('DUPLICATE_MEMBER', `Member already exists: ${member_id}`);
   }
+  if (db.prepare(`SELECT 1 FROM board_events
+    WHERE swarm_id = ? AND (sender_id = ?
+      OR (event_type = 'message' AND target_id = ? AND json_extract(payload_json, '$.metadata.action') = 'member_removed'))
+    LIMIT 1`).get(swarmId, member_id, member_id)) {
+    throw new BoardError('MEMBER_ID_REUSED', `member_id ${member_id} was used earlier in this swarm; choose a new id`);
+  }
   const mode: DriverMode = role === 'verifier'
     ? (input.mode === 'verify' ? 'verify' : 'readonly')
     : (input.mode ?? 'write');
@@ -276,6 +283,10 @@ export function removeMember(ctx: ToolContext, memberId: string) {
   const member = getMember(db, swarmId, memberId);
   if (member.role === 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Cannot remove coordinator');
   if (member.status === 'working') throw new BoardError('MEMBER_BUSY', `${memberId} is working`);
+  if (db.prepare(`SELECT 1 FROM board_events
+    WHERE swarm_id = ? AND sender_id = ? AND event_type = 'blind_draft' AND blind_locked = 1 LIMIT 1`).get(swarmId, memberId)) {
+    throw new BoardError('BLIND_PENDING', `${memberId} has unrevealed blind drafts; blind_reveal before removing`);
+  }
   if (member.worktree_path !== null || member.branch_name !== null) {
     throw new BoardError('UNMERGED_WORKTREE', `${memberId} still has an attached worktree or branch`);
   }
