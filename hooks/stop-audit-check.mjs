@@ -20,11 +20,14 @@ function boardPath(cwd) {
 
 function inspect(path) {
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-  // Even readOnly creates -wal/-shm on a closed WAL database. Never ignore a live WAL.
-  const dbPath = existsSync(`${path}-wal`) ? path : `file:${path.split('/').map(encodeURIComponent).join('/')}?immutable=1`;
+  // Even readOnly creates -wal/-shm on a closed WAL database. Never ignore a live WAL,
+  // and wait for the writer if -wal exists without -shm so readOnly won't create a WAL index.
+  const wal = existsSync(`${path}-wal`);
+  if (wal && !existsSync(`${path}-shm`)) return null;
+  const dbPath = wal ? path : `file:${path.split('/').map(encodeURIComponent).join('/')}?immutable=1`;
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    db.exec('BEGIN'); // One read snapshot for status, verdicts and worktrees; never acquire the writer lock.
+    db.exec('PRAGMA busy_timeout = 1000; BEGIN'); // One read snapshot for status, verdicts and worktrees; never acquire the writer lock.
     const swarm = db.prepare(`SELECT id, goal, status, halted_reason, updated_at FROM swarms
       ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
     if (swarm?.status !== 'ACTIVE') return { swarm };
@@ -43,12 +46,25 @@ function inspect(path) {
   } finally { db.close(); }
 }
 
-function stop({ cwd, workspacePaths, terminationReason }) {
+function stop({ cwd, workspacePaths, terminationReason, conversationId, continuationActive }) {
   if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return allow;
   const primary = boardPath(cwd);
-  const path = primary === undefined ? boardPath(workspacePaths?.[0]) : primary;
-  if (!path) return allow;
-  const { swarm, counts } = inspect(path);
+  let path, result;
+  if (primary === undefined) {
+    for (const ws of Array.isArray(workspacePaths) ? workspacePaths : []) {
+      const candidate = boardPath(ws);
+      if (!candidate) continue;
+      const inspected = inspect(candidate);
+      if (!inspected) continue;
+      if (!result || inspected.counts) { path = candidate; result = inspected; }
+      if (inspected.counts) break;
+    }
+  } else if (primary) {
+    path = primary;
+    result = inspect(primary);
+  }
+  if (!path || !result) return allow;
+  const { swarm, counts } = result;
   const statePath = join(dirname(path), 'stop-hook-state.json');
   const hasState = stat(statePath)?.isFile();
   if (!counts) {
@@ -69,10 +85,20 @@ function stop({ cwd, workspacePaths, terminationReason }) {
     try { previous = JSON.parse(readFileSync(statePath, 'utf8')); }
     catch (error) { if (!(error instanceof SyntaxError)) throw error; }
   }
-  const prev = previous?.stage_key === key && Number.isInteger(previous.consecutive_blocks) && previous.consecutive_blocks > 0
+  const newTurn = continuationActive === false
+    || (typeof conversationId === 'string' && conversationId !== ''
+      && typeof previous?.conversation_id === 'string' && previous.conversation_id !== ''
+      && previous.conversation_id !== conversationId);
+  const prev = !newTurn && previous?.stage_key === key && Number.isInteger(previous.consecutive_blocks) && previous.consecutive_blocks > 0
     ? previous.consecutive_blocks : 0;
   const updated_at = new Date().toISOString();
-  const state = { swarm_id: swarm.id, stage_key: key, consecutive_blocks: Math.min(3, prev + 1), updated_at };
+  const state = {
+    swarm_id: swarm.id,
+    stage_key: key,
+    conversation_id: typeof conversationId === 'string' && conversationId ? conversationId : null,
+    consecutive_blocks: Math.min(3, prev + 1),
+    updated_at,
+  };
   if (prev >= 3) state.tripped_at = previous.tripped_at ?? updated_at;
   const temp = `${statePath}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(state), { flag: 'wx' });
