@@ -17,7 +17,7 @@
 
 ## ภาพรวม
 
-**X-Swarm** (`v0.5.0`) เป็นปลั๊กอินสำหรับ [Antigravity](https://antigravity.google) พร้อม UI ของ Sidecar แบบเนทีฟ (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) ที่ใช้ประสานงานเอเจนต์เขียนโค้ดข้ามผู้ให้บริการ (**Antigravity CLI `agy`**, **Claude Code `claude`** และ **Codex CLI `codex`**) ผ่านกระดานข้อความ SQLite WAL แบบเขียนต่อท้ายเท่านั้น (append-only) และเซิร์ฟเวอร์ stdio MCP แบบรวมศูนย์
+**X-Swarm** (`v0.6.0`) เป็นปลั๊กอินสำหรับ [Antigravity](https://antigravity.google) พร้อม UI ของ Sidecar แบบเนทีฟ (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) ที่ใช้ประสานงานเอเจนต์เขียนโค้ดข้ามผู้ให้บริการ (**Antigravity CLI `agy`**, **Claude Code `claude`** และ **Codex CLI `codex`**) ผ่านกระดานข้อความ SQLite WAL แบบเขียนต่อท้ายเท่านั้น (append-only) และเซิร์ฟเวอร์ stdio MCP แบบรวมศูนย์
 
 ทุกบทบาท—**Coordinator**, **Workers** และ **Verifiers**—สามารถกำหนดหรือสลับเปลี่ยนข้ามผู้ให้บริการได้แบบเรียลไทม์ รองรับการค้นหาความสามารถของ CLI ในเครื่องอัตโนมัติ เกตตรวจสอบแบบยึดหลักการพื้นฐาน (first-principles audit gates) ที่เข้มงวด Git worktrees แบบแยกส่วน และการปลุกเซสชันเดิมกลับมาทำงานต่อด้วย `@mention`
 
@@ -316,7 +316,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # ไฟล์ manifest ของปลั๊กอิน Antigravity (v0.5.0)
+├── plugin.json                  # ไฟล์ manifest ของปลั๊กอิน Antigravity (v0.6.0)
 ├── mcp_config.json              # นิยามเซิร์ฟเวอร์ MCP ของ Coordinator
 ├── hooks.json                   # การลงทะเบียน Stop-hook
 ├── assets/

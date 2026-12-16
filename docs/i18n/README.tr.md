@@ -17,7 +17,7 @@
 
 ## Genel Bakış
 
-**X-Swarm** (`v0.5.0`), paylaşımlı bir SQLite WAL yalnızca eklemeli (append-only) mesaj panosu ve birleşik stdio MCP sunucusu üzerinden çapraz sağlayıcılı kodlama ajanlarını (**Antigravity CLI `agy`**, **Claude Code `claude`** ve **Codex CLI `codex`**) orkestre eden bir [Antigravity](https://antigravity.google) eklentisi + yerleşik Sidecar UI (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) çözümüdür.
+**X-Swarm** (`v0.6.0`), paylaşımlı bir SQLite WAL yalnızca eklemeli (append-only) mesaj panosu ve birleşik stdio MCP sunucusu üzerinden çapraz sağlayıcılı kodlama ajanlarını (**Antigravity CLI `agy`**, **Claude Code `claude`** ve **Codex CLI `codex`**) orkestre eden bir [Antigravity](https://antigravity.google) eklentisi + yerleşik Sidecar UI (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) çözümüdür.
 
 Her rol — **Coordinator**, **Workers** ve **Verifiers** — yerel CLI yeteneklerinin otomatik keşfi, katı ilk-prensip denetim kapıları, izole Git worktree'leri ve `@mention` ile oturum sürdüren uyandırmalar sayesinde sağlayıcılar arasında serbestçe atanabilir veya çalışırken değiştirilebilir.
 
@@ -316,7 +316,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # Antigravity eklenti bildirimi (v0.5.0)
+├── plugin.json                  # Antigravity eklenti bildirimi (v0.6.0)
 ├── mcp_config.json              # Koordinatör MCP sunucusu tanımı
 ├── hooks.json                   # Stop-hook kaydı
 ├── assets/
