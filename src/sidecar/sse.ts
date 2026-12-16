@@ -12,6 +12,8 @@ type Watch = {
   debounce: NodeJS.Timeout | null;
   watchedDir: string | null;
   watcher: FSWatcher | null;
+  watchedRuntimeDir: string | null;
+  runtimeWatcher: FSWatcher | null;
 };
 
 const frame = (event: string, value: unknown) => `event: ${event}\ndata: ${JSON.stringify(value)}\n\n`;
@@ -22,9 +24,18 @@ const boardVersion = (v: string) => v.endsWith(':empty') ? v : v.split(':').slic
 
 const ping = ': ping\n\n';
 function send(res: ServerResponse, message: string) {
+  if (res.destroyed || res.closed || res.writableEnded) return;
   // Large plans may fill one write. Drop stalled clients rather than queue unbounded updates.
   if (res.writableNeedDrain && (message === ping || res.writableLength > 256 * 1024)) res.destroy();
   else res.write(message);
+}
+
+function closeRuntimeWatcher(w: Watch) {
+  if (w.runtimeWatcher) {
+    try { w.runtimeWatcher.close(); } catch { /* ignore */ }
+    w.runtimeWatcher = null;
+    w.watchedRuntimeDir = null;
+  }
 }
 
 function closeWatcher(w: Watch) {
@@ -37,6 +48,7 @@ function closeWatcher(w: Watch) {
     w.watcher = null;
     w.watchedDir = null;
   }
+  closeRuntimeWatcher(w);
 }
 
 export function createHub() {
@@ -44,35 +56,58 @@ export function createHub() {
   let count = 0;
   let readViewFn: ReadViewFn | null = null;
 
+  function scheduleRefresh(key: string, w: Watch) {
+    if (!watches.has(key) || w.debounce) return;
+    w.debounce = setTimeout(() => {
+      w.debounce = null;
+      if (watches.has(key)) refresh(key);
+    }, 45);
+  }
+
   function ensureFsWatch(key: string, w: Watch, repoRoot: string | null) {
     const dir = repoRoot ? join(repoRoot, '.x-swarm') : null;
     if (!dir) {
       closeWatcher(w);
       return;
     }
-    if (w.watchedDir === dir && w.watcher) return;
     const info = lstatSync(dir, { throwIfNoEntry: false });
-    if (!info?.isDirectory()) return;
-    closeWatcher(w);
-    const trigger = () => {
-      if (!watches.has(key) || w.debounce) return;
-      w.debounce = setTimeout(() => {
-        w.debounce = null;
-        if (watches.has(key)) refresh(key);
-      }, 45);
-    };
-    try {
-      w.watcher = watchFs(dir, { persistent: false, recursive: process.platform === 'darwin' || process.platform === 'win32' }, trigger);
-      w.watcher.on('error', () => closeWatcher(w));
-      w.watchedDir = dir;
-    } catch {
+    if (!info?.isDirectory()) {
+      closeWatcher(w);
+      return;
+    }
+    const trigger = () => scheduleRefresh(key, w);
+    if (w.watchedDir !== dir || !w.watcher) {
+      closeWatcher(w);
       try {
-        w.watcher = watchFs(dir, { persistent: false }, trigger);
+        // Non-recursive on .x-swarm root: covers board.db/-wal/plan.json without watching .x-swarm/wt/* build storms.
+        w.watcher = watchFs(dir, { persistent: false, recursive: false }, trigger);
         w.watcher.on('error', () => closeWatcher(w));
         w.watchedDir = dir;
       } catch {
         w.watcher = null;
         w.watchedDir = null;
+      }
+    }
+    const runtimeDir = join(dir, 'runtime');
+    const runtimeInfo = lstatSync(runtimeDir, { throwIfNoEntry: false });
+    if (!runtimeInfo?.isDirectory()) {
+      closeRuntimeWatcher(w);
+      return;
+    }
+    if (w.watchedRuntimeDir === runtimeDir && w.runtimeWatcher) return;
+    closeRuntimeWatcher(w);
+    try {
+      w.runtimeWatcher = watchFs(runtimeDir, { persistent: false, recursive: true }, trigger);
+      w.runtimeWatcher.on('error', () => closeRuntimeWatcher(w));
+      w.watchedRuntimeDir = runtimeDir;
+    } catch {
+      try {
+        w.runtimeWatcher = watchFs(runtimeDir, { persistent: false, recursive: false }, trigger);
+        w.runtimeWatcher.on('error', () => closeRuntimeWatcher(w));
+        w.watchedRuntimeDir = runtimeDir;
+      } catch {
+        w.runtimeWatcher = null;
+        w.watchedRuntimeDir = null;
       }
     }
   }
@@ -95,21 +130,27 @@ export function createHub() {
       const message = frame('update', { reason, swarm });
       w.lastVersion = next;
       for (const res of w.clients) send(res, message);
-    } catch {
+    } catch (e) {
+      if ((e as { code?: unknown })?.code === 'DATABASE_BUSY') return;
       // A replaced/unsafe board must not leave the previous workspace looking live.
       for (const res of w.clients) res.end();
     }
   }
 
   function subscribe(req: IncomingMessage, res: ServerResponse, selection: Selection, readView: ReadViewFn) {
+    if (req.destroyed || res.destroyed || res.closed || res.writableEnded) return;
     readViewFn = readView;
     if (count >= 32) return res.writeHead(503).end();
     const key = JSON.stringify(selection), snapshot = readView(selection);
+    if (req.destroyed || res.destroyed || res.closed || res.writableEnded) return;
     if (!watches.has(key)) {
       const clients = new Set<ServerResponse>();
       const timer = setInterval(() => refresh(key), 1000);
       const heartbeat = setInterval(() => { for (const client of clients) send(client, ping); }, 20_000);
-      const w: Watch = { clients, lastVersion: fingerprint(snapshot), timer, heartbeat, debounce: null, watchedDir: null, watcher: null };
+      const w: Watch = {
+        clients, lastVersion: fingerprint(snapshot), timer, heartbeat, debounce: null,
+        watchedDir: null, watcher: null, watchedRuntimeDir: null, runtimeWatcher: null,
+      };
       watches.set(key, w);
       ensureFsWatch(key, w, snapshot.repo_root ?? null);
     }
