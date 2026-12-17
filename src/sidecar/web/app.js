@@ -849,19 +849,30 @@ function resolveEffortSpec(driver, modelId) {
     : (cap?.cli_efforts?.length ? cap.cli_efforts : (FALLBACK_CLI_EFFORTS[driver] ?? ['low', 'medium', 'high']));
 
   let defaultEffort = null;
-  if (!modelId) {
+  let fallbackFromModel = false;
+  if (driver === 'codex') {
+    const configEffort = cap?.config_effort !== undefined ? cap.config_effort : (cap?.default_effort ?? null);
+    if (configEffort && efforts.includes(configEffort)) {
+      defaultEffort = configEffort;
+    } else {
+      defaultEffort = active?.default_effort ?? (!modelId ? (cap?.default_effort ?? null) : null);
+      fallbackFromModel = Boolean(defaultEffort && cap?.config_effort === null);
+    }
+  } else if (!modelId) {
     defaultEffort = cap?.default_effort ?? active?.default_effort ?? null;
-  } else if (driver === 'codex') {
-    defaultEffort = (cap?.default_effort && efforts.includes(cap.default_effort))
-      ? cap.default_effort
-      : (active?.default_effort ?? null);
   } else {
-    defaultEffort = active?.default_effort ?? cap?.default_effort ?? null;
+    defaultEffort = active?.default_effort ?? (cap?.config_effort !== undefined ? cap.config_effort : (cap?.default_effort ?? null));
   }
+  const lowFallbackWarning = (driver === 'codex' && fallbackFromModel && (defaultEffort === 'low' || defaultEffort === 'minimal'))
+    ? `当前未显式指定 effort 且 ~/.codex/config.toml 顶层未配置 model_reasoning_effort，${modelId || cap?.default_model || '当前 Codex 模型'} 将按模型默认值回退为 ${defaultEffort}；建议显式选择 high/xhigh 或在 ~/.codex/config.toml 顶层设置 model_reasoning_effort。`
+    : null;
   return {
     efforts,
     defaultEffort,
-    defaultLabel: defaultEffort ? `默认 (${defaultEffort})` : '默认',
+    defaultLabel: lowFallbackWarning
+      ? `默认 (将回退为 ${defaultEffort} ⚠)`
+      : (defaultEffort ? `默认 (${defaultEffort})` : '默认'),
+    lowFallbackWarning,
     lockedEmbedded: false,
     disabled: false,
     modelCap: active,
@@ -878,6 +889,7 @@ function formatAgentSummary(spec) {
   if (effortSpec.lockedEmbedded) effortText = `内嵌(${effortSpec.defaultEffort})`;
   else if (effortSpec.disabled) effortText = '无强度档位';
   else if (spec.effort) effortText = spec.effort;
+  else if (effortSpec.lowFallbackWarning) effortText = `默认→${effortSpec.defaultEffort}⚠`;
   else effortText = effortSpec.defaultEffort ? `默认(${effortSpec.defaultEffort})` : '默认';
   return `${spec.driver} · ${modelText} · ${effortText}`;
 }
@@ -1022,11 +1034,18 @@ function createAgentControls(opts) {
     }
   }
 
+  function syncEffortWarning(spec) {
+    const warn = (!currentEffort && spec?.lowFallbackWarning) ? spec.lowFallbackWarning : '';
+    effortSel.title = warn;
+    effortSel.setAttribute('data-effort-warning', warn ? '1' : '');
+  }
+
   function renderEffortOptions() {
     if (!currentDriver) {
       effortSel.replaceChildren(opt('自动', ''));
       effortSel.value = '';
       effortSel.disabled = true;
+      syncEffortWarning(null);
       return;
     }
     const spec = resolveEffortSpec(currentDriver, currentModel);
@@ -1035,6 +1054,7 @@ function createAgentControls(opts) {
       effortSel.replaceChildren(opt(spec.defaultLabel, ''));
       effortSel.value = '';
       effortSel.disabled = true;
+      syncEffortWarning(null);
       return;
     }
     effortSel.disabled = false;
@@ -1042,13 +1062,15 @@ function createAgentControls(opts) {
       currentEffort = null;
       effortSel.replaceChildren(...spec.efforts.map(e => opt(e, e, spec.descriptions[e] ?? '')));
       effortSel.value = spec.defaultEffort ?? '';
+      syncEffortWarning(null);
       return;
     }
     if (currentEffort && !spec.efforts.includes(currentEffort)) currentEffort = null;
-    const options = [opt(spec.defaultLabel, '')];
+    const options = [opt(spec.defaultLabel, '', spec.lowFallbackWarning ?? '')];
     for (const e of spec.efforts) options.push(opt(e, e, spec.descriptions[e] ?? ''));
     effortSel.replaceChildren(...options);
     effortSel.value = currentEffort ?? '';
+    syncEffortWarning(spec);
   }
 
   function syncAll() {
@@ -1128,6 +1150,7 @@ function createAgentControls(opts) {
       return;
     }
     currentEffort = effortSel.value || null;
+    syncEffortWarning(spec);
     emit();
   };
 

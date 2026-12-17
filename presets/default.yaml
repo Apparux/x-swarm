@@ -3,20 +3,20 @@ members:
   - member_id: coordinator
     role: coordinator
     driver: agy
-    effort: medium
+    effort: null
     mode: readonly
   - member_id: worker-a
     role: worker
     driver: claude
-    effort: low
+    effort: null
     mode: write
   - member_id: worker-b
     role: worker
     driver: codex
-    effort: low
+    effort: null
     mode: write
   - member_id: verifier
     role: verifier
     driver: agy
-    effort: medium
+    effort: null
     mode: readonly

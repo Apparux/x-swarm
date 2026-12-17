@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
 import {
@@ -12,6 +12,32 @@ export { assertClean, git, initRepo, peer, trackChildren };
 
 async function smoke() {
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-smoke-'));
+  const presetDir = realpathSync(mkdtempSync('/tmp/x-swarm-smoke-preset-'));
+  const smokePresetPath = join(presetDir, 'smoke.yaml');
+  writeFileSync(smokePresetPath, [
+    'name: smoke-cross-vendor',
+    'members:',
+    '  - member_id: coordinator',
+    '    role: coordinator',
+    '    driver: agy',
+    '    effort: null',
+    '    mode: readonly',
+    '  - member_id: worker-a',
+    '    role: worker',
+    '    driver: claude',
+    '    effort: low',
+    '    mode: write',
+    '  - member_id: worker-b',
+    '    role: worker',
+    '    driver: codex',
+    '    effort: low',
+    '    mode: write',
+    '  - member_id: verifier',
+    '    role: verifier',
+    '    driver: agy',
+    '    effort: null',
+    '    mode: readonly',
+  ].join('\n') + '\n');
   const children = trackChildren();
   const db = openBoardDb(join(root, '.x-swarm/board.db'));
   const a = 'worker-a', b = 'worker-b';
@@ -20,7 +46,7 @@ async function smoke() {
   const peers: ReturnType<typeof peer>[] = [];
   try {
     await initRepo(root);
-    const id = swarmId = await initSwarm(db, root, 'Synthetic M1 smoke test');
+    const id = swarmId = await initSwarm(db, root, 'Synthetic M1 smoke test', smokePresetPath);
     const member = (name: string) => getMember(db, id, name);
     assert.deepEqual(['coordinator', a, b, 'verifier'].map(m => member(m).driver), ['agy', 'claude', 'codex', 'agy']);
     const coordinator = peer(root, id, 'coordinator'), verifier = peer(root, id, 'verifier');
@@ -114,6 +140,7 @@ async function smoke() {
     } finally {
       db.close();
       rmSync(root, { recursive: true, force: true });
+      rmSync(presetDir, { recursive: true, force: true });
     }
   }
   assert.ok(!existsSync(root));

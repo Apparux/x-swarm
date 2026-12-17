@@ -3,9 +3,11 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  clearCatalogCacheForTests, discoverCatalog, parseAgyModelsOutput, parseCodexConfigToml,
+  clearCatalogCacheForTests, discoverCatalog, discoverLocalCatalogSync, parseAgyModelsOutput,
+  parseCodexConfigToml, resolveEffectiveEffort,
 } from '../src/drivers/catalog.ts';
 import { BUILTIN_DEFAULTS, resolveCoordinatorAgent, resolveMemberAgent, roleDefaultsSchema } from '../src/orchestrator/defaults.ts';
+import { loadPreset } from '../src/orchestrator/preset.ts';
 
 test('parseCodexConfigToml reads only top-level model and model_reasoning_effort', () => {
   const toml = `
@@ -260,4 +262,78 @@ test('driver-specific effort validation rejects unsupported cross-vendor combina
 
   // resolveMemberAgent rejects effort incompatible with inherited driver
   assert.throws(() => resolveMemberAgent(BUILTIN_DEFAULTS, { role: 'worker', effort: 'none' }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('presets/default.yaml does not hardcode effort: low and resolveEffectiveEffort flags codex low-fallback', async t => {
+  const defaultPreset = loadPreset();
+  assert.ok(defaultPreset.members.every(m => m.effort == null), 'presets/default.yaml must inherit CLI default instead of hardcoding low');
+
+  clearCatalogCacheForTests();
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-effort-fallback-'));
+  t.after(() => { clearCatalogCacheForTests(); rmSync(root, { recursive: true }); });
+  const { mkdirSync } = await import('node:fs');
+  const codexHome = join(root, 'codex');
+  mkdirSync(codexHome, { recursive: true });
+
+  // config.toml omits model_reasoning_effort; models_cache.json defaults gpt-6.3-astra to low and gpt-6-luna to medium
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-6.3-astra"\n');
+  writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({
+    fetched_at: '2026-12-16T00:00:00Z',
+    models: [
+      {
+        slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', priority: 1,
+        default_reasoning_level: 'low',
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }],
+      },
+      {
+        slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', visibility: 'list', priority: 2,
+        default_reasoning_level: 'medium',
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
+      },
+    ],
+  }));
+
+  const snap = discoverLocalCatalogSync({
+    codexHome,
+    claudeDir: join(root, 'missing-claude'),
+    agySettingsPath: join(root, 'missing-agy.json'),
+    agyCachePath: join(root, 'missing-agy-cache.json'),
+    checkInstalled: () => true,
+  });
+  assert.equal(snap.drivers.codex.config_effort, null);
+  assert.equal(snap.drivers.codex.default_effort, 'low');
+
+  // Unset effort + unset config.toml => warns about fallback to low on gpt-6.3-astra
+  const lowFallback = resolveEffectiveEffort({ driver: 'codex', model: null, effort: null }, snap.drivers.codex);
+  assert.equal(lowFallback.effective_effort, 'low');
+  assert.equal(lowFallback.effort_source, 'model_default');
+  assert.match(lowFallback.effort_warning ?? '', /model_reasoning_effort.*low/);
+
+  // Switching to gpt-6-luna (default medium) uses model default medium with no low warning
+  const medFallback = resolveEffectiveEffort({ driver: 'codex', model: 'gpt-6-luna', effort: null }, snap.drivers.codex);
+  assert.equal(medFallback.effective_effort, 'medium');
+  assert.equal(medFallback.effort_source, 'model_default');
+  assert.equal(medFallback.effort_warning, null);
+
+  // Explicit effort clears warning
+  const explicit = resolveEffectiveEffort({ driver: 'codex', model: null, effort: 'xhigh' }, snap.drivers.codex);
+  assert.equal(explicit.effective_effort, 'xhigh');
+  assert.equal(explicit.effort_source, 'explicit');
+  assert.equal(explicit.effort_warning, null);
+
+  // Adding model_reasoning_effort in config.toml resolves via config with no warning
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "xhigh"\n');
+  clearCatalogCacheForTests();
+  const snapWithCfg = discoverLocalCatalogSync({
+    codexHome,
+    claudeDir: join(root, 'missing-claude'),
+    agySettingsPath: join(root, 'missing-agy.json'),
+    agyCachePath: join(root, 'missing-agy-cache.json'),
+    checkInstalled: () => true,
+  });
+  assert.equal(snapWithCfg.drivers.codex.config_effort, 'xhigh');
+  const fromConfig = resolveEffectiveEffort({ driver: 'codex', model: null, effort: null }, snapWithCfg.drivers.codex);
+  assert.equal(fromConfig.effective_effort, 'xhigh');
+  assert.equal(fromConfig.effort_source, 'config');
+  assert.equal(fromConfig.effort_warning, null);
 });

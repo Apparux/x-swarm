@@ -338,3 +338,74 @@ test('swarm_init defaults to dynamic coordinator-only and routes members flexibl
     rmSync(root, { recursive: true });
   }
 });
+
+test('swarm_init, swarm_status, add_member and switch_member surface effective_effort and codex low-fallback warning', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-eff-mcp-'));
+  const codexHome = join(root, '.codex-mock');
+  const defaultsPath = join(root, 'defaults.json');
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-6.3-astra"\n');
+  writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({
+    fetched_at: '2026-12-16T00:00:00Z',
+    models: [
+      {
+        slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', priority: 1,
+        default_reasoning_level: 'low',
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }],
+      },
+    ],
+  }));
+  writeFileSync(defaultsPath, JSON.stringify({
+    coordinator_profile_id: 'agy-default',
+    agent_pool: [
+      { id: 'agy-default', driver: 'agy', model: 'gemini-4-neon-xhigh', effort: null, roles: ['coordinator'], enabled: true },
+      { id: 'codex-default', driver: 'codex', model: null, effort: null, roles: ['worker', 'verifier'], enabled: true },
+    ],
+  }));
+
+  const { client, transport } = createMcpClient({
+    name: 'eff-warn-test',
+    command: process.execPath,
+    args: [resolve('src/mcp/server.ts'), '--coordinator'],
+    env: { X_SWARM_DEFAULTS_PATH: defaultsPath, CODEX_HOME: codexHome },
+  });
+  const call: Call = async (name, args = {}, error) => {
+    const result = await client.callTool({ name, arguments: { repo_root: root, ...args } });
+    const value = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+    assert.equal(!!result.isError, !!error, `${name}: ${value.error ?? 'expected rejection'}`);
+    if (error) assert.equal(value.code, error);
+    return value;
+  };
+  try {
+    await initRepo(root);
+    await client.connect(transport);
+    const init = await call('swarm_init', { goal: 'check effective effort' });
+    const codexProfile = init.agent_pool.find((p: { id: string }) => p.id === 'codex-default');
+    const agyProfile = init.agent_pool.find((p: { id: string }) => p.id === 'agy-default');
+    assert.equal(codexProfile.effective_effort, 'low');
+    assert.match(codexProfile.effort_warning, /model_reasoning_effort.*low/);
+    assert.equal(agyProfile.effective_effort, 'xhigh');
+    assert.equal(agyProfile.effort_warning, undefined);
+
+    const added = await call('add_member', { swarm_id: init.swarm_id, member_id: 'auditor', role: 'verifier', profile_id: 'codex-default' });
+    assert.equal(added.effective_effort, 'low');
+    assert.match(added.effort_warning, /low/);
+
+    const statusBefore = await call('swarm_status', { swarm_id: init.swarm_id });
+    const auditorBefore = statusBefore.members.find((m: { member_id: string }) => m.member_id === 'auditor');
+    assert.equal(auditorBefore.effective_effort, 'low');
+    assert.match(auditorBefore.effort_warning, /low/);
+
+    const switched = await call('switch_member', { swarm_id: init.swarm_id, member_id: 'auditor', driver: 'codex', effort: 'xhigh' });
+    assert.equal(switched.effective_effort, 'xhigh');
+    assert.equal(switched.effort_warning, undefined);
+
+    const statusAfter = await call('swarm_status', { swarm_id: init.swarm_id });
+    const auditorAfter = statusAfter.members.find((m: { member_id: string }) => m.member_id === 'auditor');
+    assert.equal(auditorAfter.effective_effort, 'xhigh');
+    assert.equal(auditorAfter.effort_warning, undefined);
+  } finally {
+    await client.close();
+    rmSync(root, { recursive: true });
+  }
+});

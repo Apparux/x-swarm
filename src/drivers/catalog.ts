@@ -26,12 +26,19 @@ export interface DriverCapability {
   default_model: string | null;
   default_model_label: string | null;
   default_effort: EffortLevel | null;
+  config_effort?: EffortLevel | null;
   cli_efforts: EffortLevel[];
   models: ModelCapability[];
   source: string;
   refreshing: boolean;
   updated_at: string | null;
   error: string | null;
+}
+
+export interface ResolvedEffectiveEffort {
+  effective_effort: EffortLevel | null;
+  effort_source: 'explicit' | 'embedded' | 'config' | 'model_default' | 'unknown';
+  effort_warning: string | null;
 }
 
 export interface CatalogSnapshot {
@@ -359,6 +366,7 @@ function discoverCodex(options: CatalogOptions, installed: boolean): DriverCapab
     default_model: cfg.model,
     default_model_label: matchedDefault?.label ?? cfg.model,
     default_effort: cfg.effort ?? matchedDefault?.default_effort ?? null,
+    config_effort: cfg.effort,
     cli_efforts: cliEfforts,
     models,
     source: sources.length ? `~/.codex/${sources.join(' + ')}` : 'fallback',
@@ -462,6 +470,7 @@ function discoverClaude(options: CatalogOptions, installed: boolean): DriverCapa
     default_model: normalizedDefault,
     default_model_label: matchedDefault?.label ?? normalizedDefault,
     default_effort: matchedDefault?.default_effort ?? validGlobalEffort,
+    config_effort: validGlobalEffort,
     cli_efforts: cliEfforts,
     models,
     source: hasFiles ? '~/.claude/settings.json' : 'fallback',
@@ -531,6 +540,70 @@ function refreshAgyModels(cachePath: string, runner: () => Promise<string>): Pro
   return task;
 }
 
+function buildAgyCapability(
+  installed: boolean,
+  rawSettingsModel: string | null,
+  rawSettingsEffort: EffortLevel | null,
+  cached: AgyCacheEntry | null,
+  hasSettings: boolean,
+  refreshing: boolean,
+  error: string | null,
+): DriverCapability {
+  const models = cached ? buildAgyModels(cached.models) : [];
+  let defaultModel: string | null = null;
+  let defaultModelLabel: string | null = rawSettingsModel;
+  let defaultEffort: EffortLevel | null = rawSettingsEffort;
+
+  if (rawSettingsModel) {
+    const matched = models.find(
+      m => m.id === rawSettingsModel
+        || m.id.toLowerCase() === rawSettingsModel.toLowerCase()
+        || m.label.toLowerCase() === rawSettingsModel.toLowerCase(),
+    );
+    if (matched) {
+      matched.is_default = true;
+      defaultModel = matched.id;
+      defaultModelLabel = matched.label;
+      defaultEffort = matched.embedded_effort ?? rawSettingsEffort ?? null;
+    } else {
+      const labelEffort = AGY_EFFORT_LABEL_RE.exec(rawSettingsModel);
+      const idEffort = AGY_EFFORT_ID_RE.exec(rawSettingsModel);
+      defaultModel = /^[a-z0-9][a-z0-9._-]+$/.test(rawSettingsModel) ? rawSettingsModel : null;
+      defaultEffort = toEffort(labelEffort?.[1] ?? idEffort?.[2]) ?? rawSettingsEffort;
+    }
+  }
+
+  const sources = [cached ? 'agy models' : null, hasSettings ? 'settings.json' : null].filter(Boolean);
+  return {
+    driver: 'agy',
+    installed,
+    default_model: defaultModel,
+    default_model_label: defaultModelLabel,
+    default_effort: defaultEffort,
+    config_effort: rawSettingsEffort,
+    cli_efforts: [...DRIVER_CLI_EFFORTS.agy],
+    models,
+    source: sources.length ? sources.join(' + ') : (installed ? 'agy (loading)' : 'unavailable'),
+    refreshing,
+    updated_at: cached?.fetched_at ?? null,
+    error,
+  };
+}
+
+function discoverAgySync(options: CatalogOptions, installed: boolean): DriverCapability {
+  const settingsPath = options.agySettingsPath
+    || process.env.X_SWARM_AGY_SETTINGS_PATH
+    || join(homedir(), '.gemini/antigravity-cli/settings.json');
+  const cachePath = options.agyCachePath
+    || process.env.X_SWARM_AGY_MODELS_CACHE
+    || join(homedir(), '.gemini/config/x-swarm/agy-models-cache.json');
+  const settings = readSafeJson<{ model?: unknown; effort?: unknown }>(settingsPath, 256 * 1024);
+  const rawSettingsModel = typeof settings?.model === 'string' && settings.model.trim() ? settings.model.trim() : null;
+  const rawSettingsEffort = toEffort(settings?.effort);
+  const cached = readAgyCache(cachePath);
+  return buildAgyCapability(installed, rawSettingsModel, rawSettingsEffort, cached, Boolean(settings), false, null);
+}
+
 async function discoverAgy(options: CatalogOptions, installed: boolean): Promise<DriverCapability> {
   const settingsPath = options.agySettingsPath
     || process.env.X_SWARM_AGY_SETTINGS_PATH
@@ -570,44 +643,67 @@ async function discoverAgy(options: CatalogOptions, installed: boolean): Promise
     }
   }
 
-  const models = cached ? buildAgyModels(cached.models) : [];
-  let defaultModel: string | null = null;
-  let defaultModelLabel: string | null = rawSettingsModel;
-  let defaultEffort: EffortLevel | null = rawSettingsEffort;
+  return buildAgyCapability(installed, rawSettingsModel, rawSettingsEffort, cached, Boolean(settings), refreshing, error);
+}
 
-  if (rawSettingsModel) {
-    const matched = models.find(
-      m => m.id === rawSettingsModel
-        || m.id.toLowerCase() === rawSettingsModel.toLowerCase()
-        || m.label.toLowerCase() === rawSettingsModel.toLowerCase(),
-    );
-    if (matched) {
-      matched.is_default = true;
-      defaultModel = matched.id;
-      defaultModelLabel = matched.label;
-      defaultEffort = matched.embedded_effort ?? rawSettingsEffort ?? null;
-    } else {
-      const labelEffort = AGY_EFFORT_LABEL_RE.exec(rawSettingsModel);
-      const idEffort = AGY_EFFORT_ID_RE.exec(rawSettingsModel);
-      defaultModel = /^[a-z0-9][a-z0-9._-]+$/.test(rawSettingsModel) ? rawSettingsModel : null;
-      defaultEffort = toEffort(labelEffort?.[1] ?? idEffort?.[2]) ?? rawSettingsEffort;
+export function discoverLocalCatalogSync(options: CatalogOptions = {}): CatalogSnapshot {
+  const check = options.checkInstalled ?? defaultCheckInstalled;
+  return {
+    drivers: {
+      agy: discoverAgySync(options, check('agy')),
+      claude: discoverClaude(options, check('claude')),
+      codex: discoverCodex(options, check('codex')),
+    },
+    generated_at: new Date().toISOString(),
+  };
+}
+
+export function resolveEffectiveEffort(
+  spec: { driver: DriverName; model?: string | null; effort?: EffortLevel | null },
+  cap?: DriverCapability | null,
+): ResolvedEffectiveEffort {
+  if (spec.effort) {
+    return { effective_effort: spec.effort, effort_source: 'explicit', effort_warning: null };
+  }
+  const modelId = spec.model?.trim() || null;
+  const exact = modelId ? cap?.models.find(m => m.id === modelId) ?? null : null;
+  const defaultModelCap = !modelId && cap?.default_model
+    ? cap.models.find(m => m.id === cap.default_model) ?? null
+    : null;
+  const active = exact ?? defaultModelCap;
+
+  if (spec.driver === 'agy') {
+    if (active?.embedded_effort) {
+      return { effective_effort: active.embedded_effort, effort_source: 'embedded', effort_warning: null };
     }
+    if (modelId) {
+      const idEffort = AGY_EFFORT_ID_RE.exec(modelId);
+      const parsed = toEffort(idEffort?.[2]);
+      if (parsed) return { effective_effort: parsed, effort_source: 'embedded', effort_warning: null };
+    }
+    const cfg = cap?.config_effort !== undefined ? cap.config_effort : (!modelId ? cap?.default_effort ?? null : null);
+    return { effective_effort: cfg, effort_source: cfg ? 'config' : 'unknown', effort_warning: null };
   }
 
-  const sources = [cached ? 'agy models' : null, settings ? 'settings.json' : null].filter(Boolean);
-  return {
-    driver: 'agy',
-    installed,
-    default_model: defaultModel,
-    default_model_label: defaultModelLabel,
-    default_effort: defaultEffort,
-    cli_efforts: [...DRIVER_CLI_EFFORTS.agy],
-    models,
-    source: sources.length ? sources.join(' + ') : (installed ? 'agy (loading)' : 'unavailable'),
-    refreshing,
-    updated_at: cached?.fetched_at ?? null,
-    error,
-  };
+  if (spec.driver === 'codex') {
+    const configEffort = cap?.config_effort !== undefined ? cap.config_effort : cap?.default_effort ?? null;
+    if (configEffort && (!active?.efforts?.length || active.efforts.includes(configEffort))) {
+      return { effective_effort: configEffort, effort_source: 'config', effort_warning: null };
+    }
+    const modelDefault = active?.default_effort ?? (!modelId ? cap?.default_effort ?? null : null);
+    if (modelDefault) {
+      const modelLabel = modelId || cap?.default_model || '当前 Codex 模型';
+      const effortWarning = (modelDefault === 'low' || modelDefault === 'minimal')
+        ? `未显式指定 effort 且 ~/.codex/config.toml 顶层未设置 model_reasoning_effort，${modelLabel} 将按模型默认值回退为 ${modelDefault}；建议在成员/候选池中显式指定 effort（如 high/xhigh）或在 ~/.codex/config.toml 顶层配置 model_reasoning_effort。`
+        : null;
+      return { effective_effort: modelDefault, effort_source: 'model_default', effort_warning: effortWarning };
+    }
+    return { effective_effort: null, effort_source: 'unknown', effort_warning: null };
+  }
+
+  const claudeEffort = active?.default_effort
+    ?? (cap?.config_effort !== undefined ? cap.config_effort : cap?.default_effort ?? null);
+  return { effective_effort: claudeEffort, effort_source: claudeEffort ? 'config' : 'unknown', effort_warning: null };
 }
 
 export async function discoverCatalog(options: CatalogOptions = {}): Promise<CatalogSnapshot> {

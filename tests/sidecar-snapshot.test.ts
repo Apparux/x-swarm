@@ -322,6 +322,50 @@ test('Members dynamic catalog binds per-driver models, filters efforts per model
   assert.deepEqual(optValues(effort), ['']);
 });
 
+test('Sidecar flags codex default low-fallback warning when config_effort is null and clears it on model/effort override', async t => {
+  const { snapshot } = await setup(t);
+  const { ui, controls } = pane(() => ({}));
+  ui.applyCatalog({
+    drivers: {
+      agy: { driver: 'agy', installed: true, default_model: null, default_model_label: null, default_effort: null, config_effort: null, cli_efforts: ['low', 'high'], refreshing: false, source: 'fallback', updated_at: null, error: null, models: [] },
+      claude: { driver: 'claude', installed: true, default_model: null, default_model_label: null, default_effort: null, config_effort: null, cli_efforts: ['low', 'high'], refreshing: false, source: 'fallback', updated_at: null, error: null, models: [] },
+      codex: {
+        driver: 'codex', installed: true, default_model: 'gpt-6.3-astra', default_model_label: 'GPT-6.3-Astra',
+        default_effort: 'low', config_effort: null,
+        cli_efforts: ['low', 'medium', 'high', 'xhigh'], refreshing: false,
+        source: '~/.codex/models_cache.json + config.toml', updated_at: null, error: null,
+        models: [
+          { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh'], default_effort: 'low', is_default: true },
+          { id: 'gpt-6-luna', label: 'GPT-6-Luna', efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+        ],
+      },
+    },
+    generated_at: '2026-12-16T00:00:00Z',
+  });
+  const state = snapshot();
+  const codexWorker = { ...state.members.find(m => m.member_id === 'worker_b')!, effort: null, model: null };
+  ui.apply({ ...state, members: [codexWorker] });
+  const modelSel = controls.find(c => c.ariaLabel === 'model-select')!;
+  const effort = controls.find(c => c.ariaLabel === 'effort')!;
+
+  // Default option warns about low fallback on gpt-6.3-astra when config_effort is null
+  assert.equal(effort.children[0].textContent, '默认 (将回退为 low ⚠)');
+  assert.match(effort.title, /model_reasoning_effort.*low/);
+
+  // Selecting explicit xhigh clears the warning tooltip
+  effort.value = 'xhigh'; effort.onchange();
+  assert.equal(effort.title, '');
+
+  // Switching back to default restores warning
+  effort.value = ''; effort.onchange();
+  assert.match(effort.title, /model_reasoning_effort.*low/);
+
+  // Switching model to gpt-6-luna (default medium) resolves model default cleanly without low warning
+  modelSel.value = 'gpt-6-luna'; modelSel.onchange();
+  assert.equal(effort.children[0].textContent, '默认 (medium)');
+  assert.equal(effort.title, '');
+});
+
 test('Members submits null across drivers until the model is edited, then preserves the edit', async t => {
   const { snapshot } = await setup(t);
   const models: unknown[] = [];

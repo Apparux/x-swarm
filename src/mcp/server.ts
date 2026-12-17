@@ -9,8 +9,9 @@ import { z } from '../vendor/zod.mjs';
 import { startStdioMcpServer } from './stdio.ts';
 import { addMember, appendEvent, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
 import { readLastRunRecord, readMemberActivity, readMemberRunMeta, writeLastRunRecord } from '../drivers/activity.ts';
+import { discoverLocalCatalogSync, resolveEffectiveEffort, type CatalogSnapshot } from '../drivers/catalog.ts';
 import { MCP_DISPATCH_TIMEOUT_MS, MCP_SAFE_WAIT_MS, terminateActiveChildren } from '../drivers/spawn.ts';
-import { DriverError, X_SWARM_TOOLS, type AgentRunResult } from '../drivers/types.ts';
+import { DriverError, X_SWARM_TOOLS, type AgentRunResult, type DriverName, type EffortLevel } from '../drivers/types.ts';
 import { getEnabledAgentPool, profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 import type { DispatchOptions } from '../orchestrator/runner.ts';
@@ -374,6 +375,20 @@ async function raceWithTimeout<T>(promise: Promise<T>, waitMs: number): Promise<
   }
 }
 
+function enrichAgentEffort<T extends { driver: DriverName; model?: string | null; effort?: EffortLevel | null }>(
+  spec: T,
+  catalog: CatalogSnapshot,
+): T & { effective_effort: EffortLevel | null; effort_warning?: string } {
+  const resolved = resolveEffectiveEffort(spec, catalog.drivers[spec.driver]);
+  return resolved.effort_warning
+    ? { ...spec, effective_effort: resolved.effective_effort, effort_warning: resolved.effort_warning }
+    : { ...spec, effective_effort: resolved.effective_effort };
+}
+
+function getAnnotatedAgentPool(catalog = discoverLocalCatalogSync()) {
+  return getEnabledAgentPool(readRoleDefaults().defaults).map(p => enrichAgentEffort(p, catalog));
+}
+
 function formatDispatchResult(res: AgentRunResult, extra?: { runId?: string; memberId?: string }) {
   const out: Record<string, unknown> = {
     driver: res.driver,
@@ -600,7 +615,7 @@ async function coordinate(name: string, args: unknown) {
       if (existing) throw new BoardError('SWARM_ALREADY_ACTIVE', '请先续办或完结现有 Swarm', { swarm_id: existing.id });
       const { goal, preset_path, dynamic, coordinator_profile_id, members } = control.swarm_init.parse(args);
       const { initSwarm } = await import('../orchestrator/runner.ts');
-      const agentPool = getEnabledAgentPool(readRoleDefaults().defaults);
+      const agentPool = getAnnotatedAgentPool();
       if (preset_path || dynamic === false) {
         const { resolveRosterPath } = await import('../orchestrator/coordinator.ts');
         const discovered = resolveRosterPath(root, preset_path);
@@ -634,6 +649,7 @@ async function coordinate(name: string, args: unknown) {
       throw new BoardError('FORBIDDEN_ROLE', 'Mismatched coordinator binding');
     }
     if (name === 'swarm_status') {
+      const catalog = discoverLocalCatalogSync();
       const rawMembers = db.prepare(`SELECT member_id, role, driver, model, effort, mode, status, worktree_path, branch_name, updated_at
         FROM members WHERE swarm_id = ? ORDER BY rowid`).all(swarmId) as Array<Record<string, unknown>>;
       const members = rawMembers.map(m => {
@@ -646,9 +662,21 @@ async function coordinate(name: string, args: unknown) {
         const elapsed_ms = isWorking && Number.isFinite(startedAt) ? Math.max(0, Date.now() - startedAt) : null;
         const run_id = isWorking ? (active?.runId ?? meta?.run_id ?? null) : null;
         const { updated_at: _updatedAt, ...rest } = m;
-        return { ...rest, activity, elapsed_ms, run_id };
+        const effortInfo = resolveEffectiveEffort({
+          driver: String(m.driver) as DriverName,
+          model: typeof m.model === 'string' ? m.model : null,
+          effort: typeof m.effort === 'string' ? (m.effort as EffortLevel) : null,
+        }, catalog.drivers[String(m.driver) as DriverName]);
+        return {
+          ...rest,
+          effective_effort: effortInfo.effective_effort,
+          ...(effortInfo.effort_warning ? { effort_warning: effortInfo.effort_warning } : {}),
+          activity,
+          elapsed_ms,
+          run_id,
+        };
       });
-      const agent_pool = getEnabledAgentPool(readRoleDefaults().defaults);
+      const agent_pool = getAnnotatedAgentPool(catalog);
       return { ...swarm, swarm_id: swarmId, members, agent_pool };
     }
     if (name === 'swarm_wait') {
@@ -779,7 +807,8 @@ async function coordinate(name: string, args: unknown) {
         const roleCount = Number(db.prepare('SELECT count(*) n FROM members WHERE swarm_id = ? AND role = ?').get(swarmId, spec.role)?.n ?? 0);
         const agent = resolveMemberAgent(readRoleDefaults().defaults, spec, roleCount);
         const added = addMember(ctx, { member_id: spec.member_id, role: spec.role, mode: spec.mode, ...agent });
-        return spec.profile_id ? { ...added, profile_id: spec.profile_id } : added;
+        const enriched = enrichAgentEffort(added, discoverLocalCatalogSync());
+        return spec.profile_id ? { ...enriched, profile_id: spec.profile_id } : enriched;
       });
     }
     if (name === 'remove_member') {
@@ -791,6 +820,7 @@ async function coordinate(name: string, args: unknown) {
     }
     if (name === 'switch_member') {
       const parsed = coordinatorSwitchMember.parse(args);
+      const catalog = discoverLocalCatalogSync();
       if (parsed.profile_id) {
         const current = getMember(db, swarmId, parsed.member_id);
         const resolved = resolveProfileAgent(readRoleDefaults().defaults, current.role, parsed.profile_id, {
@@ -803,10 +833,23 @@ async function coordinate(name: string, args: unknown) {
           driver: resolved.driver,
           model: resolved.model,
           effort: resolved.effort,
-        });
-        return { ...switched, profile_id: parsed.profile_id };
+        }) as Record<string, unknown>;
+        const effortInfo = resolveEffectiveEffort(resolved, catalog.drivers[resolved.driver]);
+        return {
+          ...switched,
+          profile_id: parsed.profile_id,
+          effective_effort: effortInfo.effective_effort,
+          ...(effortInfo.effort_warning ? { effort_warning: effortInfo.effort_warning } : {}),
+        };
       }
-      return await callTool(ctx, 'switch_member', parsed);
+      const switched = await callTool(ctx, 'switch_member', parsed) as Record<string, unknown>;
+      const updated = getMember(db, swarmId, parsed.member_id);
+      const effortInfo = resolveEffectiveEffort(updated, catalog.drivers[updated.driver]);
+      return {
+        ...switched,
+        effective_effort: effortInfo.effective_effort,
+        ...(effortInfo.effort_warning ? { effort_warning: effortInfo.effort_warning } : {}),
+      };
     }
     if (name === 'cast_verdict') z.object({ finding_ref: text }).parse(args);
     if (Object.hasOwn(schemas, name)) return await callTool(ctx, name, args);

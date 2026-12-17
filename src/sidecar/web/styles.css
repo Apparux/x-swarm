@@ -455,6 +455,9 @@ pre code { padding: 0; background: none; }
 }
 .field-input, .field-select { height: 30px; padding: 0 9px; }
 .field-select { cursor: pointer; }
+.field-select[data-effort-warning="1"] {
+  border-color: color-mix(in srgb, var(--sw-warn, #d97706) 75%, var(--sw-border));
+}
 .field-select option { background: var(--sw-card); color: var(--sw-fg); }
 .field-textarea { min-height: 64px; padding: 8px 10px; resize: vertical; line-height: 1.5; }
 .field-input:focus, .field-select:focus, .field-textarea:focus {
