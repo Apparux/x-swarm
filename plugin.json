@@ -1,7 +1,7 @@
 {
   "name": "x-swarm",
   "displayName": "X-Swarm",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "logo": "assets/logo.svg",
   "description": "Cross-vendor multi-agent swarm orchestration plugin with blind design, adversarial audit, and stop-hook gatekeeping.",
   "author": {
