@@ -530,14 +530,19 @@ if (prompt.includes('POST_SELF')) {
   });
 });
 
-test('Problem 2 & docs: SKILL.md and gatekeeper document cross-stage fresh session guidance and event_id linkage', () => {
+test('Problem 2 & docs: SKILL.md and gatekeeper document cross-stage fresh session guidance, event_id linkage, and strict effort locking', () => {
   const skill = readFileSync(resolve('skills/xswarm/SKILL.md'), 'utf8');
   const gatekeeper = readFileSync(resolve('rules/gatekeeper.md'), 'utf8');
   assert.match(skill, /swarm_wait/);
   assert.match(skill, /PRE_AUDIT.*FINAL_AUDIT.*全新会话|跨阶段/);
   assert.match(skill, /record_on_board/);
   assert.match(skill, /event_id/);
+  assert.match(skill, /严格锁定/);
+  assert.match(skill, /严禁/);
+  assert.doesNotMatch(skill, /优先用\s*`medium`/);
   assert.match(gatekeeper, /swarm_dispatch.*event_id|event_id/);
+  assert.match(gatekeeper, /严格锁定/);
+  assert.match(gatekeeper, /严禁/);
 });
 
 test('P1-1: multi-member swarm_wait supports mode=any early wakeup, mode=all, timeout snapshots, mixed failure+success, and cross-process fallback', { timeout: 30000 }, async t => {
@@ -892,7 +897,7 @@ test('Verifier Minor #3 regression: settledCache does not poison stale last-run.
   });
 });
 
-test('P1-2: transient effort/efforts override across dispatch, blind_round, resume_feedback, and timeout diagnostics', { timeout: 30000 }, async t => {
+test('P1-2: strict effort locking across codex, claude, and agy rejects overrides and preserves configured effort + timeout diagnostics', { timeout: 30000 }, async t => {
   const root = tmpRepo(t);
   await initRepo(root);
 
@@ -935,12 +940,22 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1',
     chmodSync(p, 0o755);
   }
 
-  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }, async (call) => {
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }, async (call, listTools) => {
+    // 1. tools/list must NOT advertise effort/efforts on dispatch tools.
+    const tools = await listTools();
+    for (const toolName of ['swarm_dispatch', 'swarm_blind_round', 'swarm_resume_feedback']) {
+      const tool = tools.find(item => item.name === toolName);
+      assert.ok(tool, `${toolName} must exist`);
+      const props = tool.inputSchema?.properties ?? {};
+      assert.equal('effort' in props, false, `${toolName} must not expose effort property`);
+      assert.equal('efforts' in props, false, `${toolName} must not expose efforts property`);
+    }
+
     const init = await call('swarm_init', {
-      goal: 'effort-override-and-diagnostics',
+      goal: 'strict-effort-lock-and-diagnostics',
       dynamic: true,
       members: [
-        { member_id: 'codex_w', role: 'verifier', driver: 'codex', model: 'gpt-6.3-astra', effort: 'high', mode: 'readonly' },
+        { member_id: 'codex_w', role: 'verifier', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh', mode: 'readonly' },
         { member_id: 'claude_w', role: 'verifier', driver: 'claude', model: 'opus', effort: 'high', mode: 'readonly' },
         { member_id: 'agy_w', role: 'verifier', driver: 'agy', model: 'gemini-4-neon-xhigh', effort: null, mode: 'readonly' },
       ],
@@ -948,147 +963,150 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1',
     assert.equal(init.isError, false, JSON.stringify(init.body));
     const swarmId = init.body.swarm_id as string;
 
-    // 1. Transient effort override on swarm_dispatch passes flag, exposes timing/effort metadata, and NEVER mutates DB members.effort.
-    const d1 = await call('swarm_dispatch', {
-      swarm_id: swarmId,
-      member_id: 'codex_w',
-      prompt: 'quick check',
-      effort: 'medium',
-      readonly: true,
-    });
-    assert.equal(d1.isError, false, JSON.stringify(d1.body));
-    assert.equal(d1.body.effective_effort, 'medium');
-    assert.equal(d1.body.effort_source, 'explicit');
-    assert.equal(d1.body.effort_override, true);
-    assert.equal(d1.body.model, 'gpt-6.3-astra');
-    assert.ok(typeof d1.body.elapsed_ms === 'number');
-    assert.ok(typeof d1.body.timing?.driver_ms === 'number');
-    assert.ok(typeof d1.body.timing?.setup_ms === 'number');
-    assert.ok(typeof d1.body.timing?.first_output_ms === 'number');
-    assert.ok(d1.body.timing.stdout_bytes > 0);
-
-    const db = openBoardDb(join(root, '.x-swarm/board.db'));
-    t.after(() => { if (db.isOpen) db.close(); });
-    assert.equal(getMember(db, swarmId, 'codex_w').effort, 'high', 'DB default effort must remain unchanged');
-
     const readLogs = () => existsSync(argsLog)
       ? readFileSync(argsLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as { bin: string; argv: string[] })
       : [];
-    assert.ok(readLogs().at(-1)!.argv.includes('model_reasoning_effort="medium"'));
 
-    // 2. While working with effort override, swarm_status surfaces active_effort/effective_effort without overwriting default effort.
+    // 2. swarm_dispatch strictly passes each member's configured effort across codex, claude, and agy without effort_override.
+    const dCodex = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'codex_w',
+      prompt: 'quick check codex',
+      readonly: true,
+    });
+    assert.equal(dCodex.isError, false, JSON.stringify(dCodex.body));
+    assert.equal(dCodex.body.effective_effort, 'xhigh');
+    assert.equal(dCodex.body.effort_source, 'explicit');
+    assert.equal(dCodex.body.effort_override, undefined);
+    assert.equal(dCodex.body.model, 'gpt-6.3-astra');
+    assert.ok(typeof dCodex.body.elapsed_ms === 'number');
+    assert.ok(typeof dCodex.body.timing?.driver_ms === 'number');
+    assert.ok(typeof dCodex.body.timing?.setup_ms === 'number');
+    assert.ok(typeof dCodex.body.timing?.first_output_ms === 'number');
+    assert.ok(dCodex.body.timing.stdout_bytes > 0);
+    assert.ok(readLogs().at(-1)!.argv.includes('model_reasoning_effort="xhigh"'));
+
+    const dClaude = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'claude_w',
+      prompt: 'quick check claude',
+      readonly: true,
+    });
+    assert.equal(dClaude.isError, false, JSON.stringify(dClaude.body));
+    assert.equal(dClaude.body.effective_effort, 'high');
+    assert.equal(dClaude.body.effort_source, 'explicit');
+    assert.equal(dClaude.body.effort_override, undefined);
+    const claudeArgv = readLogs().at(-1)!.argv;
+    assert.equal(claudeArgv[claudeArgv.indexOf('--effort') + 1], 'high');
+
+    const dAgy = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'agy_w',
+      prompt: 'quick check agy',
+      readonly: true,
+    });
+    assert.equal(dAgy.isError, false, JSON.stringify(dAgy.body));
+    assert.equal(dAgy.body.effective_effort, 'xhigh');
+    assert.equal(dAgy.body.effort_source, 'embedded');
+    assert.equal(dAgy.body.effort_override, undefined);
+    const agyArgv = readLogs().at(-1)!.argv;
+    assert.equal(agyArgv[agyArgv.indexOf('--model') + 1], 'gemini-4-neon-xhigh');
+    assert.equal(agyArgv.includes('--effort'), false);
+
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    t.after(() => { if (db.isOpen) db.close(); });
+    assert.equal(getMember(db, swarmId, 'codex_w').effort, 'xhigh', 'DB configured effort must remain locked');
+    assert.equal(getMember(db, swarmId, 'claude_w').effort, 'high');
+    assert.equal(getMember(db, swarmId, 'agy_w').effort, null);
+
+    // 3. Reject any effort/efforts override on swarm_dispatch, swarm_blind_round, and swarm_resume_feedback with 0 spawns and 0 board writes.
+    const beforeReject = readLogs().length;
+    const fbCountBefore = Number(db.prepare("SELECT COUNT(*) n FROM board_events WHERE swarm_id = ? AND event_type = 'user_feedback'").get(swarmId)?.n ?? 0);
+
+    for (const badReq of [
+      { tool: 'swarm_dispatch', args: { swarm_id: swarmId, member_id: 'codex_w', prompt: 'x', effort: 'medium', readonly: true } },
+      { tool: 'swarm_dispatch', args: { swarm_id: swarmId, member_id: 'codex_w', prompt: 'x', effort: null, readonly: true } },
+      { tool: 'swarm_dispatch', args: { swarm_id: swarmId, member_id: 'claude_w', prompt: 'x', effort: 'low', readonly: true } },
+      { tool: 'swarm_blind_round', args: { swarm_id: swarmId, blind_group: 'g-bad', prompts: { codex_w: 'a', claude_w: 'b' }, effort: 'medium' } },
+      { tool: 'swarm_blind_round', args: { swarm_id: swarmId, blind_group: 'g-bad-map', prompts: { codex_w: 'a', claude_w: 'b' }, efforts: { codex_w: 'low' } } },
+      { tool: 'swarm_resume_feedback', args: { swarm_id: swarmId, member_ids: ['codex_w', 'claude_w'], summary: 's', user_verbatim: 'u', effort: 'medium' } },
+      { tool: 'swarm_resume_feedback', args: { swarm_id: swarmId, member_ids: ['codex_w', 'claude_w'], summary: 's', user_verbatim: 'u', efforts: { codex_w: 'low', claude_w: 'medium' } } },
+    ]) {
+      const rejected = await call(badReq.tool, badReq.args);
+      assert.equal(rejected.isError, true, `${badReq.tool} must reject effort overrides`);
+      assert.equal(rejected.body.code, 'INVALID_ARGUMENT');
+    }
+    assert.equal(readLogs().length, beforeReject, 'rejected overrides must spawn 0 drivers');
+    assert.equal(
+      Number(db.prepare("SELECT COUNT(*) n FROM board_events WHERE swarm_id = ? AND event_type = 'user_feedback'").get(swarmId)?.n ?? 0),
+      fbCountBefore,
+      'rejected swarm_resume_feedback must write 0 user_feedback events',
+    );
+
+    // 4. While codex_w is working, swarm_status surfaces locked effort and effective_effort without effort_override/active_effort.
     const started = await call('swarm_dispatch', {
       swarm_id: swarmId,
       member_id: 'codex_w',
       prompt: 'HOLD_SLOW',
-      effort: 'low',
       readonly: true,
       wait_ms: 1_000,
     });
     assert.equal(started.body.status, 'working');
-    assert.equal(started.body.effective_effort, 'low');
-    assert.equal(started.body.effort_override, true);
+    assert.equal(started.body.effective_effort, 'xhigh');
+    assert.equal(started.body.effort_override, undefined);
     assert.ok(typeof started.body.remaining_timeout_ms === 'number');
 
     const liveStatus = await call('swarm_status', { swarm_id: swarmId });
     const liveCodex = liveStatus.body.members.find((m: any) => m.member_id === 'codex_w');
-    assert.equal(liveCodex.effort, 'high');
-    assert.equal(liveCodex.active_effort, 'low');
-    assert.equal(liveCodex.effective_effort, 'low');
-    assert.equal(liveCodex.effort_override, true);
+    assert.equal(liveCodex.effort, 'xhigh');
+    assert.equal(liveCodex.effective_effort, 'xhigh');
+    assert.equal(liveCodex.active_effort, undefined);
+    assert.equal(liveCodex.effort_override, undefined);
 
     await call('swarm_wait', { swarm_id: swarmId, member_id: 'codex_w', timeout_ms: 10_000 });
 
-    // 3. Upfront rejection for invalid effort and AGY embedded-effort conflict (zero spawns).
-    const beforeInvalid = readLogs().length;
-    const badClaude = await call('swarm_dispatch', {
-      swarm_id: swarmId, member_id: 'claude_w', prompt: 'x', effort: 'ultra', readonly: true,
-    });
-    assert.equal(badClaude.isError, true);
-    assert.equal(badClaude.body.code, 'INVALID_ARGUMENT');
-
-    const badAgy = await call('swarm_dispatch', {
-      swarm_id: swarmId, member_id: 'agy_w', prompt: 'x', effort: 'medium', readonly: true,
-    });
-    assert.equal(badAgy.isError, true);
-    assert.equal(badAgy.body.code, 'INVALID_ARGUMENT');
-    assert.equal(readLogs().length, beforeInvalid);
-
-    // 4. swarm_blind_round: shared effort conflicts with agy_w atomically (0 spawns), while per-member efforts map succeeds!
-    const badBlind = await call('swarm_blind_round', {
-      swarm_id: swarmId,
-      blind_group: 'g-bad',
-      prompts: { codex_w: 'a', agy_w: 'b' },
-      effort: 'medium',
-    });
-    assert.equal(badBlind.isError, true);
-    assert.equal(badBlind.body.code, 'INVALID_ARGUMENT');
-    assert.equal(readLogs().length, beforeInvalid, 'atomic upfront validation must spawn 0 members on failure');
-
-    const badKeyBlind = await call('swarm_blind_round', {
-      swarm_id: swarmId,
-      blind_group: 'g-bad-key',
-      prompts: { codex_w: 'a', agy_w: 'b' },
-      efforts: { claude_w: 'low' },
-    });
-    assert.equal(badKeyBlind.isError, true);
-    assert.equal(badKeyBlind.body.code, 'INVALID_ARGUMENT');
-
+    // 5. swarm_blind_round and swarm_resume_feedback strictly preserve every member's configured effort across all drivers.
+    const logsBeforeBlind = readLogs().length;
     const okBlind = await call('swarm_blind_round', {
       swarm_id: swarmId,
       blind_group: 'g-ok',
-      prompts: { codex_w: 'a', agy_w: 'b' },
-      efforts: { codex_w: 'medium' },
+      prompts: { codex_w: 'a', claude_w: 'b', agy_w: 'c' },
     });
     assert.equal(okBlind.isError, false, JSON.stringify(okBlind.body));
-    const blindLogs = readLogs().slice(beforeInvalid);
+    const blindLogs = readLogs().slice(logsBeforeBlind);
     const blindCodex = blindLogs.find(e => e.bin === 'codex')!;
+    const blindClaude = blindLogs.find(e => e.bin === 'claude')!;
     const blindAgy = blindLogs.find(e => e.bin === 'agy')!;
-    assert.ok(blindCodex.argv.includes('model_reasoning_effort="medium"'));
-    assert.ok(!blindAgy.argv.includes('--effort'));
-
-    // 5. swarm_resume_feedback: atomic rollback on invalid effort + per-member efforts override on resume.
-    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'claude_w', prompt: 'seed session', readonly: true });
-    const fbCountBefore = Number(db.prepare("SELECT COUNT(*) n FROM board_events WHERE swarm_id = ? AND event_type = 'user_feedback'").get(swarmId)?.n ?? 0);
-    const badFb = await call('swarm_resume_feedback', {
-      swarm_id: swarmId,
-      member_ids: ['codex_w', 'claude_w'],
-      summary: 's',
-      user_verbatim: 'u',
-      efforts: { codex_w: 'low', claude_w: 'ultra' },
-    });
-    assert.equal(badFb.isError, true);
-    assert.equal(badFb.body.code, 'INVALID_ARGUMENT');
-    assert.equal(
-      Number(db.prepare("SELECT COUNT(*) n FROM board_events WHERE swarm_id = ? AND event_type = 'user_feedback'").get(swarmId)?.n ?? 0),
-      fbCountBefore,
-      'failed effort validation must roll back user_feedback event',
-    );
+    assert.ok(blindCodex.argv.includes('model_reasoning_effort="xhigh"'));
+    assert.equal(blindClaude.argv[blindClaude.argv.indexOf('--effort') + 1], 'high');
+    assert.equal(blindAgy.argv[blindAgy.argv.indexOf('--model') + 1], 'gemini-4-neon-xhigh');
+    assert.equal(blindAgy.argv.includes('--effort'), false);
 
     const logsBeforeFb = readLogs().length;
     const okFb = await call('swarm_resume_feedback', {
       swarm_id: swarmId,
-      member_ids: ['codex_w', 'claude_w'],
+      member_ids: ['codex_w', 'claude_w', 'agy_w'],
       summary: 'summary',
       user_verbatim: 'verbatim',
-      efforts: { codex_w: 'low', claude_w: 'medium' },
     });
     assert.equal(okFb.isError, false, JSON.stringify(okFb.body));
     const fbLogs = readLogs().slice(logsBeforeFb);
     const fbCodex = fbLogs.find(e => e.bin === 'codex')!;
     const fbClaude = fbLogs.find(e => e.bin === 'claude')!;
+    const fbAgy = fbLogs.find(e => e.bin === 'agy')!;
     assert.ok(fbCodex.argv.includes('resume'));
-    assert.ok(fbCodex.argv.includes('model_reasoning_effort="low"'));
-    assert.equal(fbClaude.argv[fbClaude.argv.indexOf('--effort') + 1], 'medium');
-    assert.equal(getMember(db, swarmId, 'codex_w').effort, 'high');
-    assert.equal(getMember(db, swarmId, 'claude_w').effort, 'high');
+    assert.ok(fbCodex.argv.includes('model_reasoning_effort="xhigh"'));
+    assert.ok(fbClaude.argv.includes('--resume'));
+    assert.equal(fbClaude.argv[fbClaude.argv.indexOf('--effort') + 1], 'high');
+    assert.ok(fbAgy.argv.includes('--conversation'));
+    assert.equal(fbAgy.argv[fbAgy.argv.indexOf('--model') + 1], 'gemini-4-neon-xhigh');
+    assert.equal(fbAgy.argv.includes('--effort'), false);
 
-    // 6. DRIVER_TIMEOUT diagnostics preserve last_activity, effective_effort, timing breakdown, and lower-effort hint.
+    // 6. DRIVER_TIMEOUT diagnostics preserve last_activity, effective_effort, timing breakdown, and non-downgrade timeout hint.
     const timedOut = await call('swarm_dispatch', {
       swarm_id: swarmId,
       member_id: 'codex_w',
       prompt: 'HANG_TIMEOUT',
-      effort: 'xhigh',
       readonly: true,
       timeout_ms: 5_000,
     });
@@ -1097,7 +1115,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1',
     const det = timedOut.body.details;
     assert.equal(det.effective_effort, 'xhigh');
     assert.equal(det.effort_source, 'explicit');
-    assert.equal(det.effort_override, true);
+    assert.equal(det.effort_override, undefined);
     assert.equal(det.timeout_ms, 5_000);
     assert.equal(det.last_activity?.text, 'Running npm test');
     assert.equal(det.last_activity?.kind, 'tool');
@@ -1106,7 +1124,8 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1',
     assert.ok(typeof det.timing?.driver_ms === 'number');
     assert.ok(typeof det.timing?.first_output_ms === 'number');
     assert.equal(det.timing.timeout_ms, 5_000);
-    assert.match(det.hint, /effective_effort="xhigh".*effort/i);
+    assert.match(det.hint, /effective_effort="xhigh".*timeout_ms.*do not downgrade/i);
+    assert.doesNotMatch(det.hint, /"medium"|lower per-dispatch effort/i);
   });
 });
 

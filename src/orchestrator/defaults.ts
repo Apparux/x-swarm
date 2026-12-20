@@ -445,14 +445,27 @@ export function resolveProfileAgent(
       `Agent profile "${profileId}" is not configured for role "${role}" (allowed: ${profile.roles.join(', ')})`,
     );
   }
-  const driver = overrides.driver ?? profile.driver;
-  const switched = Boolean(overrides.driver && overrides.driver !== profile.driver);
-  const model = switched
-    ? (overrides.model?.trim() || null)
-    : (overrides.model === undefined ? profile.model : (overrides.model?.trim() || null));
-  const effort = overrides.effort === undefined ? (switched ? null : profile.effort) : overrides.effort;
-  validateDriverEffort(driver, model, effort);
-  return { driver, model, effort, profile_id: profile.id };
+  if (overrides.driver !== undefined && overrides.driver !== profile.driver) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `Cannot override driver on configured profile_id "${profileId}" (locked to "${profile.driver}")`,
+    );
+  }
+  const overrideModel = overrides.model === undefined ? undefined : (overrides.model?.trim() || null);
+  if (overrideModel !== undefined && overrideModel !== profile.model) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `Cannot override model on configured profile_id "${profileId}" (locked to ${JSON.stringify(profile.model)})`,
+    );
+  }
+  if (overrides.effort !== undefined && overrides.effort !== profile.effort) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `Cannot override effort on configured profile_id "${profileId}" (locked to ${JSON.stringify(profile.effort)})`,
+    );
+  }
+  validateDriverEffort(profile.driver, profile.model, profile.effort);
+  return { driver: profile.driver, model: profile.model, effort: profile.effort, profile_id: profile.id };
 }
 
 export function resolveCoordinatorAgent(

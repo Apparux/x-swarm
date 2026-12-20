@@ -25,7 +25,7 @@
 
 - **全角色跨厂商自由指定与热插拔（`agy` / `claude` / `codex`）**
   - 支持**动态按需编队**（`swarm_init(dynamic=true)` + `add_member` / `remove_member`）与 Worker 跨厂商轮换池，同时也兼容声明式编队配置（项目级 `.x-swarm/roster.yaml`、`roster.yaml` 或内置 `presets/full-roster.yaml`）。
-  - 可在侧边栏或 MCP 中对任意空闲成员在线切换厂商、模型与思考强度（同厂商切换保留 `session_id`；跨厂商切换自动清空旧会话与不兼容的思考强度）；派单时还支持通过 `swarm_dispatch(..., effort=...)` 及 `swarm_blind_round` / `swarm_resume_feedback` 的 `effort` / `efforts` 按次临时覆盖思考强度（不修改成员默认配置；例如首次架构设计/施工用 `high`/`xhigh`，R2/R3 针对性复审与 V2 测试回归用 `medium`/`high`；带内嵌强度后缀的 `agy` 模型会自动拦截冲突覆盖）。
+  - 可在侧边栏或 MCP 中对任意空闲成员在线切换厂商、模型与思考强度（同厂商切换保留 `session_id`；跨厂商切换自动清空旧会话与不兼容的思考强度）。所有成员（`codex` / `claude` / `agy` 及其他 Agent）一经配置即**严格锁定思考强度**：按 `profile_id` 选派禁止附带冲突覆盖，派单工具（`swarm_dispatch` / `swarm_blind_round` / `swarm_resume_feedback`）亦禁止按次覆写或暗中降档 `effort`。
   - 主控（Coordinator）同样支持按任意厂商真实运行：既可通过独立启动器（源码仓 `npm run coordinate` 或插件目录 `node <plugin_dir>/src/orchestrator/coordinator.ts`）以 `claude` / `codex` / `agy` 领队，也可在侧边栏 `Members` 页一键触发“由当前主控执行”。
 - **本机 CLI 配置自动探测 & 按模型精确匹配思考强度**
   - 不再硬编码过时模型或三家混用同一套强度列表，直接读取本机真实环境：
@@ -106,7 +106,7 @@
 
 | 阶段 | 目标 | 强制门禁与保障 |
 |---|---|---|
-| **1. `DESIGN_BLIND`** | 跨厂商并行盲思独立起稿 | 草案在 SQLite 中保持 `blind_locked = 1`，全员交齐前同伴不可见；支持按次 `effort`/`efforts` 覆盖与多成员 `swarm_wait(member_ids=[...])`；齐稿后原子 `blind_reveal` 开牌。 |
+| **1. `DESIGN_BLIND`** | 跨厂商并行盲思独立起稿 | 草案在 SQLite 中保持 `blind_locked = 1`，全员交齐前同伴不可见；严格锁定各成员配置的思考强度并支持多成员 `swarm_wait(member_ids=[...])`；齐稿后原子 `blind_reveal` 开牌。 |
 | **2. `PRE_AUDIT`** | 写代码前进行对抗式方案预审 | V1 只读红队按严重度举证；主控逐条 `cast_verdict`（同轮合批计 1 轮，非阻塞 `Suggestion`/`Minor` 判 `DEFER` 不计熔断），未获主控 `PRE_AUDIT APPROVE` 前禁止派发写任务。 |
 | **3. `EXECUTION`** | 独立 Git Worktree 并行编码 | 每名写成员独占 `.x-swarm/wt/<swarm_id>/<member_id>`（自动适配 Codex 能力探测降级与 Claude Code OS 沙箱，支持最小化 Worktree Git 提交与本地回环测试）；并发派单配合 `swarm_wait(member_ids=[...], mode="any")`；用户补充意见经 `swarm_resume_feedback` 逐字透传。 |
 | **4. `FINAL_AUDIT`** | 真实 Diff 静态红队（V1）+ 测试回归（V2） | V1 证伪生产缺陷/契约/安全问题，V2 传 `target_member_id` 在目标 Worktree 跑真实回归并校零污染（零生产缺陷的纯测试加固建议标 `Suggestion`/`Minor` 判 `DEFER`，不阻塞放行）；同 Diff 的 V1+V2 归同轮裁决，须在有效预审后签发主控 `FINAL_AUDIT APPROVE`。 |

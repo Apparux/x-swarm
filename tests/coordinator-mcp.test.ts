@@ -330,9 +330,13 @@ test('swarm_init defaults to dynamic coordinator-only and routes members flexibl
     assert.equal(v2.driver, 'claude');
     assert.equal(v2.mode, 'verify');
 
-    // Role guard & disabled guard on profile_id
+    // Role guard, disabled guard & strict profile_id lock
     await call('add_member', { swarm_id: init.swarm_id, member_id: 'bad_v', role: 'verifier', profile_id: 'gemini-fe' }, 'INVALID_ARGUMENT');
     await call('add_member', { swarm_id: init.swarm_id, member_id: 'bad_w', role: 'worker', profile_id: 'disabled-agent' }, 'INVALID_ARGUMENT');
+    await call('add_member', { swarm_id: init.swarm_id, member_id: 'bad_eff', role: 'verifier', profile_id: 'gpt-be', effort: 'medium' }, 'INVALID_ARGUMENT');
+    await call('add_member', { swarm_id: init.swarm_id, member_id: 'bad_eff_null', role: 'verifier', profile_id: 'gpt-be', effort: null }, 'INVALID_ARGUMENT');
+    await call('add_member', { swarm_id: init.swarm_id, member_id: 'bad_model', role: 'worker', profile_id: 'gemini-fe', model: 'gemini-4-neon-low' }, 'INVALID_ARGUMENT');
+    await call('switch_member', { swarm_id: init.swarm_id, member_id: 'be_api', profile_id: 'gpt-be', effort: 'low' }, 'INVALID_ARGUMENT');
 
     // switch_member supports switching via profile_id
     const switched = await call('switch_member', { swarm_id: init.swarm_id, member_id: 'be_api', profile_id: 'opus-lead' });

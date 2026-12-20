@@ -228,6 +228,36 @@ test('driver-specific effort validation rejects unsupported cross-vendor combina
   assert.throws(() => resolveMemberAgent(poolDefaults, { role: 'worker', profile_id: 'paused-agent' }), /disabled/);
   assert.throws(() => resolveMemberAgent(poolDefaults, { role: 'worker', profile_id: 'missing' }), /Unknown agent profile_id/);
 
+  // profile_id strictly locks driver, model, and effort; conflicting overrides reject while matching values pass
+  assert.throws(
+    () => resolveMemberAgent(poolDefaults, { role: 'verifier', profile_id: 'gpt-be', effort: 'medium' }),
+    { code: 'INVALID_ARGUMENT', message: /Cannot override effort on configured profile_id "gpt-be"/ },
+  );
+  assert.throws(
+    () => resolveMemberAgent(poolDefaults, { role: 'verifier', profile_id: 'gpt-be', effort: null }),
+    { code: 'INVALID_ARGUMENT', message: /Cannot override effort/ },
+  );
+  assert.throws(
+    () => resolveMemberAgent(poolDefaults, { role: 'worker', profile_id: 'gemini-fe', model: 'gemini-4-neon-low' }),
+    { code: 'INVALID_ARGUMENT', message: /Cannot override model on configured profile_id "gemini-fe"/ },
+  );
+  assert.throws(
+    () => resolveMemberAgent(poolDefaults, { role: 'worker', profile_id: 'gemini-fe', driver: 'codex' }),
+    { code: 'INVALID_ARGUMENT', message: /Cannot override driver on configured profile_id "gemini-fe"/ },
+  );
+  assert.throws(
+    () => resolveCoordinatorAgent(poolDefaults, { profile_id: 'opus-lead', effort: 'low' }),
+    { code: 'INVALID_ARGUMENT', message: /Cannot override effort on configured profile_id "opus-lead"/ },
+  );
+  assert.deepEqual(
+    resolveMemberAgent(poolDefaults, { role: 'verifier', profile_id: 'gpt-be', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' }),
+    { driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' },
+  );
+  assert.deepEqual(
+    resolveCoordinatorAgent(poolDefaults, { profile_id: 'opus-lead', driver: 'claude', model: 'opus', effort: 'high' }),
+    { driver: 'claude', model: 'opus', effort: 'high' },
+  );
+
   // Reject duplicate IDs or all-disabled pool
   assert.throws(() => roleDefaultsSchema.parse({
     agent_pool: [

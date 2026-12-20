@@ -225,7 +225,6 @@ export type MemberRunMeta = {
   effort?: EffortLevel | null;
   effective_effort?: EffortLevel | null;
   effort_source?: EffortSource | null;
-  effort_override?: boolean;
 };
 
 function isDriverName(value: unknown): value is DriverName {
@@ -260,7 +259,6 @@ export function readMemberRunMeta(repoRoot: string, swarmId: string, memberId: s
     if (isEffortLevel(parsed.effective_effort)) meta.effective_effort = parsed.effective_effort;
     else if (parsed.effective_effort === null) meta.effective_effort = null;
     if (isEffortSource(parsed.effort_source)) meta.effort_source = parsed.effort_source;
-    if (typeof parsed.effort_override === 'boolean') meta.effort_override = parsed.effort_override;
     return meta;
   } catch {
     return null;

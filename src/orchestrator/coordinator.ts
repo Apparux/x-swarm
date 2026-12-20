@@ -23,7 +23,7 @@ function formatCandidatePoolPrompt() {
   });
   return [
     '\n--- 可选 Agent 候选池（按需灵活选派，绝非固定人数） ---',
-    '以下是用户配置的可用候选 Agent；实际派发几名 Worker（1~N）与几名 Verifier（1~M）完全由你根据任务复杂度决定，按子任务领域特长通过 add_member(..., profile_id="...") 择优选配（同一 profile 可实例化多名成员，用不到的可一名都不派）：',
+    '以下是用户配置的可用候选 Agent；实际派发几名 Worker（1~N）与几名 Verifier（1~M）完全由你根据任务复杂度决定，按子任务领域特长通过 add_member(..., profile_id="...") 择优选配（同一 profile 可实例化多名成员，用不到的可一名都不派；profile_id 会严格锁定用户配置的模型与思考强度，严禁擅自降档或覆写思考强度）：',
     ...lines,
   ].join('\n');
 }
