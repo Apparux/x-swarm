@@ -12,17 +12,23 @@ description: >-
 
 Coordinator 只负责只读调研、拆解需求、维护消息板、派单与换人、用 `get_worktree_diff` 审阅、裁决、合入已验收的分支、收尾回归和汇报。业务编码、修 Bug、解决业务代码冲突，全部回派给拥有对应独立 Worktree 的 Worker。即使只改一行也不代修。
 
+## V1 / V2 验证边界与严重度分级
+
+- **V1（`readonly` 静态红队）**：聚焦生产代码/设计方案缺陷、契约/API 违约、安全/并发/数据损坏与边界崩溃证伪，给精确文件、行号与复现路径；禁改文件、禁执行命令。
+- **V2（`verify` 回归验证）**：在目标 Worktree 执行真实测试/构建/类型检查，确认零工作区污染（`workspace_modified: false`）并评估测试覆盖/变异缺口。**硬性红线**：生产代码零确认缺陷且测试通过时，纯测试加固、fixture 润色或额外覆盖建议必须标为 `Suggestion`/`Minor`，**不得阻塞 `APPROVE`**。
+- Verifier 只负责举证并标注严重度（`Critical`/`Blocking` vs `Suggestion`/`Minor`），不代主控签发 `cast_verdict`。
+
 ## 对每条发现独立裁决
 
-先还原当前契约、实际输入和调用路径，用代码、Diff、复现或测试判定实际后果。既不照单全收，也不静默忽略。只读 Verifier 负责举证，主控逐条调用 `cast_verdict`，传入阶段 `stage`、同轮一致的 `round`、`target_member_id`、非空 `finding_ref`（可直接引用 `swarm_dispatch` / `swarm_wait` 自动入板返回的 `event_id`，如 `event#12:FIN-1`，或报告编号与条目号）及非空 `reason`（证据、影响与决定）。
+先还原当前契约、实际输入和调用路径，用代码、Diff、复现或测试判定实际后果。既不照单全收，也不静默忽略。主控逐条调用 `cast_verdict`，传入阶段 `stage`、同轮一致的 `round`、`target_member_id`、非空 `finding_ref`（可直接引用 `swarm_dispatch` / `swarm_wait` 自动入板返回的 `event_id`，如 `event#12:FIN-1`，或报告编号与条目号）及非空 `reason`（证据、影响与决定）。同一审查轮次（含同一份 Diff 的 V1 + V2 发现）归入同一 `round`，避免拆轮虚耗熔断额度。
 
-- `ACCEPT_FIX`：能证实功能缺陷、违约、数据损坏、安全越权或边界崩溃。写明验收条件，回派 Worker 并复验。仅此类按阶段累计不同轮次，同轮多条只算一次。
+- `ACCEPT_FIX`：仅用于有实证的 `Critical`/`Blocking` 发现（功能缺陷、违约、数据损坏、安全越权、边界崩溃或真实测试失败）。写明验收条件，回派 Worker 并复验。仅此类按阶段累计不同轮次（同轮多条只算一次）；达到该阶段上限即自动 `HALTED`（默认 `3` 轮，可在 `swarm_init` 按需设 `pre_audit_max_rounds` / `final_audit_max_rounds` `1..10`，真实缺陷熔断严禁绕过）。
 - `REJECT_OVERENGINEERING`：用实际需求或已有保证说明为何无需改动。以下默认驳回，只有具体反证才能推翻：
   - 没有多实现需求却添加 Factory、Registry、AbstractBaseClass、DI 容器或通用事件总线；
   - 为本地同步文件或 SQLite 增加指数退避、断路器、常驻守护进程或复杂状态机框架；
   - 重复验证已由上游 Zod、SQLite CHECK 或 TypeScript 保证的不变量；
   - 无实测的性能优化、无关重构或提前引入下一阶段抽象。
-- `DEFER`：属实但不阻塞目标；记录延后理由、跟踪建议和剩余风险，不派返工，不计熔断。
+- `DEFER`：对应属实但不阻塞目标的 `Suggestion`/`Minor`（含生产代码零缺陷时的测试加固/覆盖率建议、非阻塞预审细化、文档/措辞微调）；记录延后理由、跟踪建议和剩余风险，不派返工，不计熔断。
 - `APPROVE`：确认本阶段每条意见已有裁决、所有 `ACCEPT_FIX` 均经复验闭环后，引用审查报告和验证结果签发阶段放行。即使零发现，也要有真实的审查证据。
 
 ## 收尾

@@ -25,7 +25,7 @@ Every role—**Coordinator**, **Workers**, and **Verifiers**—can be freely ass
 
 - **Cross-Vendor Hot-Swappable Roster (`agy` / `claude` / `codex`)**
   - Dynamically spawn named workers and verifiers on demand (`swarm_init(dynamic=true)` + `add_member` / `remove_member`) with a cross-vendor worker rotation pool, or load declarative YAML rosters (`.x-swarm/roster.yaml`, `roster.yaml`, or `presets/full-roster.yaml`).
-  - Switch any idle member's vendor, model, or reasoning effort live via MCP or the Sidecar UI (same-vendor switches keep `session_id`; cross-vendor switches cleanly reset session state and incompatible effort settings).
+  - Switch any idle member's vendor, model, or reasoning effort live via MCP or the Sidecar UI (same-vendor switches keep `session_id`; cross-vendor switches cleanly reset session state and incompatible effort settings). You can also apply transient per-dispatch `effort` overrides via `swarm_dispatch(..., effort=...)` or `effort` / per-member `efforts` on `swarm_blind_round` and `swarm_resume_feedback` without mutating member defaults (e.g., `high`/`xhigh` for initial design & coding, `medium`/`high` for targeted re-audits & V2 test regression; `agy` models with embedded effort suffixes reject conflicting `--effort`).
   - Run any vendor (`agy`, `claude`, or `codex`) as the **Coordinator** via the standalone CLI runner (`npm run coordinate` from the source repo, or `node <plugin_dir>/src/orchestrator/coordinator.ts` after `agy plugin install`) or directly from the Sidecar `Members` pane.
 - **Local CLI Auto-Discovery & Per-Model Reasoning Effort Matching**
   - Automatically probes local configurations without hardcoding stale models or exposing credentials:
@@ -33,18 +33,19 @@ Every role—**Coordinator**, **Workers**, and **Verifiers**—can be freely ass
     - **`claude`**: whitelist-only extraction from `~/.claude/settings.json` (`model`, alias mappings `ANTHROPIC_DEFAULT_*_MODEL`, and per-model `effortLevel`), strictly scoped to Claude's supported efforts (`low`–`max`, never `none`). Never reads or exposes tokens or base URLs.
     - **`codex`**: reads `$CODEX_HOME/config.toml` + `$CODEX_HOME/models_cache.json`, matching exact per-model `supported_reasoning_levels` (including `ultra` and `persistent` where supported).
   - Built-in defaults leave model and effort unset (`null`) so every driver seamlessly inherits your local CLI configuration unless explicitly overridden.
-- **Blind Design & Adversarial Audit Gatekeeping**
+- **Blind Design, Dual-Mode Verifiers & Configurable Circuit Breaker**
   - **SQL-enforced blind isolation** (`DESIGN_BLIND`): workers submit drafts via `blind_submit` (`blind_locked = 1`), invisible to peers until all expected members submit and the coordinator triggers an atomic `blind_reveal`.
-  - **Dual-mode Verifiers**:
-    - **`readonly` (V1)**: static first-principles & diff falsification—no file writes, no shell commands.
-    - **`verify` (V2)**: test/regression execution targeting a specific worker's worktree (`target_member_id`)—blocks business file edits across all three CLIs and snapshots `HEAD` + `git status` before/after execution to detect workspace pollution.
-  - **Four-state Verdicts & 3-Round Circuit Breaker**: `ACCEPT_FIX`, `REJECT_OVERENGINEERING`, `DEFER`, and `APPROVE`. Reaching 3 distinct `ACCEPT_FIX` rounds in the same stage automatically sets the swarm to `HALTED` and blocks all further dispatches.
+  - **Dual-mode Verifiers with clear boundaries**:
+    - **`readonly` (V1 static red-team)**: targets production code/plan defects, contract/API violations, security/concurrency/data-loss bugs with concrete file/line/repro evidence—no file writes, no shell commands.
+    - **`verify` (V2 regression verifier)**: targets a specific worker's worktree (`target_member_id`) to run real test/build/typecheck commands, blocks business file edits across all three CLIs, and verifies zero workspace pollution (`workspace_modified: false`) via before/after snapshots. When production code has zero confirmed defects and all tests pass, pure test-hardening or coverage/mutation suggestions must be labeled `Suggestion`/`Minor` and routed to `DEFER` without blocking `APPROVE`.
+  - **Four-State Verdicts, Same-Round Batching & Circuit Breaker**: Coordinator issues `ACCEPT_FIX` (verified `Critical`/`Blocking`), `REJECT_OVERENGINEERING`, `DEFER` (valid `Suggestion`/`Minor`, zero breaker cost), and `APPROVE`. V1 + V2 findings on the same diff share one `round` (counted as 1 round). Reaching a stage's `ACCEPT_FIX` distinct-round limit (default `3`, optionally configurable at `swarm_init` via `pre_audit_max_rounds` / `final_audit_max_rounds` in `1..10`, while never bypassing real-defect halts) automatically sets `HALTED` and blocks further dispatches.
   - **Stop-Hook Enforcement**: `hooks/stop-audit-check.mjs` prevents premature completion when `PRE_AUDIT APPROVE`, `FINAL_AUDIT APPROVE`, clean worktree integration, or `swarm_finish` is missing.
-- **Isolated Parallel Git Worktrees**
-  - Each `write` worker operates in its own `.x-swarm/wt/<swarm_id>/<member_id>` checkout on branch `x-swarm/<swarm_id>/<member_id>`, preventing file collisions during parallel execution.
+- **Isolated Parallel Git Worktrees & Scoped Codex Sandbox**
+  - Each `write` worker operates in its own `.x-swarm/wt/<swarm_id>/<member_id>` checkout on branch `x-swarm/<swarm_id>/<member_id>`, preventing file collisions during parallel execution. Codex `write` mode automatically grants minimal linked-worktree Git metadata write paths (`.git/worktrees/<wt>`, `.git/objects`, and scoped branch ref/reflog only—never the main worktree, `.git/hooks`, `.git/config`, or `refs/heads/main`) so Codex workers can run `git add` and `git commit` directly inside isolated worktrees.
   - `swarm_finish` verifies both audit approvals, clean worktree state, and `git merge` / equivalent `git cherry-pick` integration before removing worktrees and marking `COMPLETED`.
-- **Zero-Token Idle Waiting & `@mention` Session Resumption**
+- **Zero-Token Idle Waiting, Multi-Member `swarm_wait` & `@mention` Session Resumption**
   - Child agent processes exit immediately after each turn (0 idle tokens, no long-running daemon loops).
+  - Long dispatches support `async: true` or segmented `wait_ms <= 120000` ms, with single-call multi-member `swarm_wait(member_ids=[...], mode="any"|"all", timeout_ms<=120000)` (plus backward-compatible single `member_id`) to eliminate host serialization and head-of-line blocking during parallel runs.
   - Resumes exact prior conversations via `agy --conversation`, `claude --resume`, and `codex exec resume`.
   - Public board messages parse `@member_id` mentions (ignoring emails and self-mentions) and can automatically wake and resume mentioned members via the Sidecar composer, `swarm_dispatch(wake_mentions=true)`, or `swarm_wake_mentions`, bounded by hop limits and `PRE_AUDIT` read-only guards.
 - **Live Activity Streaming & Native Sidecar Board**
@@ -106,11 +107,11 @@ Natively embedded in Antigravity's auxiliary side pane (`AUX_PANE`) with live SS
 
 | Stage | Purpose | Gate / Guarantee |
 |---|---|---|
-| **1. `DESIGN_BLIND`** | Parallel independent proposals from cross-vendor workers | Drafts stay `blind_locked = 1` in SQLite until every expected member submits; atomic `blind_reveal` unlocks all drafts at once. |
-| **2. `PRE_AUDIT`** | Adversarial plan review before any business code is written | Coordinator records individual `cast_verdict` decisions (`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`). Write dispatches stay blocked until coordinator issues `PRE_AUDIT APPROVE`. |
-| **3. `EXECUTION`** | Parallel coding in isolated Git worktrees | One worktree per write worker (`.x-swarm/wt/<swarm_id>/<member_id>`). User feedback is relayed verbatim via `swarm_resume_feedback` using saved `session_id`. |
-| **4. `FINAL_AUDIT`** | Real diff inspection (`V1`) + target-worktree test regression (`V2`) | Verifiers inspect `get_worktree_diff` and/or run tests in `verify` mode (`target_member_id`). Requires coordinator `FINAL_AUDIT APPROVE` strictly after `PRE_AUDIT APPROVE`. |
-| **5. `COMPLETED`** | Merge/cherry-pick to target branch, run regression, clean up | `swarm_finish` verifies branch integration and clean checkouts before deleting worktrees/branches. Any stage reaching 3 distinct `ACCEPT_FIX` rounds halts (`HALTED`) for human intervention. |
+| **1. `DESIGN_BLIND`** | Parallel independent proposals from cross-vendor workers | Drafts stay `blind_locked = 1` in SQLite until every expected member submits; supports per-dispatch `effort`/`efforts` and multi-member `swarm_wait(member_ids=[...])`; atomic `blind_reveal` unlocks all drafts at once. |
+| **2. `PRE_AUDIT`** | Adversarial plan review before any business code is written | V1 red-team reports severity-tagged findings; coordinator records individual `cast_verdict` decisions (batched per round, non-blocking `Suggestion`/`Minor` ruled `DEFER` with zero breaker cost). Write dispatches stay blocked until coordinator issues `PRE_AUDIT APPROVE`. |
+| **3. `EXECUTION`** | Parallel coding in isolated Git worktrees | One worktree per write worker (`.x-swarm/wt/<swarm_id>/<member_id>`, with scoped Codex Git commit & loopback test support); collect parallel runs via `swarm_wait(member_ids=[...], mode="any")`. User feedback is relayed verbatim via `swarm_resume_feedback`. |
+| **4. `FINAL_AUDIT`** | Static red-team (`V1`) + worktree test regression (`V2`) | V1 falsifies production/contract/security defects; V2 runs real tests in `verify` mode (`target_member_id`) with zero-pollution verification (zero-prod-defect test-hardening suggestions are `Suggestion`/`Minor` -> `DEFER`, non-blocking). V1 + V2 on the same diff share one `round`; requires coordinator `FINAL_AUDIT APPROVE` strictly after `PRE_AUDIT APPROVE`. |
+| **5. `COMPLETED`** | Merge/cherry-pick to target branch, run regression, clean up | `swarm_finish` verifies branch integration and clean checkouts before deleting worktrees/branches. Any stage reaching its distinct `ACCEPT_FIX` round limit (default `3`, configurable via `pre_audit_max_rounds`/`final_audit_max_rounds`) halts (`HALTED`) for human intervention. |
 
 ---
 
@@ -348,7 +349,7 @@ x-swarm/
 │   ├── orchestrator/            # Runner, worktree isolation, role defaults, preset loader, coordinator CLI
 │   ├── sidecar/                 # HTTP/SSE server, read-only snapshots, diff API & zero-build web UI
 │   └── vendor/                  # Minimal bundled pure ESM runtime (zod / yaml) for zero-install usage
-├── tests/                       # Node native test suite (79 unit & integration tests)
+├── tests/                       # Node native automated test suite (unit & integration tests)
 └── docs/                        # Milestone specs & implementation notes (M1–M3)
 ```
 
@@ -360,7 +361,7 @@ x-swarm/
 # Type-check with TypeScript
 npm run typecheck
 
-# Run full offline unit & integration test suite (79 tests, real Git + SQLite WAL + MCP + zero-dep install + HTTP/SSE)
+# Run full offline automated test suite (real Git, SQLite WAL, MCP, sandbox permissions, zero-dep install & HTTP/SSE)
 npm test
 
 # Validate Antigravity plugin manifest strictly
@@ -376,3 +377,7 @@ npm run smoke
 - **No Credential Leakage**: local catalog discovery only reads whitelisted model/effort fields and never extracts or exposes API keys, auth tokens, or custom base URLs.
 - **Safe Filesystem Access**: symlink-resistant file reads (`O_NOFOLLOW`, `nlink === 1`), strict worktree path containment inside `.x-swarm/wt/`, and read-only `immutable=1` SQLite inspection when no live WAL exists.
 - **Non-destructive Cleanup**: `swarm_finish` refuses to remove dirty or unmerged worktrees; worktree deletion only proceeds after verifying merge or patch-equivalent cherry-pick integration.
+- **Scoped Codex Sandbox & Compatibility Fallback**:
+  - `write` mode uses Codex v2 permissions + `--enable network_proxy` to grant only the worker's worktree plus minimal linked-worktree Git metadata write paths (`.git/worktrees/<wt>`, `.git/objects`, and scoped branch ref/reflog—keeping the main worktree, `.git/hooks`, `.git/config`, and `refs/heads/main` blocked) alongside loopback-only binding (`127.0.0.1` / `localhost`, `mode="limited"`, `allow_local_binding=true`) while blocking outbound internet.
+  - `verify` mode stays OS read-only with loopback-only binding, outbound internet blocked, and post-run zero-pollution snapshot checks; `readonly` mode enforces strict OS read-only with network disabled.
+  - **Legacy Codex CLI fallback**: `network_proxy` is an experimental Codex CLI feature (`codex-cli >= 0.179`). Users on older Codex CLIs can set `XSWARM_CODEX_SANDBOX_COMPAT=legacy` (preserves linked-worktree Git writes in `write` mode via `sandbox_workspace_write.writable_roots`, while disabling loopback binding in Codex `verify`—route loopback-dependent V2 `verify` tasks to `claude` or `agy` profiles instead).

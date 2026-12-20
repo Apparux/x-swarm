@@ -25,7 +25,7 @@
 
 - **全角色跨厂商自由指定与热插拔（`agy` / `claude` / `codex`）**
   - 支持**动态按需编队**（`swarm_init(dynamic=true)` + `add_member` / `remove_member`）与 Worker 跨厂商轮换池，同时也兼容声明式编队配置（项目级 `.x-swarm/roster.yaml`、`roster.yaml` 或内置 `presets/full-roster.yaml`）。
-  - 可在侧边栏或 MCP 中对任意空闲成员在线切换厂商、模型与思考强度（同厂商切换保留 `session_id`；跨厂商切换自动清空旧会话与不兼容的思考强度）。
+  - 可在侧边栏或 MCP 中对任意空闲成员在线切换厂商、模型与思考强度（同厂商切换保留 `session_id`；跨厂商切换自动清空旧会话与不兼容的思考强度）；派单时还支持通过 `swarm_dispatch(..., effort=...)` 及 `swarm_blind_round` / `swarm_resume_feedback` 的 `effort` / `efforts` 按次临时覆盖思考强度（不修改成员默认配置；例如首次架构设计/施工用 `high`/`xhigh`，R2/R3 针对性复审与 V2 测试回归用 `medium`/`high`；带内嵌强度后缀的 `agy` 模型会自动拦截冲突覆盖）。
   - 主控（Coordinator）同样支持按任意厂商真实运行：既可通过独立启动器（源码仓 `npm run coordinate` 或插件目录 `node <plugin_dir>/src/orchestrator/coordinator.ts`）以 `claude` / `codex` / `agy` 领队，也可在侧边栏 `Members` 页一键触发“由当前主控执行”。
 - **本机 CLI 配置自动探测 & 按模型精确匹配思考强度**
   - 不再硬编码过时模型或三家混用同一套强度列表，直接读取本机真实环境：
@@ -33,18 +33,19 @@
     - **`claude`**：仅按白名单提取 `~/.claude/settings.json` 中的默认模型、`ANTHROPIC_DEFAULT_*_MODEL` 别名映射与每模型 `effortLevel`（绝不读取或外泄 Token 与 Base URL），思考强度严格限定为 `low`–`max`（过滤不支持的 `none`）。
     - **`codex`**：读取 `$CODEX_HOME/config.toml` 与 `$CODEX_HOME/models_cache.json`，精确到**每个模型**真实的 `supported_reasoning_levels`（如支持 `ultra`、`persistent`）。
   - 内置默认策略将模型与强度均留空（`null`），默认直接跟随你本机各 CLI 的最新配置。
-- **盲思设计、双模对抗验证器与 3 轮熔断门禁**
+- **盲思设计、双模对抗验证器与可配置熔断门禁**
   - **SQL 层盲思隔离（`DESIGN_BLIND`）**：Worker 通过 `blind_submit` 提交草案（`blind_locked = 1`），交齐前同伴不可见；全员交齐后由主控调用 `blind_reveal` 原子开牌。
-  - **双模对抗式验证器（Verifier）**：
-    - **`readonly`（V1 静态证伪）**：第一性原理与 Diff 架构审阅，禁写文件、禁执行命令。
-    - **`verify`（V2 测试回归验证）**：可传 `target_member_id` 直接瞄准指定 Worker 的 Worktree 执行单测/集成回归，同时在三家 CLI 层面禁止编辑业务代码，并在执行前后快照 `HEAD` 与 `git status` 自动检测工作区是否被意外污染。
-  - **四态裁决 & 3 轮自动熔断**：主控逐条签发 `ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER` / `APPROVE`；同一阶段累计 3 个不同轮次的 `ACCEPT_FIX` 自动置 `HALTED` 并阻止一切后续派单。
+  - **双模对抗式验证器（Verifier）与明确边界**：
+    - **`readonly`（V1 静态红队）**：聚焦生产代码/方案缺陷、契约违约、安全/并发与边界崩溃证伪（提供文件、行号与复现证据），禁写文件、禁执行命令。
+    - **`verify`（V2 测试回归验证）**：传 `target_member_id` 直接瞄准指定 Worker 的 Worktree 执行真实测试/构建/类型检查，在三家 CLI 层面禁止编辑业务代码，并前后快照 `HEAD` 与 `git status` 自动核验工作区零污染（`workspace_modified: false`）；当生产代码零确认缺陷且测试通过时，纯测试加固/覆盖率建议必须标注 `Suggestion`/`Minor` 并判 `DEFER`，不阻塞 `APPROVE`。
+  - **四态裁决、同轮合批与自动熔断**：主控按严重度逐条签发 `ACCEPT_FIX`（实证 `Critical`/`Blocking`）、`REJECT_OVERENGINEERING`、`DEFER`（有效 `Suggestion`/`Minor`，不计熔断）与 `APPROVE`；同一份 Diff 的 V1+V2 发现归入同一 `round` 只计 1 轮。同一阶段累计 `ACCEPT_FIX` 达到上限（默认 `3` 个不同轮次，可在 `swarm_init` 按需配置 `pre_audit_max_rounds` / `final_audit_max_rounds` `1..10`，严禁绕过真实缺陷熔断）自动置 `HALTED` 并阻止后续派单。
   - **Stop Hook 强门禁**：[hooks/stop-audit-check.mjs](hooks/stop-audit-check.mjs) 拦截缺少 `PRE_AUDIT APPROVE`、`FINAL_AUDIT APPROVE`、未清理 Worktree 或未调用 `swarm_finish` 的提前收尾。
-- **独立 Git Worktree 并行隔离与安全合入**
-  - 每个 `write` 施工者独占 `.x-swarm/wt/<swarm_id>/<member_id>` 目录与 `x-swarm/<swarm_id>/<member_id>` 分支，并行编码零冲突。
+- **独立 Git Worktree 并行隔离、Codex 精细沙箱与安全合入**
+  - 每个 `write` 施工者独占 `.x-swarm/wt/<swarm_id>/<member_id>` 目录与 `x-swarm/<swarm_id>/<member_id>` 分支，并行编码零冲突。Codex `write` 模式自动放行最小化的关联 Worktree Git 元数据路径（`.git/worktrees/<wt>`、`.git/objects` 与当前分支 ref/reflog，不放行主工作区、`.git/hooks`、`.git/config` 或 `refs/heads/main`），可直接完成 `git add` / `git commit`。
   - `swarm_finish` 强校验两阶段主控批准、工作区干净，以及分支已 `git merge` 或补丁等价 `git cherry-pick` 到目标分支，确认无误后才清理 Worktree 并标记 `COMPLETED`。
-- **零 Token 空闲等待 & `@mention` 精准续聊**
+- **零 Token 空闲等待、多成员 `swarm_wait` 与 `@mention` 精准续聊**
   - 子代理单轮完成即退出进程（0 空闲 Token、无常驻轮询守护进程），通过 `session_id`（`agy --conversation` / `claude --resume` / `codex exec resume`）精准续接原上下文。
+  - 长派单支持 `async: true` 或分段 `wait_ms <= 120000` ms，并通过单次多成员 `swarm_wait(member_ids=[...], mode="any"|"all", timeout_ms<=120000)`（同时兼容单成员 `member_id`）回收并发结果，消除宿主串行等待与队头阻塞。
   - 公开消息板自动解析正文 `@member_id`（忽略邮箱和发送者自己），支持侧边栏发帖勾选自动唤醒、`swarm_dispatch(wake_mentions=true)` 接力唤醒或 `swarm_wake_mentions` 手动唤醒，并受最大跳数上限与预审只读门禁保护。
 - **实时流式活动追踪 & 原生同款 Sidecar 看板**
   - `src/drivers/activity.ts` 实时解析三家 CLI 的工具调用（读/写文件、执行命令、搜索）与思考摘要，看板实时呈现成员工作态。
@@ -105,11 +106,11 @@
 
 | 阶段 | 目标 | 强制门禁与保障 |
 |---|---|---|
-| **1. `DESIGN_BLIND`** | 跨厂商并行盲思独立起稿 | 草案在 SQLite 中保持 `blind_locked = 1`，全员交齐前同伴不可见；齐稿后原子 `blind_reveal` 开牌。 |
-| **2. `PRE_AUDIT`** | 写代码前进行对抗式方案预审 | 主控按第一性原理逐条 `cast_verdict`（`ACCEPT_FIX` / `REJECT_OVERENGINEERING` / `DEFER`），未获主控 `PRE_AUDIT APPROVE` 前禁止派发写任务。 |
-| **3. `EXECUTION`** | 独立 Git Worktree 并行编码 | 每名写成员独占 `.x-swarm/wt/<swarm_id>/<member_id>`；用户补充意见通过 `swarm_resume_feedback` 逐字透传并沿用原 `session_id` 续聊。 |
-| **4. `FINAL_AUDIT`** | 真实 Diff 审阅（V1）+ 测试回归（V2） | 验证器审阅 `get_worktree_diff`，并在 `verify` 模式下传 `target_member_id` 直接在目标 Worktree 跑测试；须在有效预审批准之后签发主控 `FINAL_AUDIT APPROVE`。 |
-| **5. `COMPLETED`** | 合入目标分支、跑回归并清理 | `swarm_finish` 校验两阶段批准、分支已合并且工作区干净后再清理 Worktree；任一阶段 `ACCEPT_FIX` 满 3 轮自动 `HALTED` 交还人工决策。 |
+| **1. `DESIGN_BLIND`** | 跨厂商并行盲思独立起稿 | 草案在 SQLite 中保持 `blind_locked = 1`，全员交齐前同伴不可见；支持按次 `effort`/`efforts` 覆盖与多成员 `swarm_wait(member_ids=[...])`；齐稿后原子 `blind_reveal` 开牌。 |
+| **2. `PRE_AUDIT`** | 写代码前进行对抗式方案预审 | V1 只读红队按严重度举证；主控逐条 `cast_verdict`（同轮合批计 1 轮，非阻塞 `Suggestion`/`Minor` 判 `DEFER` 不计熔断），未获主控 `PRE_AUDIT APPROVE` 前禁止派发写任务。 |
+| **3. `EXECUTION`** | 独立 Git Worktree 并行编码 | 每名写成员独占 `.x-swarm/wt/<swarm_id>/<member_id>`（Codex 默认具备最小化 Worktree Git 提交与本地回环测试权限）；并发派单配合 `swarm_wait(member_ids=[...], mode="any")`；用户补充意见经 `swarm_resume_feedback` 逐字透传。 |
+| **4. `FINAL_AUDIT`** | 真实 Diff 静态红队（V1）+ 测试回归（V2） | V1 证伪生产缺陷/契约/安全问题，V2 传 `target_member_id` 在目标 Worktree 跑真实回归并校零污染（零生产缺陷的纯测试加固建议标 `Suggestion`/`Minor` 判 `DEFER`，不阻塞放行）；同 Diff 的 V1+V2 归同轮裁决，须在有效预审后签发主控 `FINAL_AUDIT APPROVE`。 |
+| **5. `COMPLETED`** | 合入目标分支、跑回归并清理 | `swarm_finish` 校验两阶段批准、分支已合并且工作区干净后再清理 Worktree；任一阶段 `ACCEPT_FIX` 达到上限（默认 `3` 轮，可在 `swarm_init` 配置 `pre_audit_max_rounds`/`final_audit_max_rounds`）即自动 `HALTED` 交还人工决策。 |
 
 ---
 
@@ -347,7 +348,7 @@ x-swarm/
 │   ├── orchestrator/            # 派单编排器、Worktree 隔离、默认策略、预设加载与主控 CLI
 │   ├── sidecar/                 # HTTP/SSE 服务、只读快照、Diff 接口与零构建前端看板
 │   └── vendor/                  # 内置精简纯 ESM 运行时（zod / yaml），支持零 npm install 开箱即用
-├── tests/                       # Node 原生测试套件（79 条单元与集成测试）
+├── tests/                       # Node 原生自动化测试套件（单元测试与集成测试）
 └── docs/                        # 里程碑规格与实施记录（M1–M3）
 ```
 
@@ -359,7 +360,7 @@ x-swarm/
 # TypeScript 静态类型检查
 npm run typecheck
 
-# 运行全量离线测试套件（79 条，覆盖真实 Git、SQLite WAL、MCP、零依赖安装与 HTTP/SSE）
+# 运行全量离线自动化测试套件（覆盖真实 Git、SQLite WAL、MCP、沙箱权限、零依赖安装与 HTTP/SSE）
 npm test
 
 # 严格校验 Antigravity 插件结构
@@ -375,3 +376,7 @@ npm run smoke
 - **凭据零泄露**：本机配置探测仅按白名单读取模型与思考强度相关键，绝不读取或暴露 API Key、Auth Token 或自定义代理地址。
 - **文件系统与 SQLite 安全**：防软链安全读取（`O_NOFOLLOW`、`nlink === 1`），Worktree 路径严格约束在 `.x-swarm/wt/` 内部，无活跃 WAL 时以只读 `immutable=1` 读取避免污染磁盘。
 - **非破坏性清理**：`swarm_finish` 拒绝清理脏目录或未合入分支，只有在核验 `merge` 或补丁等价 `cherry-pick` 后才会移除 Worktree 与分支。
+- **Codex 最小权限沙箱与兼容降级**：
+  - `write` 模式通过 Codex v2 权限与 `--enable network_proxy` 仅开放当前 Worktree 目录及最小关联 Git 元数据写路径（`.git/worktrees/<wt>`、`.git/objects` 与当前分支 ref/reflog），严格阻断主工作区、`.git/hooks`、`.git/config` 与 `refs/heads/main`；同时仅开放本地回环绑定（`127.0.0.1` / `localhost`，`mode="limited"`、`allow_local_binding=true`）并阻断外网访问。
+  - `verify` 模式保持 OS 只读 + 仅限本地回环绑定 + 阻断外网，并叠加事后工作区零污染快照校验；`readonly` 模式保持严格 OS 只读且禁用网络。
+  - **旧版 Codex CLI 兼容**：`network_proxy` 为 Codex 实验特性（需 `codex-cli >= 0.179`）。若使用旧版 Codex CLI，可设置 `XSWARM_CODEX_SANDBOX_COMPAT=legacy`（通过 `sandbox_workspace_write.writable_roots` 保留 `write` 下的 Worktree Git 提交能力，但 Codex `verify` 不支持本地回环绑定——此时建议将需要监听本地端口的 V2 测试回归派给 `claude` 或 `agy` 候选）。
