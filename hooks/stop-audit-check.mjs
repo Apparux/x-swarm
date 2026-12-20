@@ -133,7 +133,10 @@ function stop({ cwd, workspacePaths, terminationReason, conversationId, continua
       if (m.activityText) meta.push(`当前：${m.activityText}`);
       return meta.length ? `${m.member_id}（${meta.join('，')}）` : m.member_id;
     });
-    if (live.length) {
+    if (live.length > 1) {
+      const ids = JSON.stringify(live.map(m => m.member_id));
+      missing.WORKING_MEMBERS = `成员 ${labels.join('、')} 仍在后台执行中；请调用 swarm_wait(member_ids=${ids}, mode="any") 并发等待其完成或用 swarm_status 查看实时进度，勿直接结束任务（此拦截与审查阶段独立计数，不消耗审查熔断额度）`;
+    } else if (live.length === 1) {
       missing.WORKING_MEMBERS = `成员 ${labels.join('、')} 仍在后台执行中；请调用 swarm_wait(member_id="${live[0].member_id}") 等待其完成或用 swarm_status 查看实时进度，勿直接结束任务（此拦截与审查阶段独立计数，不消耗审查熔断额度）`;
     } else {
       missing.WORKING_MEMBERS = `成员 ${labels.join('、')} 仍标记为 working 但后台进程已退出；请调用 swarm_status / swarm_wait 检查状态并续跑或收尾（此拦截与审查阶段独立计数，不消耗审查熔断额度）`;

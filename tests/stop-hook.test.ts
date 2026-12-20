@@ -210,3 +210,37 @@ test('active working non-coordinator members get dedicated swarm_wait guidance w
     assert.equal(tripped.decision, 'allow');
     assert.match(tripped.stderr, /熔断放行/);
   }));
+
+test('multiple live working members get multi-member swarm_wait(member_ids=...) guidance while mixed dead+live falls back to single member_id', () =>
+  withBoard((db, cwd) => {
+    db.exec(`${active};
+      INSERT INTO members(swarm_id, member_id, role, driver, mode, status)
+      VALUES('s','coordinator','coordinator','agy','verify','waiting'),
+            ('s','w1','worker','codex','write','working'),
+            ('s','w2','worker','claude','write','working')`);
+    for (const id of ['w1', 'w2']) {
+      const rtDir = join(cwd, '.x-swarm/runtime', id);
+      mkdirSync(rtDir, { recursive: true });
+      writeFileSync(join(rtDir, 'run.pid'), JSON.stringify({
+        pid: process.pid,
+        swarm_id: 's',
+        run_id: `run-${id}`,
+        started_at: Date.now() - 12_000,
+      }));
+    }
+
+    const multi = stop({ cwd });
+    assert.equal(multi.decision, 'continue');
+    assert.match(multi.reason, /第 1\/3 次.*w1.*w2.*swarm_wait\(member_ids=\["w1","w2"\], mode="any"\)/);
+
+    // If w2's PID exits while w1 stays live, guidance narrows to single live member_id="w1" and calls out w2.
+    writeFileSync(join(cwd, '.x-swarm/runtime/w2/run.pid'), JSON.stringify({
+      pid: 999999,
+      swarm_id: 's',
+      started_at: Date.now() - 12_000,
+    }));
+    const mixed = stop({ cwd });
+    assert.equal(mixed.decision, 'continue');
+    assert.match(mixed.reason, /w2（进程已退出/);
+    assert.match(mixed.reason, /swarm_wait\(member_id="w1"\)/);
+  }));

@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DriverName, LiveActivity } from './types.ts';
+import { isEffortLevel, type DriverName, type EffortLevel, type LiveActivity } from './types.ts';
 
 const MAX_TEXT = 120;
 const MAX_ACTIVITY_BYTES = 4096;
@@ -212,13 +212,29 @@ export function statActivityRev(repoRoot: string, workingMemberIds: string[]): s
   return parts.length ? parts.join(',') : '0';
 }
 
+export type EffortSource = 'explicit' | 'embedded' | 'config' | 'model_default' | 'unknown';
+
 export type MemberRunMeta = {
   pid: number;
   swarm_id: string;
   run_id: string | null;
   started_at: number | null;
   timeout_ms: number | null;
+  driver?: DriverName | null;
+  model?: string | null;
+  effort?: EffortLevel | null;
+  effective_effort?: EffortLevel | null;
+  effort_source?: EffortSource | null;
+  effort_override?: boolean;
 };
+
+function isDriverName(value: unknown): value is DriverName {
+  return value === 'agy' || value === 'claude' || value === 'codex';
+}
+
+function isEffortSource(value: unknown): value is EffortSource {
+  return value === 'explicit' || value === 'embedded' || value === 'config' || value === 'model_default' || value === 'unknown';
+}
 
 export function readMemberRunMeta(repoRoot: string, swarmId: string, memberId: string): MemberRunMeta | null {
   try {
@@ -229,13 +245,23 @@ export function readMemberRunMeta(repoRoot: string, swarmId: string, memberId: s
     if (parsed?.swarm_id !== swarmId || typeof parsed?.pid !== 'number' || !Number.isInteger(parsed.pid) || parsed.pid <= 0) {
       return null;
     }
-    return {
+    const meta: MemberRunMeta = {
       pid: parsed.pid,
       swarm_id: swarmId,
       run_id: typeof parsed.run_id === 'string' && parsed.run_id.trim() ? parsed.run_id : null,
       started_at: typeof parsed.started_at === 'number' && Number.isFinite(parsed.started_at) ? parsed.started_at : null,
       timeout_ms: typeof parsed.timeout_ms === 'number' && Number.isFinite(parsed.timeout_ms) ? parsed.timeout_ms : null,
     };
+    if (isDriverName(parsed.driver)) meta.driver = parsed.driver;
+    if (typeof parsed.model === 'string' && parsed.model.trim()) meta.model = parsed.model.trim();
+    else if (parsed.model === null) meta.model = null;
+    if (isEffortLevel(parsed.effort)) meta.effort = parsed.effort;
+    else if (parsed.effort === null) meta.effort = null;
+    if (isEffortLevel(parsed.effective_effort)) meta.effective_effort = parsed.effective_effort;
+    else if (parsed.effective_effort === null) meta.effective_effort = null;
+    if (isEffortSource(parsed.effort_source)) meta.effort_source = parsed.effort_source;
+    if (typeof parsed.effort_override === 'boolean') meta.effort_override = parsed.effort_override;
+    return meta;
   } catch {
     return null;
   }

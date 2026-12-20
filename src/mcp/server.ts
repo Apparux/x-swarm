@@ -6,15 +6,25 @@ import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { z } from '../vendor/zod.mjs';
-import { startStdioMcpServer } from './stdio.ts';
-import { addMember, appendEvent, BoardError, getMember, getSwarm, immediate, now, openBoardDb, removeMember, requireActive, type ToolContext } from '../db/board.ts';
-import { readLastRunRecord, readMemberActivity, readMemberRunMeta, writeLastRunRecord } from '../drivers/activity.ts';
+import { startStdioMcpServer, type McpToolAnnotations, type McpToolDefinition } from './stdio.ts';
+import {
+  addMember, appendEvent, BoardError, getMember, getSwarm, getSwarmBreakerLimits, immediate,
+  MAX_BREAKER_LIMIT, MIN_BREAKER_LIMIT, now, openBoardDb, removeMember, requireActive,
+  type Member, type SwarmConfig, type ToolContext,
+} from '../db/board.ts';
+import {
+  readLastRunRecord, readMemberActivity, readMemberRunMeta, writeLastRunRecord,
+  type EffortSource, type MemberRunMeta,
+} from '../drivers/activity.ts';
 import { discoverLocalCatalogSync, resolveEffectiveEffort, type CatalogSnapshot } from '../drivers/catalog.ts';
 import { MCP_DISPATCH_TIMEOUT_MS, MCP_SAFE_WAIT_MS, terminateActiveChildren } from '../drivers/spawn.ts';
-import { DriverError, X_SWARM_TOOLS, type AgentRunResult, type DriverName, type EffortLevel } from '../drivers/types.ts';
+import {
+  DRIVER_CLI_EFFORTS, DriverError, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver, X_SWARM_TOOLS,
+  type AgentRunResult, type DriverName, type DriverTiming, type EffortLevel, type LiveActivity,
+} from '../drivers/types.ts';
 import { getEnabledAgentPool, profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
-import type { DispatchOptions } from '../orchestrator/runner.ts';
+import type { DispatchOptions, DispatchTelemetry } from '../orchestrator/runner.ts';
 import { summarizeWorktreeDirtyState } from '../orchestrator/worktree.ts';
 import { callTool, schemas } from './tools.ts';
 
@@ -33,6 +43,8 @@ const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo
 const text = z.string().trim().min(1);
 const timeoutMs = z.int().min(5_000).max(600_000).optional();
 const waitMsSchema = z.int().min(1_000).max(MCP_SAFE_WAIT_MS).optional();
+const breakerLimitSchema = z.int().min(MIN_BREAKER_LIMIT).max(MAX_BREAKER_LIMIT).optional();
+const memberEffortsSchema = z.record(z.string().regex(memberIdPattern), effortSchema.nullable()).optional();
 const repoOnly = z.object({ repo_root: text.refine(isAbsolute, 'Absolute repository path required') });
 const location = repoOnly.extend({ swarm_id: text.optional() });
 const profileIdSchema = z.string().trim().regex(profileIdPattern);
@@ -65,6 +77,8 @@ const control = {
     dynamic: z.boolean().optional(),
     coordinator_profile_id: profileIdSchema.nullish(),
     members: z.array(dynamicMember).optional(),
+    pre_audit_max_rounds: breakerLimitSchema,
+    final_audit_max_rounds: breakerLimitSchema,
   }),
   swarm_status: z.object({}),
   add_member: dynamicMember,
@@ -72,6 +86,7 @@ const control = {
   swarm_dispatch: z.object({
     member_id: text,
     prompt: text,
+    effort: effortSchema.nullish(),
     readonly: z.boolean().optional(),
     resume: z.boolean().optional(),
     target_member_id: text.optional(),
@@ -85,13 +100,35 @@ const control = {
     keepWorktree: z.literal(true).default(true),
   }),
   swarm_wait: z.object({
-    member_id: text,
+    member_id: text.optional(),
+    member_ids: z.array(text).min(1).max(32).optional(),
     run_id: text.optional(),
+    mode: z.enum(['any', 'all']).optional(),
     timeout_ms: waitMsSchema,
+  }).superRefine((val, ctx) => {
+    const hasSingle = val.member_id !== undefined;
+    const hasMulti = val.member_ids !== undefined;
+    if (hasSingle === hasMulti) {
+      ctx.addIssue({ code: 'custom', path: ['member_id'], message: 'Provide exactly one of member_id or member_ids' });
+      return;
+    }
+    if (hasMulti) {
+      if (val.run_id !== undefined) {
+        ctx.addIssue({ code: 'custom', path: ['run_id'], message: 'run_id is only supported with single member_id' });
+      }
+      if (new Set(val.member_ids!).size !== val.member_ids!.length) {
+        ctx.addIssue({ code: 'custom', path: ['member_ids'], message: 'Duplicate member_ids' });
+      }
+    }
+    if (hasSingle && val.mode !== undefined) {
+      ctx.addIssue({ code: 'custom', path: ['mode'], message: 'mode is only supported with member_ids' });
+    }
   }),
   swarm_blind_round: z.object({
     blind_group: text,
     prompts: z.record(z.string().regex(memberIdPattern), text),
+    effort: effortSchema.nullish(),
+    efforts: memberEffortsSchema,
     timeout_ms: timeoutMs,
     wait_ms: waitMsSchema,
   }),
@@ -99,6 +136,8 @@ const control = {
     member_ids: z.array(text).min(1),
     summary: text,
     user_verbatim: z.string().min(1),
+    effort: effortSchema.nullish(),
+    efforts: memberEffortsSchema,
     timeout_ms: timeoutMs,
     wait_ms: waitMsSchema,
   }),
@@ -118,29 +157,41 @@ const descriptions = {
   cast_verdict: 'Verifier or coordinator: record a review verdict with a reason.',
   get_worktree_diff: 'Inspect one member’s diff and untracked paths relative to the swarm base.',
   switch_member: 'Coordinator: change an idle member’s agent profile (profile_id) or driver/model/effort settings.',
-  swarm_init: 'Create a swarm dynamically by default (coordinator-only, returning configured candidate agent_pool for flexible on-demand dispatch) or from an explicit preset_path / repo roster.yaml.',
-  swarm_status: 'Inspect swarm, active members (including live activity, elapsed_ms, and run_id while working), and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
+  swarm_init: 'Create a swarm dynamically by default (coordinator-only, returning configured candidate agent_pool for flexible on-demand dispatch) or from an explicit preset_path / repo roster.yaml. Supports optional per-stage breaker limits pre_audit_max_rounds and final_audit_max_rounds (1–10, default 3).',
+  swarm_status: 'Inspect swarm, active members (including live activity, elapsed_ms, effective_effort, and run_id while working), breaker_limits, and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
   add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode). Choose profile_id from agent_pool to match subtask specialty, or specify driver/model/effort directly.',
   remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
-  swarm_dispatch: 'Dispatch one member. Supports target_member_id for verifiers, wake_mentions, async:true or bounded wait_ms (1000–120000, default 120000) so long runs (timeout_ms 5000–600000, default 150000) return status="working"+run_id before MCP 180s timeout (continue via swarm_wait). Defaults record_on_board=true (with optional stage/round) to auto-post the reply and return event_id for cast_verdict.finding_ref. Prefer resume=true only for same-stage, same-directory follow-ups; use a fresh session when switching stages (e.g. PRE_AUDIT -> FINAL_AUDIT) or changing target_member_id.',
-  swarm_wait: 'Coordinator: wait up to timeout_ms (1000–120000, default 120000) for an active or recently finished member dispatch. Returns the final result (including event_id) when done, or {status:"working", elapsed_ms, activity} if still running.',
-  swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID. Reveal separately (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000, continue via swarm_wait if still working).',
-  swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000, continue via swarm_wait if still working).',
-  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000).',
+  swarm_dispatch: 'Dispatch one member. Supports transient per-dispatch effort override (does not mutate member defaults), target_member_id for verifiers, wake_mentions, async:true or bounded wait_ms (1000–120000, default 120000) so long runs (timeout_ms 5000–600000, default 150000) return status="working"+run_id before MCP 180s timeout (continue via swarm_wait). Defaults record_on_board=true (with optional stage/round) to auto-post the reply and return event_id for cast_verdict.finding_ref. Prefer resume=true only for same-stage, same-directory follow-ups; use a fresh session when switching stages (e.g. PRE_AUDIT -> FINAL_AUDIT) or changing target_member_id.',
+  swarm_wait: 'Coordinator: wait up to timeout_ms (1000–120000, default 120000) for one member (member_id, optional run_id) OR multiple members in a single call (member_ids with mode="any"|"all", default "any" to wake immediately on first settled member without serial blocking). Returns final result(s) + live snapshots of still-running members.',
+  swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID with optional transient effort or per-member efforts map. Reveal separately (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working).',
+  swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback with optional transient effort or per-member efforts map (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working).',
+  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically (timeout_ms 5000–600000, default 150000; single-call wait_ms <= 120000; continue via swarm_wait(member_ids=[...]) if multiple members remain working).',
   swarm_finish: 'After both approvals, verify integration, remove clean worktrees and mark COMPLETED.',
 };
+const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const READ_ONLY_TOOLS = new Set(['swarm_wait', 'swarm_status', 'board_read', 'get_worktree_diff']);
 const all = { ...schemas, ...control,
   switch_member: member ? schemas.switch_member : coordinatorSwitchMember,
   cast_verdict: member ? schemas.cast_verdict : schemas.cast_verdict.extend({ finding_ref: text }),
 };
 const names = member ? X_SWARM_TOOLS : Object.keys(all) as (keyof typeof all)[];
-let cachedTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> | null = null;
+let cachedTools: McpToolDefinition[] | null = null;
 const listTools = () => {
   cachedTools ??= names.map(name => {
     const loc = name === 'swarm_init' ? repoOnly.shape : location.shape;
     const input = member ? all[name] : all[name].extend(loc);
-    return { name, description: (member ? '' : guard) + descriptions[name],
-      inputSchema: { ...z.toJSONSchema(input, { target: 'draft-7', io: 'input' }), type: 'object' as const } };
+    const tool: McpToolDefinition = {
+      name,
+      description: (member ? '' : guard) + descriptions[name],
+      inputSchema: { ...z.toJSONSchema(input, { target: 'draft-7', io: 'input' }), type: 'object' as const },
+    };
+    if (READ_ONLY_TOOLS.has(name)) tool.annotations = READ_ONLY_ANNOTATIONS;
+    return tool;
   });
   return { tools: cachedTools };
 };
@@ -273,6 +324,15 @@ type ManagedRun = {
   startedAt: number;
   timeoutMs: number;
   blind: boolean;
+  driver: DriverName;
+  model: string | null;
+  effort: EffortLevel | null;
+  effectiveEffort: EffortLevel | null;
+  effortSource: EffortSource;
+  effortOverride: boolean;
+  setupMs: number | null;
+  lastActivity: LiveActivity | null;
+  driverTiming: DriverTiming | null;
   settled: boolean;
   outcome?: ManagedOutcome;
   done: Promise<ManagedOutcome>;
@@ -389,7 +449,57 @@ function getAnnotatedAgentPool(catalog = discoverLocalCatalogSync()) {
   return getEnabledAgentPool(readRoleDefaults().defaults).map(p => enrichAgentEffort(p, catalog));
 }
 
-function formatDispatchResult(res: AgentRunResult, extra?: { runId?: string; memberId?: string }) {
+const HIGH_TIMEOUT_EFFORTS = new Set<EffortLevel>(['xhigh', 'max', 'ultra', 'persistent']);
+
+function validateEffortForMember(driver: DriverName, model: string | null, effort: EffortLevel | null) {
+  if (!isEffortSupportedByDriver(driver, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `${driver} does not support effort "${effort}" (supported: ${DRIVER_CLI_EFFORTS[driver].join(', ')})`,
+    );
+  }
+  if (hasAgyEmbeddedEffortConflict(driver, model, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `agy model "${model}" already embeds a reasoning effort tier; omit effort or set effort to null`,
+    );
+  }
+}
+
+function buildTimingBreakdown(
+  startedAt: number,
+  timeoutMs: number,
+  setupMs: number | null,
+  driverTiming: DriverTiming | null,
+  endedAt = Date.now(),
+) {
+  return {
+    total_ms: Math.max(0, endedAt - startedAt),
+    setup_ms: setupMs,
+    driver_ms: driverTiming?.driver_ms ?? null,
+    first_output_ms: driverTiming?.first_output_ms ?? null,
+    last_output_ms_ago: driverTiming?.last_output_ms_ago ?? null,
+    timeout_ms: driverTiming?.timeout_ms ?? timeoutMs,
+    stdout_bytes: driverTiming?.stdout_bytes ?? null,
+    stderr_bytes: driverTiming?.stderr_bytes ?? null,
+  };
+}
+
+function formatDispatchResult(
+  res: AgentRunResult,
+  extra?: {
+    runId?: string;
+    memberId?: string;
+    startedAt?: number;
+    timeoutMs?: number;
+    model?: string | null;
+    effectiveEffort?: EffortLevel | null;
+    effortSource?: EffortSource;
+    effortOverride?: boolean;
+    setupMs?: number | null;
+  },
+) {
+  const endedAt = Date.now();
   const out: Record<string, unknown> = {
     driver: res.driver,
     text: res.text,
@@ -400,6 +510,18 @@ function formatDispatchResult(res: AgentRunResult, extra?: { runId?: string; mem
     out.run_id = extra.runId;
   }
   if (extra?.memberId) out.member_id = extra.memberId;
+  if (extra?.model !== undefined) out.model = extra.model;
+  if (extra?.effectiveEffort !== undefined) out.effective_effort = extra.effectiveEffort;
+  if (extra?.effortSource !== undefined) out.effort_source = extra.effortSource;
+  if (extra?.effortOverride) out.effort_override = true;
+  if (extra?.startedAt !== undefined) {
+    out.elapsed_ms = Math.max(0, endedAt - extra.startedAt);
+    if (extra.timeoutMs !== undefined) {
+      out.timing = buildTimingBreakdown(extra.startedAt, extra.timeoutMs, extra.setupMs ?? null, res.timing ?? null, endedAt);
+    }
+  } else if (res.timing) {
+    out.timing = res.timing;
+  }
   if (res.workspaceModified) out.workspace_modified = true;
   if (res.boardEventId !== undefined) out.event_id = res.boardEventId;
   if (res.boardRecorded) out.board_recorded = res.boardRecorded;
@@ -408,27 +530,95 @@ function formatDispatchResult(res: AgentRunResult, extra?: { runId?: string; mem
   return out;
 }
 
+type WorkingMeta = {
+  runId: string | null;
+  startedAt: number | null;
+  timeoutMs: number | null;
+  driver?: DriverName | null;
+  model?: string | null;
+  effectiveEffort?: EffortLevel | null;
+  effortSource?: EffortSource | null;
+  effortOverride?: boolean;
+};
+
+function resolveWorkingMeta(
+  memberRow: Member,
+  active: ManagedRun | undefined,
+  runMeta: MemberRunMeta | null,
+  catalog: CatalogSnapshot,
+  rawUpdatedAt?: unknown,
+): WorkingMeta {
+  if (active) {
+    return {
+      runId: active.runId,
+      startedAt: active.startedAt,
+      timeoutMs: active.timeoutMs,
+      driver: active.driver,
+      model: active.model,
+      effectiveEffort: active.effectiveEffort,
+      effortSource: active.effortSource,
+      effortOverride: active.effortOverride,
+    };
+  }
+  const driver = runMeta?.driver ?? memberRow.driver;
+  const model = runMeta?.model !== undefined ? runMeta.model : memberRow.model;
+  const effort = runMeta?.effort !== undefined ? runMeta.effort : memberRow.effort;
+  const effortInfo = resolveEffectiveEffort({ driver, model, effort }, catalog.drivers[driver]);
+  const startedAt = runMeta?.started_at ?? Date.parse(String(rawUpdatedAt ?? ''));
+  return {
+    runId: runMeta?.run_id ?? null,
+    startedAt: Number.isFinite(startedAt) ? startedAt : null,
+    timeoutMs: runMeta?.timeout_ms ?? null,
+    driver,
+    model,
+    effectiveEffort: runMeta?.effective_effort !== undefined ? runMeta.effective_effort : effortInfo.effective_effort,
+    effortSource: runMeta?.effort_source ?? effortInfo.effort_source,
+    effortOverride: runMeta?.effort_override,
+  };
+}
+
+function buildWorkingSnapshot(
+  root: string,
+  swarmId: string,
+  memberId: string,
+  meta: WorkingMeta,
+) {
+  const activity = readMemberActivity(root, swarmId, memberId);
+  const elapsed_ms = meta.startedAt !== null && Number.isFinite(meta.startedAt)
+    ? Math.max(0, Date.now() - meta.startedAt)
+    : null;
+  const remaining_timeout_ms = meta.timeoutMs !== null && elapsed_ms !== null
+    ? Math.max(0, meta.timeoutMs - elapsed_ms)
+    : null;
+  return {
+    member_id: memberId,
+    status: 'working' as const,
+    run_id: meta.runId,
+    ...(meta.driver !== undefined ? { driver: meta.driver } : {}),
+    ...(meta.model !== undefined ? { model: meta.model } : {}),
+    ...(meta.effectiveEffort !== undefined ? { effective_effort: meta.effectiveEffort } : {}),
+    ...(meta.effortSource !== undefined ? { effort_source: meta.effortSource } : {}),
+    ...(meta.effortOverride ? { effort_override: true } : {}),
+    elapsed_ms,
+    timeout_ms: meta.timeoutMs,
+    remaining_timeout_ms,
+    activity,
+  };
+}
+
 function buildWorkingResponse(
   root: string,
   swarmId: string,
   memberId: string,
-  runId: string | null,
-  startedAt: number | null,
-  timeoutMs: number | null,
+  meta: WorkingMeta,
 ) {
-  const activity = readMemberActivity(root, swarmId, memberId);
-  const elapsed_ms = startedAt !== null && Number.isFinite(startedAt) ? Math.max(0, Date.now() - startedAt) : null;
-  const waitArgs = runId
-    ? `member_id=${JSON.stringify(memberId)}, run_id=${JSON.stringify(runId)}`
+  const snap = buildWorkingSnapshot(root, swarmId, memberId, meta);
+  const waitArgs = meta.runId
+    ? `member_id=${JSON.stringify(memberId)}, run_id=${JSON.stringify(meta.runId)}`
     : `member_id=${JSON.stringify(memberId)}`;
   return {
-    status: 'working',
+    ...snap,
     in_progress: true,
-    run_id: runId,
-    member_id: memberId,
-    elapsed_ms,
-    timeout_ms: timeoutMs,
-    activity,
     hint: `Member ${memberId} is still running in the background. Call swarm_wait(${waitArgs}) to continue waiting (up to ${Math.round(MCP_SAFE_WAIT_MS / 1000)}s per call) without hitting MCP client timeout.`,
   };
 }
@@ -438,14 +628,31 @@ function unwrapOutcome(outcome: ManagedOutcome) {
   throw new StructuredMcpError(outcome.error.code, outcome.error.message, outcome.error.details);
 }
 
+function formatOutcomeForMultiWait(memberId: string, runId: string | null, outcome: ManagedOutcome): Record<string, unknown> {
+  if (outcome.ok) {
+    return {
+      member_id: memberId,
+      ...(runId ? { run_id: runId } : {}),
+      ...outcome.payload,
+    };
+  }
+  const detailRunId = typeof outcome.error.details.run_id === 'string' ? outcome.error.details.run_id : null;
+  return {
+    member_id: memberId,
+    status: 'error',
+    run_id: runId ?? detailRunId,
+    code: outcome.error.code,
+    error: outcome.error.message,
+    details: outcome.error.details,
+  };
+}
+
 async function formatManagedFailure(
   db: DatabaseSync,
-  swarmId: string,
-  memberId: string,
-  runId: string,
-  startedAt: number,
+  run: Pick<ManagedRun, 'swarmId' | 'memberId' | 'runId' | 'startedAt' | 'timeoutMs' | 'driver' | 'model' | 'effectiveEffort' | 'effortSource' | 'effortOverride' | 'setupMs' | 'lastActivity' | 'driverTiming'>,
   error: unknown,
 ): Promise<{ code: string; message: string; details: Record<string, unknown> }> {
+  const { swarmId, memberId, runId, startedAt } = run;
   const code = error instanceof StructuredMcpError ? error.code
     : error instanceof BoardError ? error.code
     : error instanceof DriverError ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
@@ -456,11 +663,22 @@ async function formatManagedFailure(
     : error instanceof DriverError ? { driver: error.driver, exitCode: error.exitCode, timed_out: error.timedOut }
     : {};
   const message = error instanceof Error ? error.message : String(error);
+  const endedAt = Date.now();
+  const driverTiming = (error instanceof DriverError ? error.timing : undefined) ?? run.driverTiming ?? null;
+  const timing = buildTimingBreakdown(startedAt, run.timeoutMs, run.setupMs, driverTiming, endedAt);
   const details: Record<string, unknown> = {
     ...baseDetails,
     run_id: runId,
     member_id: memberId,
-    elapsed_ms: Math.max(0, Date.now() - startedAt),
+    driver: baseDetails.driver ?? run.driver,
+    model: run.model,
+    effective_effort: run.effectiveEffort,
+    effort_source: run.effortSource,
+    ...(run.effortOverride ? { effort_override: true } : {}),
+    elapsed_ms: timing.total_ms,
+    timeout_ms: run.timeoutMs,
+    last_activity: run.lastActivity,
+    timing,
   };
 
   try {
@@ -489,6 +707,19 @@ async function formatManagedFailure(
     }
   } catch { /* Never mask original failure when collecting diagnostics. */ }
 
+  if (error instanceof DriverError && error.timedOut) {
+    const timeoutNotes: string[] = [];
+    if (run.effectiveEffort && HIGH_TIMEOUT_EFFORTS.has(run.effectiveEffort)) {
+      timeoutNotes.push(`Run used effective_effort="${run.effectiveEffort}"; consider retrying with a lower per-dispatch effort (e.g. "medium" or "high") or higher timeout_ms.`);
+    }
+    if (timing.first_output_ms === null) {
+      timeoutNotes.push('No stdout was emitted before timeout (cold start or silent stall).');
+    }
+    if (timeoutNotes.length) {
+      details.hint = details.hint ? `${details.hint} ${timeoutNotes.join(' ')}` : timeoutNotes.join(' ');
+    }
+  }
+
   return { code, message, details };
 }
 
@@ -511,6 +742,16 @@ async function startManagedDispatch(params: {
 
   const jobDb = openBoardDb(dbPath);
   let reserved = false;
+  let latestTelemetry: DispatchTelemetry | null = null;
+  let runRef: ManagedRun | null = null;
+  const onTelemetry = (t: DispatchTelemetry) => {
+    latestTelemetry = t;
+    if (runRef) {
+      runRef.setupMs = t.setup_ms;
+      runRef.lastActivity = t.last_activity;
+      runRef.driverTiming = t.driver_timing;
+    }
+  };
   let rawPromise: Promise<AgentRunResult>;
   try {
     rawPromise = runner.dispatchMember(jobDb, swarmId, memberId, prompt, {
@@ -519,6 +760,7 @@ async function startManagedDispatch(params: {
       startedAt,
       timeoutMs,
       onReserved: () => { reserved = true; },
+      onTelemetry,
     });
   } catch (syncError) {
     jobDb.close();
@@ -533,6 +775,8 @@ async function startManagedDispatch(params: {
     }
   }
 
+  const snap = latestTelemetry as DispatchTelemetry | null;
+  const fallbackMember = snap ? null : getMember(jobDb, swarmId, memberId);
   const run: ManagedRun = {
     key,
     root,
@@ -542,15 +786,35 @@ async function startManagedDispatch(params: {
     startedAt,
     timeoutMs,
     blind,
+    driver: snap?.driver ?? fallbackMember!.driver,
+    model: snap ? snap.model : fallbackMember!.model,
+    effort: snap ? snap.effort : (dispatchOpts.effort !== undefined ? (dispatchOpts.effort ?? null) : fallbackMember!.effort),
+    effectiveEffort: snap ? snap.effective_effort : null,
+    effortSource: snap?.effort_source ?? 'unknown',
+    effortOverride: snap ? snap.effort_override : dispatchOpts.effort !== undefined,
+    setupMs: snap?.setup_ms ?? null,
+    lastActivity: snap?.last_activity ?? null,
+    driverTiming: snap?.driver_timing ?? null,
     settled: false,
     done: null as unknown as Promise<ManagedOutcome>,
   };
+  runRef = run;
   activeRuns.set(key, run);
 
   run.done = (async (): Promise<ManagedOutcome> => {
     try {
       const res = await rawPromise;
-      const payload = formatDispatchResult(res, { runId, memberId });
+      const payload = formatDispatchResult(res, {
+        runId,
+        memberId,
+        startedAt,
+        timeoutMs,
+        model: run.model,
+        effectiveEffort: run.effectiveEffort,
+        effortSource: run.effortSource,
+        effortOverride: run.effortOverride,
+        setupMs: run.setupMs,
+      });
       const outcome: ManagedOutcome = { ok: true, payload };
       run.outcome = outcome;
       run.settled = true;
@@ -568,7 +832,7 @@ async function startManagedDispatch(params: {
       });
       return outcome;
     } catch (error) {
-      const structured = await formatManagedFailure(jobDb, swarmId, memberId, runId, startedAt, error);
+      const structured = await formatManagedFailure(jobDb, run, error);
       const outcome: ManagedOutcome = { ok: false, error: structured };
       run.outcome = outcome;
       run.settled = true;
@@ -613,9 +877,19 @@ async function coordinate(name: string, args: unknown) {
     if (name === 'swarm_init') {
       const existing = db.prepare(`SELECT id FROM swarms WHERE status = 'ACTIVE' ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
       if (existing) throw new BoardError('SWARM_ALREADY_ACTIVE', '请先续办或完结现有 Swarm', { swarm_id: existing.id });
-      const { goal, preset_path, dynamic, coordinator_profile_id, members } = control.swarm_init.parse(args);
+      const {
+        goal, preset_path, dynamic, coordinator_profile_id, members,
+        pre_audit_max_rounds, final_audit_max_rounds,
+      } = control.swarm_init.parse(args);
+      const swarmConfig: SwarmConfig | undefined = (pre_audit_max_rounds !== undefined || final_audit_max_rounds !== undefined)
+        ? {
+            ...(pre_audit_max_rounds !== undefined ? { pre_audit_max_rounds } : {}),
+            ...(final_audit_max_rounds !== undefined ? { final_audit_max_rounds } : {}),
+          }
+        : undefined;
       const { initSwarm } = await import('../orchestrator/runner.ts');
       const agentPool = getAnnotatedAgentPool();
+      let newSwarmId: string;
       if (preset_path || dynamic === false) {
         const { resolveRosterPath } = await import('../orchestrator/coordinator.ts');
         const discovered = resolveRosterPath(root, preset_path);
@@ -623,21 +897,26 @@ async function coordinate(name: string, args: unknown) {
         if (!loadPreset(preset).members.some(m => m.member_id === 'coordinator' && m.role === 'coordinator')) {
           throw new BoardError('INVALID_ARGUMENT', 'Preset must bind coordinator to the coordinator role');
         }
-        return { swarm_id: await initSwarm(db, root, goal, preset), status: 'ACTIVE', agent_pool: agentPool };
-      }
-      if (dynamic !== true && members === undefined && !coordinator_profile_id) {
+        newSwarmId = await initSwarm(db, root, goal, preset, swarmConfig);
+      } else if (dynamic !== true && members === undefined && !coordinator_profile_id) {
         const { resolveRosterPath } = await import('../orchestrator/coordinator.ts');
         const repoRoster = resolveRosterPath(root);
         if (repoRoster) {
           if (!loadPreset(repoRoster).members.some(m => m.member_id === 'coordinator' && m.role === 'coordinator')) {
             throw new BoardError('INVALID_ARGUMENT', 'Preset must bind coordinator to the coordinator role');
           }
-          return { swarm_id: await initSwarm(db, root, goal, repoRoster), status: 'ACTIVE', agent_pool: agentPool };
+          newSwarmId = await initSwarm(db, root, goal, repoRoster, swarmConfig);
+        } else {
+          newSwarmId = await initSwarm(db, root, goal, { dynamic: true, coordinator_profile_id, members, config: swarmConfig });
         }
+      } else {
+        newSwarmId = await initSwarm(db, root, goal, { dynamic: true, coordinator_profile_id, members, config: swarmConfig });
       }
+      const created = getSwarm(db, newSwarmId);
       return {
-        swarm_id: await initSwarm(db, root, goal, { dynamic: true, coordinator_profile_id, members }),
+        swarm_id: newSwarmId,
         status: 'ACTIVE',
+        breaker_limits: getSwarmBreakerLimits(created.config_json),
         agent_pool: agentPool,
       };
     }
@@ -667,23 +946,227 @@ async function coordinate(name: string, args: unknown) {
           model: typeof m.model === 'string' ? m.model : null,
           effort: typeof m.effort === 'string' ? (m.effort as EffortLevel) : null,
         }, catalog.drivers[String(m.driver) as DriverName]);
+        const hasActiveOverride = isWorking && Boolean(active?.effortOverride || meta?.effort_override);
+        const activeEffort = hasActiveOverride
+          ? (active ? active.effort : (meta?.effort ?? null))
+          : undefined;
+        const effectiveEffort = hasActiveOverride
+          ? (active ? active.effectiveEffort : (meta?.effective_effort !== undefined ? meta.effective_effort : effortInfo.effective_effort))
+          : effortInfo.effective_effort;
         return {
           ...rest,
-          effective_effort: effortInfo.effective_effort,
-          ...(effortInfo.effort_warning ? { effort_warning: effortInfo.effort_warning } : {}),
+          effective_effort: effectiveEffort,
+          ...(hasActiveOverride ? { active_effort: activeEffort, effort_override: true } : {}),
+          ...(!hasActiveOverride && effortInfo.effort_warning ? { effort_warning: effortInfo.effort_warning } : {}),
           activity,
           elapsed_ms,
           run_id,
         };
       });
       const agent_pool = getAnnotatedAgentPool(catalog);
-      return { ...swarm, swarm_id: swarmId, members, agent_pool };
+      return {
+        ...swarm,
+        swarm_id: swarmId,
+        breaker_limits: getSwarmBreakerLimits(swarm.config_json),
+        members,
+        agent_pool,
+      };
     }
     if (name === 'swarm_wait') {
-      const { member_id, run_id, timeout_ms } = control.swarm_wait.parse(args);
-      const memberRow = getMember(db, swarmId, member_id);
-      const waitMs = timeout_ms ?? MCP_SAFE_WAIT_MS;
-      const key = runKey(root, swarmId, member_id);
+      const { member_id, member_ids, run_id, mode, timeout_ms } = control.swarm_wait.parse(args);
+      const waitMs = Math.min(timeout_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
+      const catalog = discoverLocalCatalogSync();
+
+      if (member_ids) {
+        const waitMode = mode ?? 'any';
+        for (const id of member_ids) getMember(db, swarmId, id);
+        const waitStartedAt = Date.now();
+        const deadline = waitStartedAt + waitMs;
+        const seenExternalRunIds = new Map<string, string | null>();
+
+        type InspectedMember =
+          | { state: 'settled'; entry: Record<string, unknown> }
+          | { state: 'working'; source: 'local'; active: ManagedRun; snapshot: ReturnType<typeof buildWorkingSnapshot> }
+          | { state: 'working'; source: 'external'; snapshot: ReturnType<typeof buildWorkingSnapshot> };
+
+        const inspectTarget = async (id: string): Promise<InspectedMember> => {
+          const key = runKey(root, swarmId, id);
+          const active = activeRuns.get(key);
+          if (active) {
+            if (!active.settled) {
+              return {
+                state: 'working',
+                source: 'local',
+                active,
+                snapshot: buildWorkingSnapshot(root, swarmId, id, {
+                  runId: active.runId,
+                  startedAt: active.startedAt,
+                  timeoutMs: active.timeoutMs,
+                  driver: active.driver,
+                  model: active.model,
+                  effectiveEffort: active.effectiveEffort,
+                  effortSource: active.effortSource,
+                  effortOverride: active.effortOverride,
+                }),
+              };
+            }
+            if (active.outcome) {
+              return { state: 'settled', entry: formatOutcomeForMultiWait(id, active.runId, active.outcome) };
+            }
+          }
+
+          const current = getMember(db, swarmId, id);
+          const runMeta = readMemberRunMeta(root, swarmId, id);
+          if (current.status !== 'working') {
+            const latest = latestRunByKey.get(key);
+            let persisted = readLastRunRecord(root, swarmId, id);
+            const expectedExtRunId = seenExternalRunIds.get(id);
+            if (expectedExtRunId !== undefined && (!persisted || (expectedExtRunId && persisted.run_id !== expectedExtRunId)) && Date.now() < deadline) {
+              await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+              persisted = readLastRunRecord(root, swarmId, id);
+            }
+            if (latest && latest.settled && latest.outcome && (!persisted || persisted.run_id === latest.runId)) {
+              return { state: 'settled', entry: formatOutcomeForMultiWait(id, latest.runId, latest.outcome) };
+            }
+            if (persisted) {
+              if (persisted.ok && persisted.result) {
+                return {
+                  state: 'settled',
+                  entry: { member_id: id, run_id: persisted.run_id, ...persisted.result },
+                };
+              }
+              if (!persisted.ok && persisted.error) {
+                return {
+                  state: 'settled',
+                  entry: {
+                    member_id: id,
+                    status: 'error',
+                    run_id: persisted.run_id,
+                    code: persisted.error.code,
+                    error: persisted.error.message,
+                    details: persisted.error.details,
+                  },
+                };
+              }
+            }
+            const worktreeSummary = current.worktree_path
+              ? await summarizeWorktreeDirtyState(current.worktree_path, current.branch_name, swarm.base_commit)
+              : null;
+            return {
+              state: 'settled',
+              entry: {
+                member_id: id,
+                status: current.status,
+                in_progress: false,
+                can_resume: Boolean(current.session_id?.trim()),
+                ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
+              },
+            };
+          }
+
+          if (runMeta && runMeta.pid !== process.pid && !isProcessAlive(runMeta.pid)) {
+            const worktreeSummary = current.worktree_path
+              ? await summarizeWorktreeDirtyState(current.worktree_path, current.branch_name, swarm.base_commit)
+              : null;
+            return {
+              state: 'settled',
+              entry: {
+                member_id: id,
+                status: 'error',
+                run_id: runMeta.run_id,
+                code: 'PROCESS_EXITED',
+                error: `Dispatcher process (pid=${runMeta.pid}) for ${id} exited unexpectedly while member was working`,
+                details: {
+                  member_id: id,
+                  run_id: runMeta.run_id,
+                  stale_pid: runMeta.pid,
+                  can_resume: Boolean(current.session_id?.trim()),
+                  ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
+                  hint: `Re-dispatching ${id} will automatically reap the stale working lock.`,
+                },
+              },
+            };
+          }
+
+          seenExternalRunIds.set(id, runMeta?.run_id ?? null);
+          const rawUpdated = db.prepare('SELECT updated_at FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, id)?.updated_at;
+          const workingMeta = resolveWorkingMeta(current, undefined, runMeta, catalog, rawUpdated);
+          return {
+            state: 'working',
+            source: 'external',
+            snapshot: buildWorkingSnapshot(root, swarmId, id, workingMeta),
+          };
+        };
+
+        for (;;) {
+          const settled: Array<Record<string, unknown>> = [];
+          const stillWorking: Array<ReturnType<typeof buildWorkingSnapshot>> = [];
+          const localActives: ManagedRun[] = [];
+          let hasExternalWorking = false;
+
+          for (const id of member_ids) {
+            const info = await inspectTarget(id);
+            if (info.state === 'settled') {
+              settled.push(info.entry);
+            } else {
+              stillWorking.push(info.snapshot);
+              if (info.source === 'local') localActives.push(info.active);
+              else hasExternalWorking = true;
+            }
+          }
+
+          const allSettled = stillWorking.length === 0;
+          const anySatisfied = waitMode === 'any' && settled.length > 0;
+          const remaining = deadline - Date.now();
+          const timedOut = !allSettled && !anySatisfied && remaining <= 0;
+
+          if (allSettled || anySatisfied || timedOut) {
+            const status = allSettled ? 'completed' : settled.length > 0 ? 'partial' : 'working';
+            let hint: string;
+            if (allSettled) {
+              const failedCount = settled.filter(s => s.status === 'error').length;
+              hint = failedCount > 0
+                ? `All ${member_ids.length} member(s) settled (${failedCount} failed). Inspect settled entries for errors and worktree_summary.`
+                : `All ${member_ids.length} member(s) settled.`;
+            } else if (stillWorking.length === 1) {
+              const rem = stillWorking[0];
+              const waitArgs = rem.run_id
+                ? `member_id=${JSON.stringify(rem.member_id)}, run_id=${JSON.stringify(rem.run_id)}`
+                : `member_id=${JSON.stringify(rem.member_id)}`;
+              hint = `Member ${rem.member_id} is still running in the background. Call swarm_wait(${waitArgs}) to continue waiting.`;
+            } else {
+              const remIds = stillWorking.map(s => s.member_id);
+              hint = `${stillWorking.length} member(s) are still running in the background. Call swarm_wait(member_ids=${JSON.stringify(remIds)}, mode=${JSON.stringify(waitMode)}) to continue waiting (up to ${Math.round(MCP_SAFE_WAIT_MS / 1000)}s per call) without serial blocking.`;
+            }
+            return {
+              mode: waitMode,
+              status,
+              in_progress: stillWorking.length > 0,
+              timed_out: timedOut,
+              waited_ms: Math.max(0, Date.now() - waitStartedAt),
+              timeout_ms: waitMs,
+              settled,
+              still_working: stillWorking,
+              hint,
+            };
+          }
+
+          const sliceMs = hasExternalWorking ? Math.min(300, remaining) : remaining;
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              ...localActives.map(r => r.done.then(() => undefined)),
+              new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(1, sliceMs)); }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+      }
+
+      const targetMemberId = member_id!;
+      const memberRow = getMember(db, swarmId, targetMemberId);
+      const key = runKey(root, swarmId, targetMemberId);
 
       if (run_id) {
         const byId = recentRunsById.get(run_id);
@@ -695,14 +1178,14 @@ async function coordinate(name: string, args: unknown) {
       const active = activeRuns.get(key);
       if (active) {
         if (run_id && active.runId !== run_id) {
-          throw new BoardError('RUN_MISMATCH', `Active run for ${member_id} is ${active.runId}, not ${run_id}`, {
+          throw new BoardError('RUN_MISMATCH', `Active run for ${targetMemberId} is ${active.runId}, not ${run_id}`, {
             active_run_id: active.runId,
             requested_run_id: run_id,
           });
         }
         const raced = await raceWithTimeout(active.done, waitMs);
         if (raced === TIMED_OUT_WAIT) {
-          return buildWorkingResponse(root, swarmId, member_id, active.runId, active.startedAt, active.timeoutMs);
+          return buildWorkingResponse(root, swarmId, targetMemberId, resolveWorkingMeta(memberRow, active, null, catalog));
         }
         return unwrapOutcome(raced);
       }
@@ -712,7 +1195,7 @@ async function coordinate(name: string, args: unknown) {
         if (latest && latest.settled && latest.outcome && (!run_id || latest.runId === run_id)) {
           return unwrapOutcome(latest.outcome);
         }
-        const persisted = readLastRunRecord(root, swarmId, member_id);
+        const persisted = readLastRunRecord(root, swarmId, targetMemberId);
         if (persisted && (!run_id || persisted.run_id === run_id)) {
           if (persisted.ok && persisted.result) return persisted.result;
           if (!persisted.ok && persisted.error) {
@@ -720,7 +1203,7 @@ async function coordinate(name: string, args: unknown) {
           }
         }
         if (run_id) {
-          throw new BoardError('UNKNOWN_RUN', `No recorded run ${run_id} for ${member_id}`);
+          throw new BoardError('UNKNOWN_RUN', `No recorded run ${run_id} for ${targetMemberId}`);
         }
         const worktreeSummary = memberRow.worktree_path
           ? await summarizeWorktreeDirtyState(memberRow.worktree_path, memberRow.branch_name, swarm.base_commit)
@@ -728,7 +1211,7 @@ async function coordinate(name: string, args: unknown) {
         return {
           status: memberRow.status,
           in_progress: false,
-          member_id,
+          member_id: targetMemberId,
           can_resume: Boolean(memberRow.session_id?.trim()),
           ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
         };
@@ -737,13 +1220,13 @@ async function coordinate(name: string, args: unknown) {
       // Cross-process fallback: member is marked working by another dispatcher process.
       const deadline = Date.now() + waitMs;
       for (;;) {
-        const current = getMember(db, swarmId, member_id);
-        const runMeta = readMemberRunMeta(root, swarmId, member_id);
+        const current = getMember(db, swarmId, targetMemberId);
+        const runMeta = readMemberRunMeta(root, swarmId, targetMemberId);
         if (current.status !== 'working') {
-          let persisted = readLastRunRecord(root, swarmId, member_id);
+          let persisted = readLastRunRecord(root, swarmId, targetMemberId);
           if ((!persisted || (run_id && persisted.run_id !== run_id)) && Date.now() < deadline) {
             await delay(Math.min(150, Math.max(0, deadline - Date.now())));
-            persisted = readLastRunRecord(root, swarmId, member_id);
+            persisted = readLastRunRecord(root, swarmId, targetMemberId);
           }
           if (persisted && (!run_id || persisted.run_id === run_id)) {
             if (persisted.ok && persisted.result) return persisted.result;
@@ -757,13 +1240,13 @@ async function coordinate(name: string, args: unknown) {
           return {
             status: current.status,
             in_progress: false,
-            member_id,
+            member_id: targetMemberId,
             can_resume: Boolean(current.session_id?.trim()),
             ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
           };
         }
         if (run_id && runMeta?.run_id && runMeta.run_id !== run_id) {
-          throw new BoardError('RUN_MISMATCH', `Active run for ${member_id} is ${runMeta.run_id}, not ${run_id}`, {
+          throw new BoardError('RUN_MISMATCH', `Active run for ${targetMemberId} is ${runMeta.run_id}, not ${run_id}`, {
             active_run_id: runMeta.run_id,
             requested_run_id: run_id,
           });
@@ -774,26 +1257,23 @@ async function coordinate(name: string, args: unknown) {
             : null;
           throw new StructuredMcpError(
             'PROCESS_EXITED',
-            `Dispatcher process (pid=${runMeta.pid}) for ${member_id} exited unexpectedly while member was working`,
+            `Dispatcher process (pid=${runMeta.pid}) for ${targetMemberId} exited unexpectedly while member was working`,
             {
-              member_id,
+              member_id: targetMemberId,
               run_id: runMeta.run_id,
               stale_pid: runMeta.pid,
               can_resume: Boolean(current.session_id?.trim()),
               ...(worktreeSummary ? { worktree_summary: worktreeSummary } : {}),
-              hint: `Re-dispatching ${member_id} will automatically reap the stale working lock.`,
+              hint: `Re-dispatching ${targetMemberId} will automatically reap the stale working lock.`,
             },
           );
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
-          const rawUpdated = db.prepare('SELECT updated_at FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, member_id)?.updated_at;
-          const startedAt = runMeta?.started_at ?? Date.parse(String(rawUpdated ?? ''));
+          const rawUpdated = db.prepare('SELECT updated_at FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, targetMemberId)?.updated_at;
           return buildWorkingResponse(
-            root, swarmId, member_id,
-            runMeta?.run_id ?? null,
-            Number.isFinite(startedAt) ? startedAt : null,
-            runMeta?.timeout_ms ?? null,
+            root, swarmId, targetMemberId,
+            resolveWorkingMeta(current, undefined, runMeta, catalog, rawUpdated),
           );
         }
         await delay(Math.min(300, remaining));
@@ -858,13 +1338,26 @@ async function coordinate(name: string, args: unknown) {
       const m = getMember(db, swarmId, id);
       if (m.role === 'coordinator') throw new BoardError('FORBIDDEN_ROLE', 'Cannot dispatch a coordinator');
       if (!readonly && m.mode === 'write') requireApproval(ctx, 'PRE_AUDIT');
+      return m;
     };
+    const runWorkingMeta = (r: ManagedRun): WorkingMeta => ({
+      runId: r.runId,
+      startedAt: r.startedAt,
+      timeoutMs: r.timeoutMs,
+      driver: r.driver,
+      model: r.model,
+      effectiveEffort: r.effectiveEffort,
+      effortSource: r.effortSource,
+      effortOverride: r.effortOverride,
+    });
     if (name === 'swarm_dispatch') {
       const {
-        member_id, prompt, target_member_id, wake_mentions, timeout_ms,
+        member_id, prompt, effort, target_member_id, wake_mentions, timeout_ms,
         async: runAsync, wait_ms, record_on_board, stage, round, ...options
       } = control.swarm_dispatch.parse(args);
-      check(member_id, options.readonly);
+      const targetMember = check(member_id, options.readonly);
+      const resolvedEffort = effort === undefined ? targetMember.effort : effort;
+      validateEffortForMember(targetMember.driver, targetMember.model, resolvedEffort);
       const run = await startManagedDispatch({
         root,
         dbPath: path,
@@ -873,6 +1366,7 @@ async function coordinate(name: string, args: unknown) {
         prompt,
         dispatchOpts: {
           ...options,
+          ...(effort !== undefined ? { effort } : {}),
           timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
           targetMemberId: target_member_id,
           wakeMentions: wake_mentions,
@@ -882,12 +1376,12 @@ async function coordinate(name: string, args: unknown) {
         },
       });
       if (runAsync) {
-        return buildWorkingResponse(root, swarmId, member_id, run.runId, run.startedAt, run.timeoutMs);
+        return buildWorkingResponse(root, swarmId, member_id, runWorkingMeta(run));
       }
       const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
       const raced = await raceWithTimeout(run.done, waitBudget);
       if (raced === TIMED_OUT_WAIT) {
-        return buildWorkingResponse(root, swarmId, member_id, run.runId, run.startedAt, run.timeoutMs);
+        return buildWorkingResponse(root, swarmId, member_id, runWorkingMeta(run));
       }
       return unwrapOutcome(raced);
     }
@@ -928,49 +1422,72 @@ async function coordinate(name: string, args: unknown) {
       if (raced === TIMED_OUT_WAIT) {
         const working = db.prepare(`SELECT member_id FROM members WHERE swarm_id = ? AND status = 'working' AND role != 'coordinator' ORDER BY rowid`)
           .all(swarmId).map(r => String(r.member_id));
+        const hint = working.length > 1
+          ? `Mentioned members are still running in the background. Call swarm_wait(member_ids=${JSON.stringify(working)}, mode="any") or inspect swarm_status.`
+          : 'Mentioned members are still running in the background. Inspect swarm_status or call swarm_wait(member_id=...) for the working member.';
         return {
           status: 'working',
           in_progress: true,
           event_id,
           working_members: working,
-          hint: 'Mentioned members are still running in the background. Inspect swarm_status or call swarm_wait(member_id=...) for each working member.',
+          hint,
         };
       }
       return unwrapOutcome(raced);
     }
     if (name === 'swarm_blind_round') {
-      const { blind_group, prompts, timeout_ms, wait_ms } = control.swarm_blind_round.parse(args);
+      const { blind_group, prompts, effort, efforts, timeout_ms, wait_ms } = control.swarm_blind_round.parse(args);
       const ids = Object.keys(prompts);
       if (ids.length < 2) throw new BoardError('INVALID_ARGUMENT', 'Blind round requires at least two members');
-      for (const id of ids) {
-        check(id, true);
-        precheckMemberIdle(db, root, id);
+      if (efforts) {
+        for (const key of Object.keys(efforts)) {
+          if (!Object.hasOwn(prompts, key)) {
+            throw new BoardError('INVALID_ARGUMENT', `efforts contains member not in prompts: ${key}`);
+          }
+        }
       }
-      const runs = await Promise.all(ids.map(id => startManagedDispatch({
-        root,
-        dbPath: path,
-        swarmId,
-        memberId: id,
-        prompt: `${prompts[id]}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(blind_group)}, then call board_read.`,
-        dispatchOpts: {
-          readonly: true,
-          blind: true,
-          keepWorktree: true,
-          recordOnBoard: false,
-          timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
-        },
-      })));
+      const perMemberEffort = new Map<string, EffortLevel | null | undefined>();
+      for (const id of ids) {
+        const m = check(id, true);
+        precheckMemberIdle(db, root, id);
+        const explicit = efforts && Object.hasOwn(efforts, id) ? efforts[id] : effort;
+        const resolved = explicit === undefined ? m.effort : explicit;
+        validateEffortForMember(m.driver, m.model, resolved);
+        perMemberEffort.set(id, explicit);
+      }
+      const runs = await Promise.all(ids.map(id => {
+        const explicitEffort = perMemberEffort.get(id);
+        return startManagedDispatch({
+          root,
+          dbPath: path,
+          swarmId,
+          memberId: id,
+          prompt: `${prompts[id]}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(blind_group)}, then call board_read.`,
+          dispatchOpts: {
+            readonly: true,
+            blind: true,
+            keepWorktree: true,
+            recordOnBoard: false,
+            ...(explicitEffort !== undefined ? { effort: explicitEffort } : {}),
+            timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+          },
+        });
+      }));
       const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
       const raced = await raceWithTimeout(Promise.all(runs.map(r => r.done)), waitBudget);
       if (raced === TIMED_OUT_WAIT) {
+        const workingIds = runs.filter(r => !r.settled).map(r => r.memberId);
+        const hint = workingIds.length > 1
+          ? `One or more blind-round members are still running. Call swarm_wait(member_ids=${JSON.stringify(workingIds)}, mode="any") to collect results without serial blocking, then call blind_reveal.`
+          : `One or more blind-round members are still running. Call swarm_wait(member_id=${JSON.stringify(workingIds[0] ?? ids[0])}) to continue waiting, then call blind_reveal.`;
         return {
           status: 'working',
           in_progress: true,
           blind_group,
           members: runs.map(r => r.settled
             ? { member_id: r.memberId, run_id: r.runId, status: r.outcome?.ok ? 'completed' : 'error' }
-            : buildWorkingResponse(root, swarmId, r.memberId, r.runId, r.startedAt, r.timeoutMs)),
-          hint: 'One or more blind-round members are still running. Call swarm_wait(member_id=..., run_id=...) for each working member, then call blind_reveal.',
+            : buildWorkingResponse(root, swarmId, r.memberId, runWorkingMeta(r))),
+          hint,
         };
       }
       const failures = raced.filter((o): o is Extract<ManagedOutcome, { ok: false }> => !o.ok);
@@ -982,48 +1499,70 @@ async function coordinate(name: string, args: unknown) {
       }
       return raced.map(o => (o as Extract<ManagedOutcome, { ok: true }>).payload);
     }
-    const { member_ids, summary, user_verbatim, timeout_ms, wait_ms } = control.swarm_resume_feedback.parse(args);
+    const { member_ids, summary, user_verbatim, effort, efforts, timeout_ms, wait_ms } = control.swarm_resume_feedback.parse(args);
     if (new Set(member_ids).size !== member_ids.length) {
       throw new BoardError('INVALID_ARGUMENT', 'Duplicate member_ids');
     }
+    if (efforts) {
+      const allowed = new Set(member_ids);
+      for (const key of Object.keys(efforts)) {
+        if (!allowed.has(key)) {
+          throw new BoardError('INVALID_ARGUMENT', `efforts contains member not in member_ids: ${key}`);
+        }
+      }
+    }
     for (const id of member_ids) check(id);
-    immediate(db, () => {
+    const perMemberEffort = immediate(db, () => {
       requireActive(db, swarmId);
+      const resolvedMap = new Map<string, EffortLevel | null | undefined>();
       for (const id of member_ids) {
         precheckMemberIdle(db, root, id);
         const m = getMember(db, swarmId, id);
         if (!m.session_id?.trim()) throw new BoardError('NO_SESSION', `No session to resume for ${id}`);
+        const explicit = efforts && Object.hasOwn(efforts, id) ? efforts[id] : effort;
+        const resolved = explicit === undefined ? m.effort : explicit;
+        validateEffortForMember(m.driver, m.model, resolved);
+        resolvedMap.set(id, explicit);
       }
       appendEvent({ db, swarmId, callerId: 'user' }, 'user_feedback', {
         summary,
         user_verbatim,
         target_members: member_ids,
       });
+      return resolvedMap;
     });
     const feedbackPrompt = `【上轮汇总结论】\n${summary}\n\n【用户原话（请逐字核对响应）】\n${user_verbatim}`;
-    const runs = await Promise.all(member_ids.map(id => startManagedDispatch({
-      root,
-      dbPath: path,
-      swarmId,
-      memberId: id,
-      prompt: feedbackPrompt,
-      dispatchOpts: {
-        resume: true,
-        keepWorktree: true,
-        recordOnBoard: false,
-        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
-      },
-    })));
+    const runs = await Promise.all(member_ids.map(id => {
+      const explicitEffort = perMemberEffort.get(id);
+      return startManagedDispatch({
+        root,
+        dbPath: path,
+        swarmId,
+        memberId: id,
+        prompt: feedbackPrompt,
+        dispatchOpts: {
+          resume: true,
+          keepWorktree: true,
+          recordOnBoard: false,
+          ...(explicitEffort !== undefined ? { effort: explicitEffort } : {}),
+          timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+        },
+      });
+    }));
     const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
     const raced = await raceWithTimeout(Promise.all(runs.map(r => r.done)), waitBudget);
     if (raced === TIMED_OUT_WAIT) {
+      const workingIds = runs.filter(r => !r.settled).map(r => r.memberId);
+      const hint = workingIds.length > 1
+        ? `One or more resumed members are still running. Call swarm_wait(member_ids=${JSON.stringify(workingIds)}, mode="any") to collect results without serial blocking.`
+        : `One or more resumed members are still running. Call swarm_wait(member_id=${JSON.stringify(workingIds[0] ?? member_ids[0])}) to continue waiting.`;
       return {
         status: 'working',
         in_progress: true,
         members: runs.map(r => r.settled
           ? { member_id: r.memberId, run_id: r.runId, status: r.outcome?.ok ? 'completed' : 'error' }
-          : buildWorkingResponse(root, swarmId, r.memberId, r.runId, r.startedAt, r.timeoutMs)),
-        hint: 'One or more resumed members are still running. Call swarm_wait(member_id=..., run_id=...) for each working member.',
+          : buildWorkingResponse(root, swarmId, r.memberId, runWorkingMeta(r))),
+        hint,
       };
     }
     const failures = raced.filter((o): o is Extract<ManagedOutcome, { ok: false }> => !o.ok);

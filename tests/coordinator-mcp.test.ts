@@ -409,3 +409,161 @@ test('swarm_init, swarm_status, add_member and switch_member surface effective_e
     rmSync(root, { recursive: true });
   }
 });
+
+test('MCP tools/list exposes readOnlyHint annotations on read-only tools for both coordinator and member servers', () =>
+  withControl(async (_call, _db, root, id) => {
+    const coord = createMcpClient({
+      name: 'ann-coord-test',
+      command: process.execPath,
+      args: [resolve('src/mcp/server.ts'), '--coordinator'],
+    });
+    const memberPeer = peer(root, id, 'v1');
+    try {
+      await coord.client.connect(coord.transport);
+      await memberPeer.client.connect(memberPeer.transport);
+
+      const coordTools = (await coord.client.listTools()).tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
+      const readOnlySet = new Set(['swarm_wait', 'swarm_status', 'board_read', 'get_worktree_diff']);
+      for (const tool of coordTools) {
+        if (readOnlySet.has(tool.name)) {
+          assert.deepEqual(tool.annotations, {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+          }, `${tool.name} must expose read-only annotations`);
+        } else {
+          assert.notEqual(tool.annotations?.readOnlyHint, true, `${tool.name} must not declare readOnlyHint: true`);
+        }
+      }
+
+      const memberTools = (await memberPeer.client.listTools()).tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
+      for (const tool of memberTools) {
+        if (tool.name === 'board_read' || tool.name === 'get_worktree_diff') {
+          assert.equal(tool.annotations?.readOnlyHint, true);
+          assert.equal(tool.annotations?.idempotentHint, true);
+        } else {
+          assert.notEqual(tool.annotations?.readOnlyHint, true);
+        }
+      }
+    } finally {
+      await coord.client.close();
+      await memberPeer.client.close();
+    }
+  }));
+
+test('swarm_init wires pre_audit_max_rounds and final_audit_max_rounds into breaker_limits and cast_verdict enforcement', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-breaker-mcp-'));
+  const children = trackChildren();
+  const { client, transport } = createMcpClient({
+    name: 'breaker-mcp-test',
+    command: process.execPath,
+    args: [resolve('src/mcp/server.ts'), '--coordinator'],
+  });
+  const call: Call = async (name, args = {}, error) => {
+    const result = await client.callTool({ name, arguments: { repo_root: root, ...args } });
+    const value = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+    assert.equal(!!result.isError, !!error, `${name}: ${value.error ?? 'expected rejection'}`);
+    if (error) assert.equal(value.code, error);
+    return value;
+  };
+  try {
+    await initRepo(root);
+    await client.connect(transport);
+
+    // Out-of-range breaker limits fail validation.
+    await call('swarm_init', { goal: 'bad-min', pre_audit_max_rounds: 0 }, 'INVALID_ARGUMENT');
+    await call('swarm_init', { goal: 'bad-max', final_audit_max_rounds: 11 }, 'INVALID_ARGUMENT');
+
+    const init = await call('swarm_init', {
+      goal: 'custom-stage-breakers',
+      dynamic: true,
+      pre_audit_max_rounds: 5,
+      final_audit_max_rounds: 2,
+      members: [{ member_id: 'worker_a', role: 'worker', driver: 'claude', mode: 'write' }],
+    });
+    assert.deepEqual(init.breaker_limits, { default: 3, PRE_AUDIT: 5, FINAL_AUDIT: 2 });
+
+    const status = await call('swarm_status', { swarm_id: init.swarm_id });
+    assert.deepEqual(status.breaker_limits, { default: 3, PRE_AUDIT: 5, FINAL_AUDIT: 2 });
+
+    // PRE_AUDIT allows up to 4 ACCEPT_FIX rounds without halting when limit is 5.
+    for (const round of [1, 2, 3, 4]) {
+      const v = await call('cast_verdict', {
+        swarm_id: init.swarm_id,
+        stage: 'PRE_AUDIT',
+        round,
+        target_member_id: 'worker_a',
+        verdict: 'ACCEPT_FIX',
+        reason: `pre fix ${round}`,
+        finding_ref: `event#${round}:1`,
+      });
+      assert.equal(v.halted, false);
+      assert.equal(v.breaker_limit, 5);
+      assert.equal(v.remaining_rounds, 5 - round);
+    }
+    const preApprove = await call('cast_verdict', {
+      swarm_id: init.swarm_id,
+      stage: 'PRE_AUDIT',
+      round: 5,
+      target_member_id: 'worker_a',
+      verdict: 'APPROVE',
+      reason: 'pre audit converged',
+      finding_ref: 'event#5:ok',
+    });
+    assert.equal(preApprove.halted, false);
+    assert.equal(preApprove.breaker_limit, 5);
+    assert.equal(preApprove.remaining_rounds, 1);
+
+    // FINAL_AUDIT halts on round 2 when final_audit_max_rounds is 2.
+    const fin1 = await call('cast_verdict', {
+      swarm_id: init.swarm_id,
+      stage: 'FINAL_AUDIT',
+      round: 1,
+      target_member_id: 'worker_a',
+      verdict: 'ACCEPT_FIX',
+      reason: 'final fix 1',
+      finding_ref: 'event#10:1',
+    });
+    assert.equal(fin1.halted, false);
+    assert.equal(fin1.breaker_limit, 2);
+    assert.equal(fin1.remaining_rounds, 1);
+
+    const fin2 = await call('cast_verdict', {
+      swarm_id: init.swarm_id,
+      stage: 'FINAL_AUDIT',
+      round: 2,
+      target_member_id: 'worker_a',
+      verdict: 'ACCEPT_FIX',
+      reason: 'final fix 2',
+      finding_ref: 'event#11:1',
+    });
+    assert.equal(fin2.halted, true);
+    assert.equal(fin2.breaker_limit, 2);
+    assert.equal(fin2.remaining_rounds, 0);
+    assert.equal(fin2.swarm_status, 'HALTED');
+
+    // Preset path also forwards pre_audit_max_rounds / final_audit_max_rounds.
+    const initPreset = await call('swarm_init', {
+      goal: 'preset-breaker-check',
+      preset_path: 'presets/default-ultra.yaml',
+      pre_audit_max_rounds: 4,
+    });
+    assert.deepEqual(initPreset.breaker_limits, { default: 3, PRE_AUDIT: 4, FINAL_AUDIT: 3 });
+  } finally {
+    await client.close();
+    children.check();
+    rmSync(root, { recursive: true });
+  }
+});
+
+test('swarm_wait schema rejects ambiguous, duplicate, or invalid single vs multi-member combinations', () =>
+  withControl(async (call, _db, _root, id) => {
+    await call('swarm_wait', { swarm_id: id }, 'INVALID_ARGUMENT');
+    await call('swarm_wait', { swarm_id: id, member_id: 'worker_a', member_ids: ['worker_a'] }, 'INVALID_ARGUMENT');
+    await call('swarm_wait', { swarm_id: id, member_ids: [] }, 'INVALID_ARGUMENT');
+    await call('swarm_wait', { swarm_id: id, member_ids: ['worker_a', 'worker_a'] }, 'INVALID_ARGUMENT');
+    await call('swarm_wait', { swarm_id: id, member_ids: ['worker_a'], run_id: 'r1' }, 'INVALID_ARGUMENT');
+    await call('swarm_wait', { swarm_id: id, member_id: 'worker_a', mode: 'any' }, 'INVALID_ARGUMENT');
+    await call('swarm_wait', { swarm_id: id, member_ids: ['worker_a', 'does_not_exist'] }, 'UNKNOWN_MEMBER');
+  }));

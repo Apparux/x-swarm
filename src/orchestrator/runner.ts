@@ -3,9 +3,16 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { appendEvent, BoardError, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, requireActive, type Member } from '../db/board.ts';
-import { DriverError, type AgentRunResult, type DriverMode, type DriverName, type EffortLevel, type LiveActivity } from '../drivers/types.ts';
-import { clearMemberActivity, writeMemberActivity } from '../drivers/activity.ts';
+import {
+  appendEvent, BoardError, createSwarm, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, requireActive,
+  type Member, type SwarmConfig,
+} from '../db/board.ts';
+import {
+  DRIVER_CLI_EFFORTS, DriverError, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
+  type AgentRunResult, type DriverMode, type DriverName, type DriverTiming, type EffortLevel, type LiveActivity,
+} from '../drivers/types.ts';
+import { clearMemberActivity, writeMemberActivity, type EffortSource } from '../drivers/activity.ts';
+import { discoverLocalCatalogSync, resolveEffectiveEffort } from '../drivers/catalog.ts';
 import { getDriver } from '../drivers/index.ts';
 import { spawnCli } from '../drivers/spawn.ts';
 import { readRoleDefaults, recordRecentWorkspace, resolveCoordinatorAgent, resolveMemberAgent } from './defaults.ts';
@@ -24,18 +31,24 @@ export type DynamicInitOptions = {
   members?: DynamicMemberSpec[];
   defaultsPath?: string;
   allowMultipleActive?: boolean;
+  config?: SwarmConfig | null;
 };
 
 export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string,
-                                presetOrOptions?: string | URL | DynamicInitOptions) {
+                                presetOrOptions?: string | URL | DynamicInitOptions,
+                                swarmConfig?: SwarmConfig | null) {
   let presetName: string;
   let allowMultipleActive = false;
+  let resolvedConfig: SwarmConfig | null = swarmConfig ?? null;
   let initialMembers: Array<{
     member_id: string; role: 'coordinator' | 'worker' | 'verifier';
     driver: DriverName; model: string | null; effort: EffortLevel | null; mode: DriverMode;
   }>;
   if (presetOrOptions && typeof presetOrOptions === 'object' && !(presetOrOptions instanceof URL)) {
     allowMultipleActive = Boolean(presetOrOptions.allowMultipleActive);
+    if (swarmConfig === undefined && presetOrOptions.config !== undefined) {
+      resolvedConfig = presetOrOptions.config ?? null;
+    }
     const { defaults } = readRoleDefaults(presetOrOptions.defaultsPath);
     presetName = 'dynamic';
     const coord = resolveCoordinatorAgent(defaults, { profile_id: presetOrOptions.coordinator_profile_id });
@@ -71,8 +84,14 @@ export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string
       const existing = db.prepare(`SELECT id FROM swarms WHERE status = 'ACTIVE' ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get();
       if (existing) throw new BoardError('SWARM_ALREADY_ACTIVE', '请先续办或完结现有 Swarm', { swarm_id: existing.id });
     }
-    db.prepare('INSERT INTO swarms (id, goal, preset_name, repo_root, base_commit) VALUES (?, ?, ?, ?, ?)')
-      .run(swarmId, goal, presetName, root, rawStdout.trim());
+    createSwarm(db, {
+      id: swarmId,
+      goal,
+      preset_name: presetName,
+      repo_root: root,
+      base_commit: rawStdout.trim(),
+      config: resolvedConfig,
+    });
     const add = db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, model, effort, mode)
       VALUES (?, ?, ?, ?, ?, ?, ?)`);
     for (const m of initialMembers) {
@@ -83,10 +102,62 @@ export async function initSwarm(db: DatabaseSync, repoRoot: string, goal: string
   return swarmId;
 }
 
+export type DispatchTelemetry = {
+  driver: DriverName;
+  model: string | null;
+  effort: EffortLevel | null;
+  effective_effort: EffortLevel | null;
+  effort_source: EffortSource;
+  effort_override: boolean;
+  setup_ms: number | null;
+  last_activity: LiveActivity | null;
+  driver_timing: DriverTiming | null;
+};
+
+export function validateDispatchEffort(driver: DriverName, model: string | null, effort: EffortLevel | null) {
+  if (!isEffortSupportedByDriver(driver, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `${driver} does not support effort "${effort}" (supported: ${DRIVER_CLI_EFFORTS[driver].join(', ')})`,
+    );
+  }
+  if (hasAgyEmbeddedEffortConflict(driver, model, effort)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `agy model "${model}" already embeds a reasoning effort tier; omit effort or set effort to null`,
+    );
+  }
+}
+
+function buildVerifierContractPreamble(mode: DriverMode): string | null {
+  if (mode === 'readonly') {
+    return [
+      '[x-swarm verifier contract · V1 readonly]',
+      '- Scope: falsify production code/plan defects, contract/API violations, and security/concurrency/data-loss bugs with exact file, line, and reproduction evidence.',
+      '- Severity: tag every finding as `Critical/Blocking` or `Suggestion/Minor`; keep non-blocking polish/hardening as `Suggestion/Minor`.',
+      '- Constraints: read-only inspection only — do NOT run shell commands, modify files, or call `cast_verdict` (coordinator casts verdicts).',
+    ].join('\n');
+  }
+  if (mode === 'verify') {
+    return [
+      '[x-swarm verifier contract · V2 verify]',
+      '- Scope: run real test/build/typecheck commands in the target worktree and confirm zero workspace pollution (`git status` stays clean).',
+      '- Severity: tag failing tests or reproducible production defects `Critical/Blocking`; if production code has 0 confirmed defects and tests pass, tag pure test-hardening/fixture-polish suggestions `Suggestion/Minor` and do NOT block approval.',
+      '- Constraints: do NOT modify workspace files or call `cast_verdict` (coordinator casts verdicts).',
+    ].join('\n');
+  }
+  return null;
+}
+
 type Options = {
   timeoutMs?: number;
   // A multi-turn caller owns the worktrees until cleanupSwarmWorktrees in its finally block.
   keepWorktree?: boolean;
+  effort?: EffortLevel | null;
+};
+
+export type MultiDispatchOptions = Options & {
+  efforts?: Record<string, EffortLevel | null>;
 };
 
 export type DispatchOptions = Options & {
@@ -100,6 +171,7 @@ export type DispatchOptions = Options & {
   runId?: string;
   startedAt?: number;
   onReserved?: () => void;
+  onTelemetry?: (telemetry: DispatchTelemetry) => void;
   recordOnBoard?: boolean;
   stage?: string;
   round?: number;
@@ -122,7 +194,16 @@ function recordDispatchReplyOnBoard(
   memberId: string,
   lastEventId: number,
   result: AgentRunResult,
-  opts: { runId: string; stage: string; round: number; targetMemberId?: string },
+  opts: {
+    runId: string;
+    stage: string;
+    round: number;
+    targetMemberId?: string;
+    model?: string | null;
+    effectiveEffort?: EffortLevel | null;
+    effortSource?: EffortSource;
+    effortOverride?: boolean;
+  },
 ) {
   try {
     const existing = db.prepare(`SELECT id FROM board_events
@@ -166,6 +247,10 @@ function recordDispatchReplyOnBoard(
       run_id: opts.runId,
       driver: result.driver,
     };
+    if (opts.model !== undefined) metadata.model = opts.model;
+    if (opts.effectiveEffort !== undefined) metadata.effective_effort = opts.effectiveEffort;
+    if (opts.effortSource !== undefined) metadata.effort_source = opts.effortSource;
+    if (opts.effortOverride) metadata.effort_override = true;
     if (opts.targetMemberId) metadata.target_member_id = opts.targetMemberId;
     if (truncated) {
       metadata.truncated = true;
@@ -237,7 +322,17 @@ function writeRunPid(
   repoRoot: string,
   swarmId: string,
   memberId: string,
-  meta?: { runId?: string; startedAt?: number; timeoutMs?: number },
+  meta?: {
+    runId?: string;
+    startedAt?: number;
+    timeoutMs?: number;
+    driver?: DriverName;
+    model?: string | null;
+    effort?: EffortLevel | null;
+    effectiveEffort?: EffortLevel | null;
+    effortSource?: EffortSource;
+    effortOverride?: boolean;
+  },
 ) {
   try {
     const dir = join(repoRoot, '.x-swarm', 'runtime', memberId);
@@ -248,6 +343,12 @@ function writeRunPid(
       run_id: meta?.runId ?? null,
       started_at: meta?.startedAt ?? Date.now(),
       timeout_ms: meta?.timeoutMs ?? null,
+      ...(meta?.driver !== undefined ? { driver: meta.driver } : {}),
+      ...(meta?.model !== undefined ? { model: meta.model } : {}),
+      ...(meta?.effort !== undefined ? { effort: meta.effort } : {}),
+      ...(meta?.effectiveEffort !== undefined ? { effective_effort: meta.effectiveEffort } : {}),
+      ...(meta?.effortSource !== undefined ? { effort_source: meta.effortSource } : {}),
+      ...(meta?.effortOverride !== undefined ? { effort_override: meta.effortOverride } : {}),
     }), { mode: 0o600 });
   } catch { /* Best-effort liveness marker. */ }
 }
@@ -322,9 +423,12 @@ function clearCoordinatorRunToken(runtimeDir: string, token: string) {
 export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId: string, prompt: string,
                                      opts: DispatchOptions = {}): Promise<AgentRunResult> {
   const ids = [swarmId, memberId] as const;
-  const { swarm, member, resumeSessionId, targetWorktreePath, lastEventId } = immediate(db, () => {
+  const effortOverride = opts.effort !== undefined;
+  const { swarm, member, dispatchEffort, resumeSessionId, targetWorktreePath, lastEventId } = immediate(db, () => {
     const swarm = requireActive(db, swarmId);
     const member = getMember(db, ...ids);
+    const dispatchEffort = effortOverride ? (opts.effort ?? null) : member.effort;
+    validateDispatchEffort(member.driver, member.model, dispatchEffort);
     // runtime/<member_id> is shared by swarms in one repo. Never overwrite a live MCP binding.
     assertMemberIdle(db, swarm.repo_root, memberId);
     const resumeSessionId = opts.resume ? requireSession(member.session_id, memberId) : undefined;
@@ -337,12 +441,32 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     const lastEventId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM board_events WHERE swarm_id = ?').get(swarmId)?.n ?? 0);
     db.prepare(`UPDATE members SET status = 'working', updated_at = ${now} WHERE swarm_id = ? AND member_id = ?`)
       .run(...ids);
-    return { swarm, member, resumeSessionId, targetWorktreePath, lastEventId };
+    return { swarm, member, dispatchEffort, resumeSessionId, targetWorktreePath, lastEventId };
   });
   const repoRoot = swarm.repo_root;
   const runId = opts.runId ?? randomUUID();
   const startedAt = opts.startedAt ?? Date.now();
   const mode: DriverMode = opts.readonly ? 'readonly' : member.mode;
+  const effortInfo = resolveEffectiveEffort(
+    { driver: member.driver, model: member.model, effort: dispatchEffort },
+    discoverLocalCatalogSync().drivers[member.driver],
+  );
+  const telemetry: DispatchTelemetry = {
+    driver: member.driver,
+    model: member.model,
+    effort: dispatchEffort,
+    effective_effort: effortInfo.effective_effort,
+    effort_source: effortInfo.effort_source,
+    effort_override: effortOverride,
+    setup_ms: null,
+    last_activity: opts.blind
+      ? { text: 'Working on blind draft…', kind: 'thinking', updated_at: new Date().toISOString() }
+      : null,
+    driver_timing: null,
+  };
+  const emitTelemetry = () => {
+    try { opts.onTelemetry?.({ ...telemetry }); } catch { /* Non-fatal telemetry callback. */ }
+  };
   let keepWorktree = Boolean(opts.keepWorktree);
   let worktreeBound = Boolean(member.worktree_path);
   let verifyBefore: string | null = null;
@@ -352,7 +476,18 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
   let runError: unknown;
   let cleanupError: unknown;
   try {
-    writeRunPid(repoRoot, swarmId, memberId, { runId, startedAt, timeoutMs: opts.timeoutMs });
+    writeRunPid(repoRoot, swarmId, memberId, {
+      runId,
+      startedAt,
+      timeoutMs: opts.timeoutMs,
+      driver: member.driver,
+      model: member.model,
+      effort: dispatchEffort,
+      effectiveEffort: effortInfo.effective_effort,
+      effortSource: effortInfo.effort_source,
+      effortOverride,
+    });
+    emitTelemetry();
     opts.onReserved?.();
     if (mode === 'write' && !member.worktree_path) {
       keepWorktree = false;
@@ -371,12 +506,31 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     }
     const driver = getDriver(member.driver);
     const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', memberId);
-    const onActivity = createActivityWriter(runtimeDir, swarmId, Boolean(opts.blind));
+    const writeActivity = createActivityWriter(runtimeDir, swarmId, Boolean(opts.blind));
+    const onActivity = (activity: LiveActivity) => {
+      telemetry.last_activity = opts.blind
+        ? { text: 'Working on blind draft…', kind: 'thinking', updated_at: activity.updated_at }
+        : activity;
+      emitTelemetry();
+      writeActivity(activity);
+    };
+    const verifierPreamble = member.role === 'verifier' && !opts.blind && !opts.resume
+      ? buildVerifierContractPreamble(mode)
+      : null;
+    const effectivePrompt = verifierPreamble ? `${verifierPreamble}\n\n${prompt}` : prompt;
+    telemetry.setup_ms = Math.max(0, Date.now() - startedAt);
+    emitTelemetry();
     // A verdict may have halted the swarm while Git was running. Serialize launch with that verdict.
     const { pending } = immediate(db, () => {
       requireActive(db, swarmId);
       const pending = driver.run({
-        prompt, mode, targetDir, model: member.model, effort: member.effort, resumeSessionId, timeoutMs: opts.timeoutMs,
+        prompt: effectivePrompt,
+        mode,
+        targetDir,
+        model: member.model,
+        effort: dispatchEffort,
+        resumeSessionId,
+        timeoutMs: opts.timeoutMs,
         onActivity,
         onSessionId: sid => { observedSessionId ??= sid; },
         mcp: {
@@ -388,7 +542,13 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       return { pending };
     });
     result = await pending;
+    telemetry.driver_timing = result.timing ?? null;
+    emitTelemetry();
   } catch (error) {
+    if (error instanceof DriverError && error.timing) {
+      telemetry.driver_timing = error.timing;
+      emitTelemetry();
+    }
     runError = error;
     throw error;
   } finally {
@@ -461,6 +621,10 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       stage: opts.stage ?? 'default',
       round: opts.round ?? 1,
       targetMemberId: opts.targetMemberId,
+      model: member.model,
+      effectiveEffort: effortInfo.effective_effort,
+      effortSource: effortInfo.effort_source,
+      effortOverride,
     });
   }
   return result!;
@@ -625,24 +789,65 @@ async function finishAll<T>(jobs: Promise<T>[]) {
   return settled.filter(r => r.status === 'fulfilled').map(r => r.value);
 }
 
+function resolveMultiDispatchEfforts(
+  db: DatabaseSync,
+  swarmId: string,
+  memberIds: string[],
+  opts: MultiDispatchOptions,
+): Map<string, EffortLevel | null | undefined> {
+  if (opts.efforts) {
+    const allowed = new Set(memberIds);
+    for (const key of Object.keys(opts.efforts)) {
+      if (!allowed.has(key)) {
+        throw new BoardError('INVALID_ARGUMENT', `efforts contains member not in dispatch targets: ${key}`);
+      }
+    }
+  }
+  const perMember = new Map<string, EffortLevel | null | undefined>();
+  for (const id of memberIds) {
+    const member = getMember(db, swarmId, id);
+    const explicit = opts.efforts && Object.hasOwn(opts.efforts, id) ? opts.efforts[id] : opts.effort;
+    const effective = explicit === undefined ? member.effort : explicit;
+    validateDispatchEffort(member.driver, member.model, effective);
+    perMember.set(id, explicit);
+  }
+  return perMember;
+}
+
 export async function dispatchBlindRound(db: DatabaseSync, swarmId: string, group: string,
-                                         prompts: Record<string, string>, opts: Options = {}) {
+                                         prompts: Record<string, string>, opts: MultiDispatchOptions = {}) {
   requireActive(db, swarmId);
-  return finishAll(Object.entries(prompts).map(([id, prompt]) => dispatchMember(db, swarmId, id,
-    `${prompt}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(group)}, then call board_read.`,
-    { ...opts, readonly: true, blind: true })));
+  const memberIds = Object.keys(prompts);
+  const perMemberEffort = resolveMultiDispatchEfforts(db, swarmId, memberIds, opts);
+  const { efforts: _efforts, effort: _effort, ...baseOpts } = opts;
+  return finishAll(Object.entries(prompts).map(([id, prompt]) => {
+    const explicitEffort = perMemberEffort.get(id);
+    return dispatchMember(db, swarmId, id,
+      `${prompt}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(group)}, then call board_read.`,
+      { ...baseOpts, ...(explicitEffort !== undefined ? { effort: explicitEffort } : {}), readonly: true, blind: true });
+  }));
 }
 
 export async function resumeWithUserFeedback(db: DatabaseSync, swarmId: string, memberIds: string[],
-                                             summary: string, userVerbatim: string, opts: Options = {}) {
-  immediate(db, () => {
+                                             summary: string, userVerbatim: string, opts: MultiDispatchOptions = {}) {
+  const perMemberEffort = immediate(db, () => {
     requireActive(db, swarmId);
+    const resolved = resolveMultiDispatchEfforts(db, swarmId, memberIds, opts);
     for (const id of memberIds) requireSession(getMember(db, swarmId, id).session_id, id);
     appendEvent({ db, swarmId, callerId: 'user' }, 'user_feedback',
       { summary, user_verbatim: userVerbatim, target_members: memberIds });
+    return resolved;
   });
+  const { efforts: _efforts, effort: _effort, ...baseOpts } = opts;
   const prompt = `【上轮汇总结论】\n${summary}\n\n【用户原话（请逐字核对响应）】\n${userVerbatim}`;
-  return finishAll(memberIds.map(id => dispatchMember(db, swarmId, id, prompt, { ...opts, resume: true })));
+  return finishAll(memberIds.map(id => {
+    const explicitEffort = perMemberEffort.get(id);
+    return dispatchMember(db, swarmId, id, prompt, {
+      ...baseOpts,
+      ...(explicitEffort !== undefined ? { effort: explicitEffort } : {}),
+      resume: true,
+    });
+  }));
 }
 
 export async function cleanupSwarmWorktrees(db: DatabaseSync, swarmId: string) {

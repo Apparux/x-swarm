@@ -537,3 +537,459 @@ test('Problem 2 & docs: SKILL.md and gatekeeper document cross-stage fresh sessi
   assert.match(skill, /event_id/);
   assert.match(gatekeeper, /swarm_dispatch.*event_id|event_id/);
 });
+
+test('P1-1: multi-member swarm_wait supports mode=any early wakeup, mode=all, timeout snapshots, mixed failure+success, and cross-process fallback', { timeout: 30000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+
+  const fakeAgy = `#!${process.execPath}
+const pIdx = process.argv.indexOf('-p');
+const prompt = pIdx >= 0 ? (process.argv[pIdx + 1] ?? '') : '';
+const cid = prompt.includes('SLOW') ? 'c-slow' : prompt.includes('FAIL') ? 'c-fail' : 'c-fast';
+console.log(JSON.stringify({ event: 'init', conversation_id: cid, init: { cwd: process.cwd() } }));
+if (prompt.includes('SLOW')) {
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/repo/src/slow.ts' } } } }));
+  setTimeout(() => {
+    console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'SLOW_OK' } }));
+  }, 2200);
+} else if (prompt.includes('FAIL')) {
+  setTimeout(() => {
+    console.error('synthetic driver failure');
+    process.exit(2);
+  }, 250);
+} else {
+  setTimeout(() => {
+    console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'FAST_OK' } }));
+  }, 550);
+}
+`;
+  const binDir = makeFakeBin(t, 'agy', fakeAgy);
+
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }, async (call) => {
+    const init = await call('swarm_init', {
+      goal: 'multi-member-wait',
+      dynamic: true,
+      members: [
+        { member_id: 'w_fast', role: 'verifier', driver: 'agy', mode: 'readonly' },
+        { member_id: 'w_slow', role: 'verifier', driver: 'agy', mode: 'readonly' },
+        { member_id: 'w_ext', role: 'verifier', driver: 'agy', mode: 'readonly' },
+      ],
+    });
+    assert.equal(init.isError, false);
+    const swarmId = init.body.swarm_id as string;
+
+    // 1. mode='any' (default) wakes as soon as w_fast finishes while returning live snapshot for w_slow.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w_fast', prompt: 'FAST', readonly: true, async: true });
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w_slow', prompt: 'SLOW', readonly: true, async: true, timeout_ms: 20_000 });
+
+    const tAny = performance.now();
+    const anyRes = await call('swarm_wait', {
+      swarm_id: swarmId,
+      member_ids: ['w_fast', 'w_slow'],
+      timeout_ms: 10_000,
+    });
+    const anyElapsed = performance.now() - tAny;
+    assert.equal(anyRes.isError, false, JSON.stringify(anyRes.body));
+    assert.ok(anyElapsed < 1600, `mode=any should wake early when w_fast finishes, took ${anyElapsed}ms`);
+    assert.equal(anyRes.body.mode, 'any');
+    assert.equal(anyRes.body.status, 'partial');
+    assert.equal(anyRes.body.in_progress, true);
+    assert.equal(anyRes.body.timed_out, false);
+    assert.equal(anyRes.body.settled.length, 1);
+    assert.equal(anyRes.body.settled[0].member_id, 'w_fast');
+    assert.equal(anyRes.body.settled[0].status, 'completed');
+    assert.equal(anyRes.body.settled[0].text, 'FAST_OK');
+    assert.equal(anyRes.body.still_working.length, 1);
+    assert.equal(anyRes.body.still_working[0].member_id, 'w_slow');
+    assert.equal(anyRes.body.still_working[0].status, 'working');
+    assert.equal(anyRes.body.still_working[0].driver, 'agy');
+    assert.equal(anyRes.body.still_working[0].activity?.text, 'Reading …/src/slow.ts');
+    assert.ok(typeof anyRes.body.still_working[0].elapsed_ms === 'number');
+    assert.ok(typeof anyRes.body.still_working[0].remaining_timeout_ms === 'number');
+    assert.match(anyRes.body.hint, /swarm_wait\(member_id="w_slow"/);
+
+    // Wait for w_slow to settle via mode='all'.
+    const finishSlow = await call('swarm_wait', {
+      swarm_id: swarmId,
+      member_ids: ['w_fast', 'w_slow'],
+      mode: 'all',
+      timeout_ms: 10_000,
+    });
+    assert.equal(finishSlow.isError, false);
+    assert.equal(finishSlow.body.status, 'completed');
+    assert.equal(finishSlow.body.in_progress, false);
+    assert.equal(finishSlow.body.timed_out, false);
+    assert.deepEqual(finishSlow.body.still_working, []);
+    assert.deepEqual(
+      finishSlow.body.settled.map((s: any) => [s.member_id, s.text]),
+      [['w_fast', 'FAST_OK'], ['w_slow', 'SLOW_OK']],
+    );
+
+    // 2. Timeout with 2 running members returns status='working', timed_out=true, and multi-member wait hint.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w_fast', prompt: 'SLOW 1', readonly: true, async: true });
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w_slow', prompt: 'SLOW 2', readonly: true, async: true });
+    const timed = await call('swarm_wait', {
+      swarm_id: swarmId,
+      member_ids: ['w_fast', 'w_slow'],
+      mode: 'any',
+      timeout_ms: 1_000,
+    });
+    assert.equal(timed.isError, false);
+    assert.equal(timed.body.status, 'working');
+    assert.equal(timed.body.in_progress, true);
+    assert.equal(timed.body.timed_out, true);
+    assert.equal(timed.body.settled.length, 0);
+    assert.equal(timed.body.still_working.length, 2);
+    assert.match(timed.body.hint, /swarm_wait\(member_ids=\["w_fast","w_slow"\], mode="any"\)/);
+    // Drain both before next check.
+    const drained = await call('swarm_wait', { swarm_id: swarmId, member_ids: ['w_fast', 'w_slow'], mode: 'all', timeout_ms: 10_000 });
+    assert.equal(drained.body.status, 'completed');
+
+    // 3. Mixed failure + success in mode='all' reports BOTH in settled without throwing away sibling output.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w_fast', prompt: 'FAIL', readonly: true, async: true });
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w_slow', prompt: 'FAST_GOOD', readonly: true, async: true });
+    const mixed = await call('swarm_wait', {
+      swarm_id: swarmId,
+      member_ids: ['w_fast', 'w_slow'],
+      mode: 'all',
+      timeout_ms: 10_000,
+    });
+    assert.equal(mixed.isError, false, JSON.stringify(mixed.body));
+    assert.equal(mixed.body.status, 'completed');
+    assert.equal(mixed.body.in_progress, false);
+    const failedEntry = mixed.body.settled.find((s: any) => s.member_id === 'w_fast');
+    const okEntry = mixed.body.settled.find((s: any) => s.member_id === 'w_slow');
+    assert.equal(failedEntry.status, 'error');
+    assert.equal(failedEntry.code, 'DRIVER_ERROR');
+    assert.equal(okEntry.status, 'completed');
+    assert.equal(okEntry.text, 'FAST_OK');
+
+    // 4. Mixed cross-process external member + local running member in multi-member swarm_wait.
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    t.after(() => { if (db.isOpen) db.close(); });
+    const extRt = join(root, '.x-swarm/runtime/w_ext');
+    mkdirSync(extRt, { recursive: true });
+    db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id = 'w_ext'").run(swarmId);
+    writeFileSync(join(extRt, 'run.pid'), JSON.stringify({
+      pid: process.pid, swarm_id: swarmId, run_id: 'ext-multi-1', started_at: Date.now(), timeout_ms: 30_000,
+      driver: 'agy', effective_effort: 'high', effort_source: 'explicit',
+    }));
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w_slow', prompt: 'SLOW', readonly: true, async: true });
+    const finishExt = (async () => {
+      await delay(350);
+      writeLastRunRecord(extRt, {
+        swarm_id: swarmId,
+        member_id: 'w_ext',
+        run_id: 'ext-multi-1',
+        started_at: Date.now() - 350,
+        finished_at: Date.now(),
+        timeout_ms: 30_000,
+        ok: true,
+        result: { status: 'completed', run_id: 'ext-multi-1', member_id: 'w_ext', driver: 'agy', text: 'EXT_MULTI_DONE', durationMs: 350 },
+      });
+      db.prepare("UPDATE members SET status = 'waiting' WHERE swarm_id = ? AND member_id = 'w_ext'").run(swarmId);
+    })();
+    const extWait = await call('swarm_wait', { swarm_id: swarmId, member_ids: ['w_ext', 'w_slow'], mode: 'any', timeout_ms: 5_000 });
+    await finishExt;
+    assert.equal(extWait.isError, false, JSON.stringify(extWait.body));
+    assert.equal(extWait.body.status, 'partial');
+    assert.equal(extWait.body.settled[0].member_id, 'w_ext');
+    assert.equal(extWait.body.settled[0].text, 'EXT_MULTI_DONE');
+    assert.equal(extWait.body.still_working[0].member_id, 'w_slow');
+
+    // Dead external PID reports PROCESS_EXITED in settled without losing live sibling snapshot.
+    const deadPid = getDeadPid();
+    db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id = 'w_ext'").run(swarmId);
+    writeFileSync(join(extRt, 'run.pid'), JSON.stringify({
+      pid: deadPid, swarm_id: swarmId, run_id: 'ext-dead-m', started_at: Date.now() - 1000, timeout_ms: 30_000,
+    }));
+    const deadWait = await call('swarm_wait', { swarm_id: swarmId, member_ids: ['w_ext', 'w_slow'], mode: 'any', timeout_ms: 5_000 });
+    assert.equal(deadWait.isError, false);
+    assert.equal(deadWait.body.settled[0].member_id, 'w_ext');
+    assert.equal(deadWait.body.settled[0].status, 'error');
+    assert.equal(deadWait.body.settled[0].code, 'PROCESS_EXITED');
+    // Finish remaining local w_slow before exit.
+    await call('swarm_wait', { swarm_id: swarmId, member_id: 'w_slow', timeout_ms: 10_000 });
+  });
+});
+
+test('P1-2: transient effort/efforts override across dispatch, blind_round, resume_feedback, and timeout diagnostics', { timeout: 30000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+
+  const argsLog = join(root, '.x-swarm/p12-args.jsonl');
+  const fakeCodex = `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify({ bin: 'codex', argv }) + '\\n');
+const prompt = argv.at(-1) ?? '';
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-1' }));
+if (prompt.includes('HOLD_SLOW')) {
+  console.log(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'npm test' } }));
+  setTimeout(() => {
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'CODEX_SLOW_OK' } }));
+  }, 1800);
+} else if (prompt.includes('HANG_TIMEOUT')) {
+  console.log(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'npm test' } }));
+  setInterval(() => {}, 1000);
+} else {
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'CODEX_OK' } }));
+}
+`;
+  const fakeClaude = `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify({ bin: 'claude', argv }) + '\\n');
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'cl-1', result: 'CLAUDE_OK' }));
+`;
+  const fakeAgy = `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify({ bin: 'agy', argv }) + '\\n');
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1', status: 'SUCCESS', response: 'AGY_OK' } }));
+`;
+  const binDir = realpathSync(mkdtempSync('/tmp/x-swarm-p12-bin-'));
+  t.after(() => rmSync(binDir, { recursive: true, force: true }));
+  for (const [name, script] of [['codex', fakeCodex], ['claude', fakeClaude], ['agy', fakeAgy]] as const) {
+    const p = join(binDir, name);
+    writeFileSync(p, script, { mode: 0o755 });
+    chmodSync(p, 0o755);
+  }
+
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }, async (call) => {
+    const init = await call('swarm_init', {
+      goal: 'effort-override-and-diagnostics',
+      dynamic: true,
+      members: [
+        { member_id: 'codex_w', role: 'verifier', driver: 'codex', model: 'gpt-6.3-astra', effort: 'high', mode: 'readonly' },
+        { member_id: 'claude_w', role: 'verifier', driver: 'claude', model: 'opus', effort: 'high', mode: 'readonly' },
+        { member_id: 'agy_w', role: 'verifier', driver: 'agy', model: 'gemini-4-neon-xhigh', effort: null, mode: 'readonly' },
+      ],
+    });
+    assert.equal(init.isError, false, JSON.stringify(init.body));
+    const swarmId = init.body.swarm_id as string;
+
+    // 1. Transient effort override on swarm_dispatch passes flag, exposes timing/effort metadata, and NEVER mutates DB members.effort.
+    const d1 = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'codex_w',
+      prompt: 'quick check',
+      effort: 'medium',
+      readonly: true,
+    });
+    assert.equal(d1.isError, false, JSON.stringify(d1.body));
+    assert.equal(d1.body.effective_effort, 'medium');
+    assert.equal(d1.body.effort_source, 'explicit');
+    assert.equal(d1.body.effort_override, true);
+    assert.equal(d1.body.model, 'gpt-6.3-astra');
+    assert.ok(typeof d1.body.elapsed_ms === 'number');
+    assert.ok(typeof d1.body.timing?.driver_ms === 'number');
+    assert.ok(typeof d1.body.timing?.setup_ms === 'number');
+    assert.ok(typeof d1.body.timing?.first_output_ms === 'number');
+    assert.ok(d1.body.timing.stdout_bytes > 0);
+
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    t.after(() => { if (db.isOpen) db.close(); });
+    assert.equal(getMember(db, swarmId, 'codex_w').effort, 'high', 'DB default effort must remain unchanged');
+
+    const readLogs = () => existsSync(argsLog)
+      ? readFileSync(argsLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as { bin: string; argv: string[] })
+      : [];
+    assert.ok(readLogs().at(-1)!.argv.includes('model_reasoning_effort="medium"'));
+
+    // 2. While working with effort override, swarm_status surfaces active_effort/effective_effort without overwriting default effort.
+    const started = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'codex_w',
+      prompt: 'HOLD_SLOW',
+      effort: 'low',
+      readonly: true,
+      wait_ms: 1_000,
+    });
+    assert.equal(started.body.status, 'working');
+    assert.equal(started.body.effective_effort, 'low');
+    assert.equal(started.body.effort_override, true);
+    assert.ok(typeof started.body.remaining_timeout_ms === 'number');
+
+    const liveStatus = await call('swarm_status', { swarm_id: swarmId });
+    const liveCodex = liveStatus.body.members.find((m: any) => m.member_id === 'codex_w');
+    assert.equal(liveCodex.effort, 'high');
+    assert.equal(liveCodex.active_effort, 'low');
+    assert.equal(liveCodex.effective_effort, 'low');
+    assert.equal(liveCodex.effort_override, true);
+
+    await call('swarm_wait', { swarm_id: swarmId, member_id: 'codex_w', timeout_ms: 10_000 });
+
+    // 3. Upfront rejection for invalid effort and AGY embedded-effort conflict (zero spawns).
+    const beforeInvalid = readLogs().length;
+    const badClaude = await call('swarm_dispatch', {
+      swarm_id: swarmId, member_id: 'claude_w', prompt: 'x', effort: 'ultra', readonly: true,
+    });
+    assert.equal(badClaude.isError, true);
+    assert.equal(badClaude.body.code, 'INVALID_ARGUMENT');
+
+    const badAgy = await call('swarm_dispatch', {
+      swarm_id: swarmId, member_id: 'agy_w', prompt: 'x', effort: 'medium', readonly: true,
+    });
+    assert.equal(badAgy.isError, true);
+    assert.equal(badAgy.body.code, 'INVALID_ARGUMENT');
+    assert.equal(readLogs().length, beforeInvalid);
+
+    // 4. swarm_blind_round: shared effort conflicts with agy_w atomically (0 spawns), while per-member efforts map succeeds!
+    const badBlind = await call('swarm_blind_round', {
+      swarm_id: swarmId,
+      blind_group: 'g-bad',
+      prompts: { codex_w: 'a', agy_w: 'b' },
+      effort: 'medium',
+    });
+    assert.equal(badBlind.isError, true);
+    assert.equal(badBlind.body.code, 'INVALID_ARGUMENT');
+    assert.equal(readLogs().length, beforeInvalid, 'atomic upfront validation must spawn 0 members on failure');
+
+    const badKeyBlind = await call('swarm_blind_round', {
+      swarm_id: swarmId,
+      blind_group: 'g-bad-key',
+      prompts: { codex_w: 'a', agy_w: 'b' },
+      efforts: { claude_w: 'low' },
+    });
+    assert.equal(badKeyBlind.isError, true);
+    assert.equal(badKeyBlind.body.code, 'INVALID_ARGUMENT');
+
+    const okBlind = await call('swarm_blind_round', {
+      swarm_id: swarmId,
+      blind_group: 'g-ok',
+      prompts: { codex_w: 'a', agy_w: 'b' },
+      efforts: { codex_w: 'medium' },
+    });
+    assert.equal(okBlind.isError, false, JSON.stringify(okBlind.body));
+    const blindLogs = readLogs().slice(beforeInvalid);
+    const blindCodex = blindLogs.find(e => e.bin === 'codex')!;
+    const blindAgy = blindLogs.find(e => e.bin === 'agy')!;
+    assert.ok(blindCodex.argv.includes('model_reasoning_effort="medium"'));
+    assert.ok(!blindAgy.argv.includes('--effort'));
+
+    // 5. swarm_resume_feedback: atomic rollback on invalid effort + per-member efforts override on resume.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'claude_w', prompt: 'seed session', readonly: true });
+    const fbCountBefore = Number(db.prepare("SELECT COUNT(*) n FROM board_events WHERE swarm_id = ? AND event_type = 'user_feedback'").get(swarmId)?.n ?? 0);
+    const badFb = await call('swarm_resume_feedback', {
+      swarm_id: swarmId,
+      member_ids: ['codex_w', 'claude_w'],
+      summary: 's',
+      user_verbatim: 'u',
+      efforts: { codex_w: 'low', claude_w: 'ultra' },
+    });
+    assert.equal(badFb.isError, true);
+    assert.equal(badFb.body.code, 'INVALID_ARGUMENT');
+    assert.equal(
+      Number(db.prepare("SELECT COUNT(*) n FROM board_events WHERE swarm_id = ? AND event_type = 'user_feedback'").get(swarmId)?.n ?? 0),
+      fbCountBefore,
+      'failed effort validation must roll back user_feedback event',
+    );
+
+    const logsBeforeFb = readLogs().length;
+    const okFb = await call('swarm_resume_feedback', {
+      swarm_id: swarmId,
+      member_ids: ['codex_w', 'claude_w'],
+      summary: 'summary',
+      user_verbatim: 'verbatim',
+      efforts: { codex_w: 'low', claude_w: 'medium' },
+    });
+    assert.equal(okFb.isError, false, JSON.stringify(okFb.body));
+    const fbLogs = readLogs().slice(logsBeforeFb);
+    const fbCodex = fbLogs.find(e => e.bin === 'codex')!;
+    const fbClaude = fbLogs.find(e => e.bin === 'claude')!;
+    assert.ok(fbCodex.argv.includes('resume'));
+    assert.ok(fbCodex.argv.includes('model_reasoning_effort="low"'));
+    assert.equal(fbClaude.argv[fbClaude.argv.indexOf('--effort') + 1], 'medium');
+    assert.equal(getMember(db, swarmId, 'codex_w').effort, 'high');
+    assert.equal(getMember(db, swarmId, 'claude_w').effort, 'high');
+
+    // 6. DRIVER_TIMEOUT diagnostics preserve last_activity, effective_effort, timing breakdown, and lower-effort hint.
+    const timedOut = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'codex_w',
+      prompt: 'HANG_TIMEOUT',
+      effort: 'xhigh',
+      readonly: true,
+      timeout_ms: 5_000,
+    });
+    assert.equal(timedOut.isError, true);
+    assert.equal(timedOut.body.code, 'DRIVER_TIMEOUT');
+    const det = timedOut.body.details;
+    assert.equal(det.effective_effort, 'xhigh');
+    assert.equal(det.effort_source, 'explicit');
+    assert.equal(det.effort_override, true);
+    assert.equal(det.timeout_ms, 5_000);
+    assert.equal(det.last_activity?.text, 'Running npm test');
+    assert.equal(det.last_activity?.kind, 'tool');
+    assert.ok(typeof det.timing?.total_ms === 'number' && det.timing.total_ms >= 5_000);
+    assert.ok(typeof det.timing?.setup_ms === 'number');
+    assert.ok(typeof det.timing?.driver_ms === 'number');
+    assert.ok(typeof det.timing?.first_output_ms === 'number');
+    assert.equal(det.timing.timeout_ms, 5_000);
+    assert.match(det.hint, /effective_effort="xhigh".*effort/i);
+  });
+});
+
+test('P2-1: runner injects V1/V2 verifier contract preamble only for fresh non-blind verifier dispatches', { timeout: 30000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+
+  const promptLog = join(root, '.x-swarm/verifier-prompts.jsonl');
+  const fakeClaude = `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+const prompt = argv.at(-1) ?? '';
+appendFileSync(${JSON.stringify(promptLog)}, JSON.stringify({ prompt, resumed: argv.includes('--resume') }) + '\\n');
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'v-sess', result: 'OK' }));
+`;
+  const binDir = makeFakeBin(t, 'claude', fakeClaude);
+
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }, async (call) => {
+    const init = await call('swarm_init', {
+      goal: 'verifier-preamble-check',
+      dynamic: true,
+      members: [
+        { member_id: 'v1', role: 'verifier', driver: 'claude', mode: 'readonly' },
+        { member_id: 'v2', role: 'verifier', driver: 'claude', mode: 'verify' },
+        { member_id: 'w1', role: 'worker', driver: 'claude', mode: 'write' },
+      ],
+    });
+    const swarmId = init.body.swarm_id as string;
+
+    // 1. Fresh V1 readonly -> V1 contract preamble injected.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'v1', prompt: 'AUDIT_V1', readonly: true });
+    // 2. Fresh V2 verify -> V2 contract preamble injected.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'v2', prompt: 'VERIFY_V2' });
+    // 3. Resumed V1 -> NO preamble injected.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'v1', prompt: 'FOLLOWUP_V1', readonly: true, resume: true });
+    // 4. Blind round on verifiers -> NO preamble injected.
+    await call('swarm_blind_round', { swarm_id: swarmId, blind_group: 'bg', prompts: { v1: 'BLIND_V1', v2: 'BLIND_V2' } });
+    // 5. Worker (readonly) -> NO preamble injected.
+    await call('swarm_dispatch', { swarm_id: swarmId, member_id: 'w1', prompt: 'WORKER_PLAN', readonly: true });
+
+    const records = readFileSync(promptLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { prompt: string; resumed: boolean });
+    assert.equal(records.length, 6);
+
+    const v1Fresh = records.find(r => r.prompt.includes('AUDIT_V1'))!;
+    assert.match(v1Fresh.prompt, /^\[x-swarm verifier contract · V1 readonly\]/);
+    assert.match(v1Fresh.prompt, /Critical\/Blocking/);
+    assert.match(v1Fresh.prompt, /cast_verdict/);
+
+    const v2Fresh = records.find(r => r.prompt.includes('VERIFY_V2'))!;
+    assert.match(v2Fresh.prompt, /^\[x-swarm verifier contract · V2 verify\]/);
+    assert.match(v2Fresh.prompt, /Suggestion\/Minor/);
+    assert.match(v2Fresh.prompt, /do NOT block approval/);
+
+    const v1Resume = records.find(r => r.prompt.includes('FOLLOWUP_V1'))!;
+    assert.equal(v1Resume.resumed, true);
+    assert.doesNotMatch(v1Resume.prompt, /\[x-swarm verifier contract/);
+
+    const blindRecs = records.filter(r => r.prompt.includes('BLIND_V'));
+    assert.equal(blindRecs.length, 2);
+    for (const r of blindRecs) assert.doesNotMatch(r.prompt, /\[x-swarm verifier contract/);
+
+    const workerRec = records.find(r => r.prompt.includes('WORKER_PLAN'))!;
+    assert.doesNotMatch(workerRec.prompt, /\[x-swarm verifier contract/);
+  });
+});
