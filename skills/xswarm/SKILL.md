@@ -27,8 +27,7 @@ disable-model-invocation: true
 - `threads: [{id, title, goal?, tasks: [成员 ID]}]`，按交付成果分 1~6 条工作线。
 
 运行状态、阻塞、裁决与进度只看消息板，不写入计划，也不增设 narrator。
-仅在 Antigravity Desktop App / Mobile 中且插件已启用运行时，建队或续办首次公示编队可附一次
-[X-Swarm](sidecar://x-swarm/xswarm_panel/) 打开看板；CLI 不输出。
+**启动即展示面板入口**：在 Antigravity Desktop App / Mobile 中（非纯终端 CLI），调用 `swarm_init` 建队或续办首次调用 `swarm_status` 后，**务必在给用户的首条进度消息中单独一行原样输出** `[Open the X-Swarm UI](sidecar://x-swarm/xswarm_panel/)`（每次启动或续办只输出一次，不重复刷屏；纯终端 CLI 不输出）。
 
 ## 1 · DESIGN_BLIND
 

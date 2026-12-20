@@ -40,6 +40,9 @@ function bindMember() {
 
 const member = process.argv.slice(2).includes('--coordinator') ? null : bindMember();
 const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo_root/.x-swarm/board.db 已有 ACTIVE Swarm 时调用；严禁普通对话自行 swarm_init 或拉起外部 CLI 消耗配额。';
+const XSWARM_UI_URL = 'sidecar://x-swarm/xswarm_panel/';
+const XSWARM_UI_LINK = `[Open the X-Swarm UI](${XSWARM_UI_URL})`;
+const XSWARM_UI_HINT = '在 Antigravity Desktop App / Mobile 中，请在启动后的首条进度消息中单独一行输出 ui_link（一次即可，不重复刷屏）；纯终端 CLI 勿输出。';
 const text = z.string().trim().min(1);
 const timeoutMs = z.int().min(5_000).max(600_000).optional();
 const waitMsSchema = z.int().min(1_000).max(MCP_SAFE_WAIT_MS).optional();
@@ -918,6 +921,8 @@ async function coordinate(name: string, args: unknown) {
         status: 'ACTIVE',
         breaker_limits: getSwarmBreakerLimits(created.config_json),
         agent_pool: agentPool,
+        ui_link: XSWARM_UI_LINK,
+        ui_hint: XSWARM_UI_HINT,
       };
     }
     const swarmId = swarm_id ?? db.prepare('SELECT id FROM swarms ORDER BY updated_at DESC, rowid DESC LIMIT 1').get()?.id;
@@ -970,6 +975,7 @@ async function coordinate(name: string, args: unknown) {
         breaker_limits: getSwarmBreakerLimits(swarm.config_json),
         members,
         agent_pool,
+        ui_link: XSWARM_UI_LINK,
       };
     }
     if (name === 'swarm_wait') {

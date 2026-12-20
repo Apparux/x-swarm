@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { assertClean, createMcpClient, git, initRepo, peer, trackChildren } from './helpers.ts';
@@ -301,14 +301,20 @@ test('swarm_init defaults to dynamic coordinator-only and routes members flexibl
     // Omitting `dynamic` now defaults to dynamic coordinator-only (no hardcoded default-ultra members)
     const init = await call('swarm_init', { goal: 'full-stack feature' });
     assert.equal(init.status, 'ACTIVE');
+    assert.equal(init.ui_link, '[Open the X-Swarm UI](sidecar://x-swarm/xswarm_panel/)');
+    assert.equal(typeof init.ui_hint, 'string');
+    assert.ok(init.ui_hint.includes('ui_link'));
     assert.deepEqual(init.agent_pool.map((p: { id: string }) => p.id), ['opus-lead', 'gemini-fe', 'gpt-be']);
     const status = await call('swarm_status', { swarm_id: init.swarm_id });
     assert.equal(status.preset_name, 'dynamic');
+    assert.equal(status.ui_link, '[Open the X-Swarm UI](sidecar://x-swarm/xswarm_panel/)');
     assert.equal(status.members.length, 1);
     assert.equal(status.members[0].member_id, 'coordinator');
     assert.equal(status.members[0].driver, 'claude');
     assert.equal(status.members[0].model, 'opus');
     assert.deepEqual(status.agent_pool.map((p: { id: string }) => p.id), ['opus-lead', 'gemini-fe', 'gpt-be']);
+    assert.ok(readFileSync(resolve('skills/xswarm/SKILL.md'), 'utf8').includes('[Open the X-Swarm UI](sidecar://x-swarm/xswarm_panel/)'));
+    assert.ok(readFileSync(resolve('rules/gatekeeper.md'), 'utf8').includes('[Open the X-Swarm UI](sidecar://x-swarm/xswarm_panel/)'));
 
     // Spawn 2 parallel Gemini frontend workers + 1 GPT backend worker + 2 distinct Verifiers flexibly
     const fe1 = await call('add_member', { swarm_id: init.swarm_id, member_id: 'fe_nav', role: 'worker', profile_id: 'gemini-fe' });

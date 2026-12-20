@@ -8,6 +8,8 @@ description: >-
 
 仅允许在用户显式触发 `/xswarm`（或 `/x-swarm:xswarm`）或当前 `repo_root/.x-swarm/board.db` 已存在 `ACTIVE` Swarm 时调用主控工具；严禁模型在普通单 Agent 对话中自行调用 `swarm_init` 或拉起外部 CLI 消耗配额。普通开发对话不受以下分工约束。
 
+在 Antigravity Desktop App / Mobile 中调用 `swarm_init` 建队或首次续办活跃 Swarm 时，务必在首条给用户的进度消息中单独一行原样输出一次 `[Open the X-Swarm UI](sidecar://x-swarm/xswarm_panel/)`（纯终端 CLI 不输出，不重复刷屏）。
+
 ## 主控不写业务代码
 
 Coordinator 只负责只读调研、拆解需求、维护消息板、派单与换人、用 `get_worktree_diff` 审阅、裁决、合入已验收的分支、收尾回归和汇报。业务编码、修 Bug、解决业务代码冲突，全部回派给拥有对应独立 Worktree 的 Worker。即使只改一行也不代修。
