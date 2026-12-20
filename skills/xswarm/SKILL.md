@@ -18,9 +18,9 @@ disable-model-invocation: true
    - **按次 `effort` 覆盖（不改成员默认配置）**：`swarm_dispatch` 支持可选 `effort`，`swarm_blind_round` / `swarm_resume_feedback` 支持 `effort` 或按成员 `efforts` 映射。初始复杂架构/盲思起稿/首次实现/首轮深度审查推荐 `xhigh` 或 `high`；R2/R3 针对性复审与 V2 测试回归优先用 `medium` 或 `high` 以降低 `DRIVER_TIMEOUT` 与配额浪费。注意：带内嵌强度后缀的 `agy` 模型（如 `gemini-4-neon-xhigh`）会拒绝冲突的 `--effort`，对其省略覆盖或在跨厂商并发轮改用 `efforts` 按成员指定。
    - `resume: true` **仅适用于同阶段、同目录的短距返工或追问**（如 `EXECUTION` 同 Worktree 续跑/返工）；**跨阶段（如 `PRE_AUDIT` → `FINAL_AUDIT`）或变更 `target_member_id`（切换工作目录）时，优先开启全新会话**（省略 `resume` 或传 `resume: false`），速度与稳定性显著更优。
    - `swarm_dispatch` 默认 `record_on_board: true`（建议同步传 `stage` 与 `round`）：若子代理本轮未自行调用 `board_post`，服务端会自动将其最终回复记入消息板（超过 64 KiB 自动截断并将全文落盘至 `.x-swarm/runtime/<member_id>/reports/`）并返回 `event_id`；若子代理已发帖则直接返回其 `event_id`。主控在 `cast_verdict` 时可直接以该 `event_id` 作为 `finding_ref`（如 `event#12:FIN-1`），无需手动搬运摘要。
-5. **Codex 沙箱与 Worktree / 本地回环权限**：
-   - 默认（Codex v2 权限 + `--enable network_proxy`）：Codex `write` 自动仅放行当前隔离 Worktree 必需的最小 Git 元数据写路径（`.git/worktrees/<wt>`、`.git/objects` 及当前分支 ref/reflog，不放行主工作区、`.git/hooks`、`.git/config` 或 `refs/heads/main`），Worker 可在隔离 Worktree 内直接 `git add` / `git commit`；`write` 与 `verify` 均启用仅限本地回环（`127.0.0.1` / `localhost`）绑定（`mode="limited"`、`allow_local_binding=true`），外网仍被阻断且 `verify` 维持 OS 只读 + 事后零污染校验。
-   - 兼容降级：`network_proxy` 为 Codex 实验特性（需 `codex-cli >= 0.179`）。旧版 Codex CLI 可设环境变量 `XSWARM_CODEX_SANDBOX_COMPAT=legacy`（通过 `sandbox_workspace_write.writable_roots` 保留 `write` 下的 Worktree Git 写入，但 Codex `verify` 不支持本地回环绑定——此时将依赖本地端口监听的 V2 `verify` 任务路由给 `claude` 或 `agy` 候选，并在 Brief 中提醒子代理遇到受限端口勿反复探测）。
+5. **跨厂商沙箱兼容与 Worktree / 本地回环权限**：
+   - **Codex 版本无关探测与 fail-closed 自动降级**（`XSWARM_CODEX_SANDBOX_COMPAT=auto|v2|legacy`，默认 `auto`，零硬编码版本号）：按当前 `codex` 二进制动态探测 `codex features` 配置加载器并按二进制缓存；仅正向验证 `network_proxy` 生效时启用 v2 最小权限（`write` 仅放行当前 Worktree 与最小关联 `.git` 元数据路径——`.git/worktrees/<wt>`、`.git/objects`、当前分支 ref/reflog，阻断主工作区、`.git/hooks`、`.git/config` 与 `refs/heads/main`；`write`/`verify` 仅放行 `127.0.0.1`/`localhost` 回环绑定 `mode="limited"`、`allow_local_binding=true` 且阻断外网，`verify` 维持 OS 只读 + 事后零污染校验）。若无法正向确认 `network_proxy` 生效则 **fail-closed 降级为 `legacy`**（绝不误开无限制外网）；启动期无输出即因 v2 参数/配置报错时亦自动降级 `legacy` 重试一次并缓存（通过 `sandbox_workspace_write.writable_roots` 保留 Worktree Git 提交）。若 Codex 降级到 `legacy`（无生效 `network_proxy`），将依赖本地端口监听的 V2 `verify` 任务路由给 `claude` 或 `agy` 候选，并在 Brief 中提醒遇到受限端口勿反复探测。
+   - **Claude Code / AGY 沙箱与版本兼容**：`claude`（`write`/`verify`）透传增量 `--settings` JSON（`sandbox.network.allowLocalBinding: true`，`write` 另含最小关联 `.git` 的 `sandbox.filesystem.allowWrite`）且不强制设置 `sandbox.enabled`，兼容用户在 `~/.claude/settings.json` 自启 OS 沙箱，若 CLI 拒绝 `--settings` 自动去掉重试一次并缓存；`agy` `readonly` 显式拒绝 `write_file(*)`、`edit_file(*)` 与 `command(*)`（与 `verify` 写禁令一致），旧版缺少 `--effort` 时自动降级重试。
 
 建队后及目标、分工变更时，主控更新 `<repo_root>/.x-swarm/plan.json`（UTF-8，≤ 64 KiB）。只写：
 - `goal: {title, line?}` 与 `tasks: {成员 ID: 一句话职责}`；
@@ -44,7 +44,7 @@ disable-model-invocation: true
 
 单模块、共享接口强依赖或 1~3 个强关联文件默认只派 **1 名最擅长该领域的 Worker**。仅在边界无重叠时按模块动态 `add_member(..., profile_id=...)` 并行派 **2~N 名对口 Worker**（例如前端模块派 Gemini 候选、后端模块派 GPT/Codex 候选；人数按模块拆解决定，不照搬候选池条数）。每份 Brief 写明 `Owned paths`、`Forbidden paths`、验收命令和提交要求，同一文件只归一人。
 
-用 `swarm_dispatch(member_id=..., stage="EXECUTION", prompt=..., keepWorktree=true)` 在独立 Worktree 施工（Codex Worker 默认可直接在 Worktree 内 `git add` / `git commit` 与监听本地回环测试；首次施工可用 `high`/`xhigh`，返工修复优先 `medium`/`high`）；并行派单或超过 2 分钟的长任务配合 `timeout_ms`（如 360000）与 `swarm_wait(member_ids=[...], mode="any")` 分段等待。透传用户补充要求时用 `swarm_resume_feedback(member_ids=[...], summary=..., user_verbatim=...)`（可附 `effort`/`efforts`），保留原话；同目录普通返工或超时续完提交用 `swarm_dispatch(resume=true, keepWorktree=true, ...)`。所有已派 Worker 完成提交、自测通过并报告提交号与结果，才进入终审。
+用 `swarm_dispatch(member_id=..., stage="EXECUTION", prompt=..., keepWorktree=true)` 在独立 Worktree 施工（Codex / Claude 沙箱均自动适配 Worktree 内 `git add` / `git commit` 与本地回环测试；首次施工可用 `high`/`xhigh`，返工修复优先 `medium`/`high`）；并行派单或超过 2 分钟的长任务配合 `timeout_ms`（如 360000）与 `swarm_wait(member_ids=[...], mode="any")` 分段等待。透传用户补充要求时用 `swarm_resume_feedback(member_ids=[...], summary=..., user_verbatim=...)`（可附 `effort`/`efforts`），保留原话；同目录普通返工或超时续完提交用 `swarm_dispatch(resume=true, keepWorktree=true, ...)`。所有已派 Worker 完成提交、自测通过并报告提交号与结果，才进入终审。
 
 ## 4 · FINAL_AUDIT
 

@@ -40,8 +40,8 @@
     - **`verify`（V2 测试回归验证）**：传 `target_member_id` 直接瞄准指定 Worker 的 Worktree 执行真实测试/构建/类型检查，在三家 CLI 层面禁止编辑业务代码，并前后快照 `HEAD` 与 `git status` 自动核验工作区零污染（`workspace_modified: false`）；当生产代码零确认缺陷且测试通过时，纯测试加固/覆盖率建议必须标注 `Suggestion`/`Minor` 并判 `DEFER`，不阻塞 `APPROVE`。
   - **四态裁决、同轮合批与自动熔断**：主控按严重度逐条签发 `ACCEPT_FIX`（实证 `Critical`/`Blocking`）、`REJECT_OVERENGINEERING`、`DEFER`（有效 `Suggestion`/`Minor`，不计熔断）与 `APPROVE`；同一份 Diff 的 V1+V2 发现归入同一 `round` 只计 1 轮。同一阶段累计 `ACCEPT_FIX` 达到上限（默认 `3` 个不同轮次，可在 `swarm_init` 按需配置 `pre_audit_max_rounds` / `final_audit_max_rounds` `1..10`，严禁绕过真实缺陷熔断）自动置 `HALTED` 并阻止后续派单。
   - **Stop Hook 强门禁**：[hooks/stop-audit-check.mjs](hooks/stop-audit-check.mjs) 拦截缺少 `PRE_AUDIT APPROVE`、`FINAL_AUDIT APPROVE`、未清理 Worktree 或未调用 `swarm_finish` 的提前收尾。
-- **独立 Git Worktree 并行隔离、Codex 精细沙箱与安全合入**
-  - 每个 `write` 施工者独占 `.x-swarm/wt/<swarm_id>/<member_id>` 目录与 `x-swarm/<swarm_id>/<member_id>` 分支，并行编码零冲突。Codex `write` 模式自动放行最小化的关联 Worktree Git 元数据路径（`.git/worktrees/<wt>`、`.git/objects` 与当前分支 ref/reflog，不放行主工作区、`.git/hooks`、`.git/config` 或 `refs/heads/main`），可直接完成 `git add` / `git commit`。
+- **独立 Git Worktree 并行隔离、版本无关跨厂商沙箱与安全合入**
+  - 每个 `write` 施工者独占 `.x-swarm/wt/<swarm_id>/<member_id>` 目录与 `x-swarm/<swarm_id>/<member_id>` 分支，并行编码零冲突。Codex（通过运行时能力探测与 fail-closed 自动降级）与自启 OS 沙箱的 Claude Code 均自动放行最小化的关联 Worktree Git 元数据路径（`.git/worktrees/<wt>`、`.git/objects` 与当前分支 ref/reflog，不放行主工作区、`.git/hooks`、`.git/config` 或 `refs/heads/main`）及本地回环测试，可直接完成 `git add` / `git commit`。
   - `swarm_finish` 强校验两阶段主控批准、工作区干净，以及分支已 `git merge` 或补丁等价 `git cherry-pick` 到目标分支，确认无误后才清理 Worktree 并标记 `COMPLETED`。
 - **零 Token 空闲等待、多成员 `swarm_wait` 与 `@mention` 精准续聊**
   - 子代理单轮完成即退出进程（0 空闲 Token、无常驻轮询守护进程），通过 `session_id`（`agy --conversation` / `claude --resume` / `codex exec resume`）精准续接原上下文。
@@ -108,7 +108,7 @@
 |---|---|---|
 | **1. `DESIGN_BLIND`** | 跨厂商并行盲思独立起稿 | 草案在 SQLite 中保持 `blind_locked = 1`，全员交齐前同伴不可见；支持按次 `effort`/`efforts` 覆盖与多成员 `swarm_wait(member_ids=[...])`；齐稿后原子 `blind_reveal` 开牌。 |
 | **2. `PRE_AUDIT`** | 写代码前进行对抗式方案预审 | V1 只读红队按严重度举证；主控逐条 `cast_verdict`（同轮合批计 1 轮，非阻塞 `Suggestion`/`Minor` 判 `DEFER` 不计熔断），未获主控 `PRE_AUDIT APPROVE` 前禁止派发写任务。 |
-| **3. `EXECUTION`** | 独立 Git Worktree 并行编码 | 每名写成员独占 `.x-swarm/wt/<swarm_id>/<member_id>`（Codex 默认具备最小化 Worktree Git 提交与本地回环测试权限）；并发派单配合 `swarm_wait(member_ids=[...], mode="any")`；用户补充意见经 `swarm_resume_feedback` 逐字透传。 |
+| **3. `EXECUTION`** | 独立 Git Worktree 并行编码 | 每名写成员独占 `.x-swarm/wt/<swarm_id>/<member_id>`（自动适配 Codex 能力探测降级与 Claude Code OS 沙箱，支持最小化 Worktree Git 提交与本地回环测试）；并发派单配合 `swarm_wait(member_ids=[...], mode="any")`；用户补充意见经 `swarm_resume_feedback` 逐字透传。 |
 | **4. `FINAL_AUDIT`** | 真实 Diff 静态红队（V1）+ 测试回归（V2） | V1 证伪生产缺陷/契约/安全问题，V2 传 `target_member_id` 在目标 Worktree 跑真实回归并校零污染（零生产缺陷的纯测试加固建议标 `Suggestion`/`Minor` 判 `DEFER`，不阻塞放行）；同 Diff 的 V1+V2 归同轮裁决，须在有效预审后签发主控 `FINAL_AUDIT APPROVE`。 |
 | **5. `COMPLETED`** | 合入目标分支、跑回归并清理 | `swarm_finish` 校验两阶段批准、分支已合并且工作区干净后再清理 Worktree；任一阶段 `ACCEPT_FIX` 达到上限（默认 `3` 轮，可在 `swarm_init` 配置 `pre_audit_max_rounds`/`final_audit_max_rounds`）即自动 `HALTED` 交还人工决策。 |
 
@@ -376,7 +376,10 @@ npm run smoke
 - **凭据零泄露**：本机配置探测仅按白名单读取模型与思考强度相关键，绝不读取或暴露 API Key、Auth Token 或自定义代理地址。
 - **文件系统与 SQLite 安全**：防软链安全读取（`O_NOFOLLOW`、`nlink === 1`），Worktree 路径严格约束在 `.x-swarm/wt/` 内部，无活跃 WAL 时以只读 `immutable=1` 读取避免污染磁盘。
 - **非破坏性清理**：`swarm_finish` 拒绝清理脏目录或未合入分支，只有在核验 `merge` 或补丁等价 `cherry-pick` 后才会移除 Worktree 与分支。
-- **Codex 最小权限沙箱与兼容降级**：
-  - `write` 模式通过 Codex v2 权限与 `--enable network_proxy` 仅开放当前 Worktree 目录及最小关联 Git 元数据写路径（`.git/worktrees/<wt>`、`.git/objects` 与当前分支 ref/reflog），严格阻断主工作区、`.git/hooks`、`.git/config` 与 `refs/heads/main`；同时仅开放本地回环绑定（`127.0.0.1` / `localhost`，`mode="limited"`、`allow_local_binding=true`）并阻断外网访问。
-  - `verify` 模式保持 OS 只读 + 仅限本地回环绑定 + 阻断外网，并叠加事后工作区零污染快照校验；`readonly` 模式保持严格 OS 只读且禁用网络。
-  - **旧版 Codex CLI 兼容**：`network_proxy` 为 Codex 实验特性（需 `codex-cli >= 0.179`）。若使用旧版 Codex CLI，可设置 `XSWARM_CODEX_SANDBOX_COMPAT=legacy`（通过 `sandbox_workspace_write.writable_roots` 保留 `write` 下的 Worktree Git 提交能力，但 Codex `verify` 不支持本地回环绑定——此时建议将需要监听本地端口的 V2 测试回归派给 `claude` 或 `agy` 候选）。
+- **版本无关的 Codex 最小权限沙箱与 fail-closed 自动降级**：
+  - **零硬编码版本号的运行时能力探测**（`XSWARM_CODEX_SANDBOX_COMPAT=auto|v2|legacy`，默认 `auto`）：按当前安装的 `codex` 二进制动态探测 `codex features` 配置加载器并按二进制缓存结果；仅在正向验证本地回环代理 `network_proxy` 实际生效后才启用 v2 权限，若无法正向确认则 **fail-closed 自动降级为 `legacy`**，确保绝不会在缺少 `network_proxy` 时误开无限制外网访问。
+  - **v2 最小权限边界**：`write` 模式仅开放当前 Worktree 目录及最小关联 Git 元数据写路径（`.git/worktrees/<wt>`、`.git/objects` 与当前分支 ref/reflog），严格阻断主工作区、`.git/hooks`、`.git/config` 与 `refs/heads/main`，同时仅开放本地回环绑定（`127.0.0.1` / `localhost`，`mode="limited"`、`allow_local_binding=true`）并阻断外网；`verify` 模式保持 OS 只读 + 仅限本地回环绑定 + 阻断外网，并叠加事后工作区零污染快照校验；`readonly` 模式保持严格 OS 只读且禁用网络。
+  - **运行时响应式降级与路由建议**：在 `auto` 模式下，若旧版或未来版本 Codex CLI 在启动期产出任何输出前拒绝 v2 参数或配置，`x-swarm` 会自动以 `legacy` 模式重试一次并缓存降级结果（通过 `sandbox_workspace_write.writable_roots` 保留 `write` 下的关联 Worktree Git 提交能力）。当 Codex 降级到 `legacy`（无生效的 `network_proxy`，`verify` 无法监听本地回环端口）时，建议将依赖本地回环的 V2 `verify` 测试回归路由给 `claude` 或 `agy` 候选。
+- **Claude Code OS 沙箱与 AGY CLI 版本兼容**：
+  - **Claude Code**：`write` 与 `verify` 模式透传增量 `--settings` JSON（`sandbox.network.allowLocalBinding: true`，`write` 模式另在 `sandbox.filesystem.allowWrite` 中加入当前关联 Worktree 必需的最小 `.git` 路径），且**不强制开启 `sandbox.enabled`**；当用户在 `~/.claude/settings.json` 中启用了 Claude Code 的 OS 沙箱时，仍可无缝完成 Worktree Git 提交与 localhost 测试。若旧版或新版 Claude CLI 拒绝 `--settings`，`x-swarm` 会自动去掉 `--settings` 重试一次并缓存降级。
+  - **Antigravity CLI（`agy`）**：`readonly` 模式在权限规则中显式拒绝 `write_file(*)`、`edit_file(*)` 与 `command(*)`（与 `verify` 模式的文件写入禁令保持一致）；若旧版 `agy` CLI 不支持 `--effort` 参数，启动失败后会自动去掉 `--effort` 降级重试并缓存。
