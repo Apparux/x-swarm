@@ -128,14 +128,22 @@ export function validateDispatchEffort(driver: DriverName, model: string | null,
   }
 }
 
-function buildVerifierContractPreamble(mode: DriverMode): string | null {
+export function buildVerifierContractPreamble(mode: DriverMode, round = 1): string | null {
   if (mode === 'readonly') {
-    return [
+    const normalizedRound = Number.isFinite(round) && round >= 1 ? Math.trunc(round) : 1;
+    const lines = [
       '[x-swarm verifier contract · V1 readonly]',
       '- Scope: falsify production code/plan defects, contract/API violations, and security/concurrency/data-loss bugs with exact file, line, and reproduction evidence.',
-      '- Severity: tag every finding as `Critical/Blocking` or `Suggestion/Minor`; keep non-blocking polish/hardening as `Suggestion/Minor`.',
+      '- Severity redline: tag every finding as `Critical/Blocking` or `Suggestion/Minor`. A `Critical/Blocking` finding MUST be a reproducible production failure, contract/API violation, data corruption, or real external/untrusted-surface privilege escalation. NEVER tag browser/OS/language standard spec behavior (e.g., HTML5 `<textarea>` CRLF→LF normalization), non-native bypasses outside normal user paths, or stacked local trusted-ops misconfigurations as `Critical/Blocking` (tag `Suggestion/Minor`).',
+      '- R2+ convergence rule: in re-audit round R2+, ONLY unclosed prior ACCEPT_FIX items or newly introduced regressions may be tagged `Critical/Blocking`; tag newly discovered edge hardening `Suggestion/Minor`.',
       '- Constraints: read-only inspection only — do NOT run shell commands, modify files, or call `cast_verdict` (coordinator casts verdicts).',
-    ].join('\n');
+    ];
+    if (normalizedRound >= 2) {
+      lines.push(
+        `- [R${normalizedRound} convergence guard]: This is re-audit round R${normalizedRound}. ONLY unclosed prior ACCEPT_FIX items or regressions newly introduced by this fix may be tagged \`Critical/Blocking\`; do NOT peel the onion by inventing lower-probability theoretical variants of already-closed issues (tag any new edge hardening \`Suggestion/Minor\`).`,
+      );
+    }
+    return lines.join('\n');
   }
   if (mode === 'verify') {
     return [
@@ -503,7 +511,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       writeActivity(activity);
     };
     const verifierPreamble = member.role === 'verifier' && !opts.blind && !opts.resume
-      ? buildVerifierContractPreamble(mode)
+      ? buildVerifierContractPreamble(mode, opts.round ?? 1)
       : null;
     const effectivePrompt = verifierPreamble ? `${verifierPreamble}\n\n${prompt}` : prompt;
     telemetry.setup_ms = Math.max(0, Date.now() - startedAt);

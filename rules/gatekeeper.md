@@ -21,6 +21,11 @@ Coordinator 只负责只读调研、拆解需求、维护消息板、派单与�
 ## V1 / V2 验证边界与严重度分级
 
 - **V1（`readonly` 静态红队）**：聚焦生产代码/设计方案缺陷、契约/API 违约、安全/并发/数据损坏与边界崩溃证伪，给精确文件、行号与复现路径；禁改文件、禁执行命令。
+  - **`Critical/Blocking` 硬性门槛**：必须同时满足可复现的生产功能失效、契约/API 违约、数据损坏或真实外部/非信任攻击面越权；**严禁**将以下情形标为 `Critical/Blocking`（一律标 `Suggestion`/`Minor`，主控判 `DEFER` 或 `REJECT_OVERENGINEERING`，不得判 `ACCEPT_FIX`）：
+    - 浏览器 / OS / 语言 / 标准库规范行为（例如 HTML5 `<textarea>` 将 CRLF 归一化为 LF）；
+    - 需非原生黑客手段/越过正常用户路径才能触发的理论边界；
+    - 需多重本地可信运维/管理员误操作叠加才成立的理论组合（例如同时伪造悬空符号链接 + 均不存在的大小写别名）。
+  - **R2 及以后复审轮次的“范围收敛”约束（防止剥洋葱耗尽熔断）**：R2+ 复审仅允许对两类问题标 `Critical/Blocking`：① 上一轮 `ACCEPT_FIX` 未闭环或修复不完整；② 本次修复新引入的回归缺陷。严禁每轮对已闭环旧问题继续“剥洋葱”发明更低概率理论变体消耗熔断额度（新发现的边缘加固项一律标 `Suggestion`/`Minor` 走 `DEFER`）。
 - **V2（`verify` 回归验证）**：在目标 Worktree 执行真实测试/构建/类型检查，确认零工作区污染（`workspace_modified: false`）并评估测试覆盖/变异缺口。**硬性红线**：生产代码零确认缺陷且测试通过时，纯测试加固、fixture 润色或额外覆盖建议必须标为 `Suggestion`/`Minor`，**不得阻塞 `APPROVE`**。
 - Verifier 只负责举证并标注严重度（`Critical`/`Blocking` vs `Suggestion`/`Minor`），不代主控签发 `cast_verdict`。
 
