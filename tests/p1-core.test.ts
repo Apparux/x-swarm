@@ -456,7 +456,7 @@ test('P1 #6: MCP dispatch tools expose bounded timeout_ms and return structured 
       const props = tool.inputSchema.properties as Record<string, Record<string, unknown>>;
       assert.ok(props.timeout_ms, `${toolName} missing timeout_ms property`);
       assert.equal(props.timeout_ms.minimum, 5000);
-      assert.equal(props.timeout_ms.maximum, 600000);
+      assert.equal(props.timeout_ms.maximum, 900000);
       assert.ok(!tool.inputSchema.required?.includes('timeout_ms'));
     }
 
@@ -468,7 +468,7 @@ test('P1 #6: MCP dispatch tools expose bounded timeout_ms and return structured 
     assert.equal(init.isError, false);
     const swarmId = init.body.swarm_id as string;
 
-    for (const badTimeout of [1000, 700000]) {
+    for (const badTimeout of [1000, 900001]) {
       const rejected = await call('swarm_dispatch', {
         swarm_id: swarmId,
         member_id: 'w1',
