@@ -18,6 +18,8 @@ const toggleClass = (node, cls, on) => node?.classList?.toggle?.(cls, on);
 const addClass = (node, cls) => node?.classList?.add?.(cls);
 const removeClass = (node, cls) => node?.classList?.remove?.(cls);
 const setStyle = (node, prop, val) => { if (node?.style) node.style[prop] = val; };
+const setVar = (node, name, val) => { if (val && node?.style?.setProperty) node.style.setProperty(name, val); };
+const beeColor = id => bees()?.colorOf?.(id) ?? null;
 const styled = (tag, cls, ...children) => Object.assign(el(tag, ...children), { className: cls });
 const small = text => el('small', text);
 const opt = (label, value, title = '') => {
@@ -1441,7 +1443,7 @@ function buildDefaultsEditor() {
     const cCount = enabled.filter(p => p.roles.includes('coordinator')).length;
     const wCount = enabled.filter(p => p.roles.includes('worker')).length;
     const vCount = enabled.filter(p => p.roles.includes('verifier')).length;
-    poolStats.textContent = `当前已启用 ${enabled.length} 个候选（主控 ${cCount} · Worker ${wCount} · Verifier ${vCount}）— 实际派发数量由主控按任务复杂度动态决定，同配置可多开，不相关可不派。`;
+    poolStats.textContent = `当前已启用 ${enabled.length} 个候选（主控 ${cCount} · Worker ${wCount} · Verifier ${vCount}）；实际派发数量由主控按任务复杂度动态决定，同配置可多开，不相关可不派。`;
   }
 
   let poolRefreshers = [];
@@ -1866,19 +1868,19 @@ function createProgressRing(approvedCount, halted) {
   if (approvedCount >= 2 && !halted) {
     return styled('span', 'o2-ring full', '✓');
   }
-  const C = 43.98;
-  const svg = svgNode('svg', { class: 'o2-ring', width: 18, height: 18, viewBox: '0 0 18 18', 'aria-hidden': 'true' });
-  svg.append(svgNode('circle', { cx: 9, cy: 9, r: 7, fill: 'none', class: 'trk', 'stroke-width': 2.2 }));
+  const C = 62.83;
+  const svg = svgNode('svg', { class: 'o2-ring', width: 26, height: 26, viewBox: '0 0 26 26', 'aria-hidden': 'true' });
+  svg.append(svgNode('circle', { cx: 13, cy: 13, r: 10, fill: 'none', class: 'trk', 'stroke-width': 2.8 }));
   if (approvedCount > 0) {
     const len = (approvedCount / 2) * C;
     svg.append(svgNode('circle', {
-      cx: 9, cy: 9, r: 7, fill: 'none', class: 'seg done', 'stroke-width': 2.2,
+      cx: 13, cy: 13, r: 10, fill: 'none', class: 'seg done', 'stroke-width': 2.8,
       'stroke-dasharray': `${len.toFixed(2)} ${C.toFixed(2)}`, 'stroke-dashoffset': '0',
     }));
   }
   if (halted) {
     svg.append(svgNode('circle', {
-      cx: 9, cy: 9, r: 7, fill: 'none', class: 'seg blocked', 'stroke-width': 2.2,
+      cx: 13, cy: 13, r: 10, fill: 'none', class: 'seg blocked', 'stroke-width': 2.8,
       'stroke-dasharray': `${(C * 0.45).toFixed(2)} ${C.toFixed(2)}`, 'stroke-dashoffset': `${(-C * 0.5).toFixed(2)}`,
     }));
   }
@@ -1929,29 +1931,10 @@ function renderOverview() {
     ));
   }
 
-  // Goal card
+  // Unified Mission + Stage Pipeline + Live Working card
   const mainCol = styled('div', 'o2-main');
   const sideCol = styled('div', 'o2-side');
-  const goalTitle = plan.data?.goal.title || state.swarm.goal;
   const goalLine = plan.data?.goal.line || (plan.data ? '' : `当前显示消息板目标与编队状态（plan.json · ${plan.status}）`);
-  const goalCard = styled(
-    'section',
-    'o2-goal',
-    styled('div', 'o2-glbl', '目标'),
-    el('b', goalTitle),
-    goalLine && el('p', goalLine),
-    styled(
-      'div',
-      'o2-goal-meta',
-      styled('span', 'o2-pchip info', el('i'), `${counts.working}/${members.length} 工作中`),
-      counts.blind_locked > 0 && styled('span', 'o2-pchip warn', el('i'), `${counts.blind_locked} 份隔离草案`),
-      styled('span', 'o2-pchip', `${counts.events} 消息`),
-      styled('span', 'o2-pchip', `${counts.verdicts} 裁决`),
-    ),
-  );
-  mainCol.append(goalCard);
-
-  // Stage pipeline + Running members card
   const steps = [
     ['DESIGN_BLIND', '盲思'],
     ['PRE_AUDIT', '预审'],
@@ -1962,6 +1945,7 @@ function renderOverview() {
   const activeIndex = stage.current === 'READY_TO_FINISH'
     ? 4
     : steps.findIndex(([k]) => k === stage.current) + 1;
+  const missionTone = breaker.halted ? ' bad' : stage.current === 'COMPLETED' ? ' ok' : '';
   const dotCls = breaker.halted ? 'o2-rundot bad' : stage.current === 'COMPLETED' ? 'o2-rundot ok' : 'o2-rundot';
   const stageTrack = styled('div', 'stage-track', ...steps.map(([, label], idx) => {
     const stepNum = idx + 1;
@@ -1972,9 +1956,9 @@ function renderOverview() {
   }));
 
   const workingMembers = members.filter(m => m.status === 'working' && (!overviewMemberFilter || m.member_id === overviewMemberFilter));
-  const runCard = styled(
-    'section',
-    'o2-run',
+  const missionTop = styled(
+    'div',
+    'o2-mission-top',
     styled(
       'div',
       'o2-runh',
@@ -1983,13 +1967,25 @@ function renderOverview() {
       el('em', stage.current),
       styled('span', 'o2-runph', `Worktree · ${stage.open_worktrees}`),
     ),
+    goalLine && styled('p', 'o2-goal-line', goalLine),
+    styled(
+      'div',
+      'o2-goal-meta',
+      styled('span', 'o2-pchip info', el('i'), `${counts.working}/${members.length} 工作中`),
+      counts.blind_locked > 0 && styled('span', 'o2-pchip warn', el('i'), `${counts.blind_locked} 份隔离草案`),
+      styled('span', 'o2-pchip', `${counts.events} 消息`),
+      styled('span', 'o2-pchip', `${counts.verdicts} 裁决`),
+    ),
     stageTrack,
   );
+  const runCard = styled('section', `o2-mission${missionTone}`, missionTop);
 
   if (workingMembers.length) {
     const runList = styled('ul', 'o2-runlist');
     for (const m of workingMembers) {
+      const col = beeColor(m.member_id);
       const chip = styled('span', 'o2-wchip bee');
+      setVar(chip, '--bee', col);
       if (beeApi?.createBeeSprite) chip.append(beeApi.createBeeSprite(m.member_id, 'working'));
       chip.append(el('span', m.member_id));
       const taskDesc = plan.data?.tasks?.[m.member_id]
@@ -2004,10 +2000,12 @@ function renderOverview() {
         styled(
           'div',
           'o2-runmain',
-          styled('div', 'o2-runtop', styled('b', 'o2-runt', taskDesc), styled('span', 'o2-wchips', chip)),
+          styled('div', 'o2-runtop', styled('span', 'o2-wchips', chip), styled('span', 'o2-tstat working', 'working')),
+          styled('b', 'o2-runt', taskDesc),
           noteNode,
         ),
       );
+      setVar(item, '--bee', col);
       setStyle(item, 'cursor', 'pointer');
       item.onclick = () => openMember(m.member_id);
       runList.append(item);
@@ -2108,16 +2106,24 @@ function renderOverview() {
       taskList.hidden = !isOpen;
       for (const { id, m } of tMembers) {
         const st = m?.status ?? 'waiting';
+        const col = beeColor(id);
         const chip = styled('span', 'o2-wchip bee');
+        setVar(chip, '--bee', col);
         if (beeApi?.createBeeSprite) chip.append(beeApi.createBeeSprite(id, beeApi.beePose(st)));
         chip.append(el('span', id));
+        const taskText = plan.data?.tasks?.[id] || (m ? formatAgentSummary(m) : '未入队');
         const li = styled(
           'li',
-          '',
+          m ? 'clickable' : '',
           styled('span', `o2-ti ${st}`),
-          styled('span', 'o2-tt', plan.data?.tasks?.[id] || (m ? formatAgentSummary(m) : '未入队')),
-          chip,
+          styled(
+            'div',
+            'o2-tmain',
+            styled('div', 'o2-ttop', chip, styled('span', `o2-tstat ${st}`, st)),
+            styled('span', 'o2-tt', taskText),
+          ),
         );
+        setVar(li, '--bee', col);
         if (m) {
           setStyle(li, 'cursor', 'pointer');
           li.onclick = () => openMember(id);
@@ -2132,7 +2138,8 @@ function renderOverview() {
         toggleClass(thCard, 'open', next);
         thHead.setAttribute('aria-expanded', String(next));
       };
-      thCard.append(thHead, thread.goal && styled('p', 'o2-thg', thread.goal), taskList);
+      const thTop = styled('div', 'o2-th-top', thHead, thread.goal && styled('p', 'o2-thg', thread.goal));
+      thCard.append(thTop, taskList);
       thWrap.append(thCard);
     }
     mainCol.append(thWrap);
@@ -2153,11 +2160,12 @@ function renderOverview() {
       styled(
         'div',
         'o2-lb',
-        el('b', lead.member_id),
+        styled('div', 'o2-lb-head', el('b', lead.member_id), styled('span', 'o2-lb-role', '主控')),
         el('p', leadAct
           ? createShimmerText(leadAct.text)
           : `${formatAgentSummary(lead)} · ${lead.status}`),
       ),
+      styled('span', 'o2-lead-arrow', '›'),
     );
     leadCard.title = '点击打开主控配置';
     leadCard.onclick = () => openMember(lead.member_id);
@@ -2199,6 +2207,7 @@ function renderOverview() {
         styled('span', 'o2-st'),
         el('span', m.member_id),
       );
+      setVar(item, '--bee', beeColor(m.member_id));
       item.type = 'button';
       item.title = `${m.member_id} · 点击原地筛选，再次点击复位`;
       item.setAttribute('aria-pressed', String(isOn));
@@ -2275,14 +2284,16 @@ function buildBlindCard(group, memberIds) {
   if (expected.length) {
     subParts.push(`应交：${expected.join('、')}${missing.length ? `（缺 ${missing.join('、')}）` : ''}`);
   }
-  const box = styled(
-    'article',
-    'blind-card',
+  const banner = styled(
+    'div',
+    `blind-banner${group.locked ? '' : ' open'}`,
     styled('div', 'blind-head', el('b', group.blind_group), stateTag),
     styled('div', 'blind-sub', subParts.join(' · ')),
   );
+  const bodyPad = styled('div', 'blind-body-pad');
+  const box = styled('article', 'blind-card', banner, bodyPad);
   if (group.locked) {
-    box.append(styled('div', 'blind-sub', '草案处于盲思隔离态，等待 ', el('code', 'blind_reveal'), ' 原子开牌后互相可见。'));
+    bodyPad.append(styled('div', 'blind-sub', '草案处于盲思隔离态，等待 ', el('code', 'blind_reveal'), ' 原子开牌后互相可见。'));
   } else {
     const compare = styled('div', 'compare', ...group.drafts.map(d => {
       const head = styled(
@@ -2293,6 +2304,7 @@ function buildBlindCard(group, memberIds) {
       );
       if (d.locked) {
         const lockedNode = styled('div', 'draft-box', head, styled('div', 'draft-text', '（该草案仍处于隔离锁定态）'));
+        setVar(lockedNode, '--bee', beeColor(d.sender_id));
         if (d.event_id != null && lockedNode.dataset) lockedNode.dataset.eventId = String(d.event_id);
         return lockedNode;
       }
@@ -2321,10 +2333,11 @@ function buildBlindCard(group, memberIds) {
         draftKids.push(moreBtn);
       }
       const draftNode = styled('div', 'draft-box', ...draftKids);
+      setVar(draftNode, '--bee', beeColor(d.sender_id));
       if (d.event_id != null && draftNode.dataset) draftNode.dataset.eventId = String(d.event_id);
       return draftNode;
     }));
-    box.append(compare);
+    bodyPad.append(compare);
   }
   return box;
 }
@@ -2791,7 +2804,8 @@ function renderMembers(leavingEl = null) {
     const sec = styled('section', grp.cls, styled('div', 'o2-msec', grp.title, el('em', String(grp.items.length))), grid);
     for (const m of grp.items) {
       const isExpanded = expandedMembers.has(m.member_id);
-      const itemWrap = styled('div', `member-item${isExpanded ? ' expanded' : ''}`);
+      const itemWrap = styled('div', `member-item${m.role === 'coordinator' ? ' is-coord' : ''}${isExpanded ? ' expanded' : ''}`);
+      setVar(itemWrap, '--bee', beeColor(m.member_id));
       if (itemWrap.dataset) itemWrap.dataset.memberId = m.member_id;
 
       const av = styled('div', 'o2-mav bee');
@@ -2816,9 +2830,9 @@ function renderMembers(leavingEl = null) {
       const tags = styled(
         'div',
         'o2-mtags',
-        styled('span', 'o2-mtag', formatAgentSummary(m)),
-        styled('span', 'o2-mtag', m.mode),
-        m.branch_name && styled('span', 'o2-mtag mono', m.branch_name),
+        styled('span', `o2-mtag drv-${m.driver}`, formatAgentSummary(m)),
+        styled('span', 'o2-mtag mode-tag', m.mode),
+        m.branch_name && styled('span', 'o2-mtag mono branch-line', m.branch_name),
       );
 
       const col = styled(
@@ -2833,7 +2847,7 @@ function renderMembers(leavingEl = null) {
             styled('span', 'o2-mauth', m.member_id),
             styled('span', `o2-mstat ${m.status}`, m.status),
           ),
-          styled('span', 'o2-mright', tsNode),
+          styled('span', 'o2-mright', tsNode, styled('span', 'o2-chev')),
         ),
         taskDesc && styled('div', 'o2-mrole', taskDesc),
         liveStep,
@@ -3107,20 +3121,26 @@ function renderDiffs() {
       'diff-head',
       av,
       el('b', item.member_id),
-      styled('span', 'o2-mtag', item.driver),
-      styled('span', 'stat-add', `+${item.stats.added}`),
-      styled('span', 'stat-del', `-${item.stats.removed}`),
-      styled('span', 'o2-mtag', `${item.stats.files} 文件`),
+      styled('span', `o2-mtag drv-${item.driver}`, item.driver),
       styled('span', 'spacer'),
       styled('span', `o2-mstat ${item.status}`, item.status),
     );
-    const body = [
-      head,
-      styled('div', 'o2-mtags', styled('span', 'o2-mtag mono', `${item.branch_name || '—'} · base ${String(diffsData.base_commit || '').slice(0, 8)}`)),
-    ];
+    const subbar = styled(
+      'div',
+      'diff-subbar',
+      styled(
+        'span',
+        'diff-stats',
+        styled('span', 'stat-add', `+${item.stats.added}`),
+        styled('span', 'stat-del', `-${item.stats.removed}`),
+      ),
+      styled('span', 'o2-mtag', `${item.stats.files} 文件`),
+      styled('span', 'o2-mtag mono', `${item.branch_name || '-'} · base ${String(diffsData.base_commit || '').slice(0, 8)}`),
+    );
+    const body = [head, subbar];
     if (item.error) body.push(styled('p', 'form-note', `读取异常：${item.error}`));
     if (item.commits?.length) {
-      body.push(styled('div', 'o2-mtags', ...item.commits.map(c => styled('span', 'o2-mtag mono', c))));
+      body.push(styled('ul', 'diff-commits', ...item.commits.map(c => el('li', c))));
     }
     if (item.untracked_files?.length) {
       body.push(styled('div', 'o2-mtags', ...item.untracked_files.map(f => styled('span', 'o2-mtag', `未跟踪: ${f}`))));
@@ -3144,7 +3164,9 @@ function renderDiffs() {
     } else if (!item.error) {
       body.push(styled('p', 'form-note', '相对基线暂无已跟踪文件 Diff。'));
     }
-    return styled('article', 'diff-card', ...body);
+    const card = styled('article', 'diff-card', ...body);
+    setVar(card, '--bee', beeColor(item.member_id));
+    return card;
   });
   list.replaceChildren(...cards);
 }

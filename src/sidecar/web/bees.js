@@ -63,9 +63,10 @@
 
   function tileBackground(name) {
     if (name === 'coordinator') {
-      return `#1C1B22 url("data:image/svg+xml,${HEX_PATTERN}")`;
+      return `url("data:image/svg+xml,${HEX_PATTERN}"), radial-gradient(circle at 35% 28%, #342c24 0%, #191824 62%, #11121a 100%)`;
     }
-    return `color-mix(in srgb, ${colorOf(name)} 22%, var(--sw-card, #ffffff))`;
+    const c = colorOf(name);
+    return `radial-gradient(circle at 30% 24%, color-mix(in srgb, ${c} 36%, var(--sw-card, #ffffff)), color-mix(in srgb, ${c} 14%, var(--sw-card, #ffffff)))`;
   }
 
   function beePose(status) {

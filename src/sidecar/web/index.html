@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>X-Swarm</title>
   <link rel="icon" href="data:,">
   <script src="/preload.js"></script>
@@ -29,12 +29,23 @@
     <header class="header">
       <div class="header-row">
         <div class="header-brand">
-          <h1 id="title" class="swarm-title">X-Swarm</h1>
-          <span id="repo" class="repo-name">未选工作区</span>
-          <span id="status" class="status-pill"></span>
-          <span id="stage-chip" class="stage-chip" hidden></span>
+          <div class="header-title-row">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 28 28">
+                <polygon class="bm-hex" points="14,2 24.5,8 24.5,20 14,26 3.5,20 3.5,8"/>
+                <polygon class="bm-inner" points="14,6.2 20.8,10.1 20.8,17.9 14,21.8 7.2,17.9 7.2,10.1"/>
+                <circle class="bm-core" cx="14" cy="14" r="3"/>
+              </svg>
+            </span>
+            <h1 id="title" class="swarm-title">X-Swarm</h1>
+            <span id="live" class="standby" role="status" title="实时同步状态">连接中…</span>
+          </div>
+          <div class="header-meta">
+            <span id="status" class="status-pill"></span>
+            <span id="stage-chip" class="stage-chip" hidden></span>
+            <span id="repo" class="repo-name">未选工作区</span>
+          </div>
         </div>
-        <span id="live" class="standby" role="status" title="实时同步状态">连接中…</span>
       </div>
       <nav class="tabs" role="tablist" aria-label="X-Swarm 视图">
         <button type="button" role="tab" id="tabbtn-overview" aria-controls="overview" aria-selected="true" class="tab active">Overview<span class="tab-count"></span></button>

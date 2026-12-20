@@ -339,15 +339,15 @@
         ...members.filter(m => m.role === 'worker'),
         ...members.filter(m => m.role === 'verifier'),
       ];
-      const W = 420;
+      const W = 468;
       const n = ordered.length;
-      const H = n <= 2 ? 190 : n <= 4 ? 276 : n <= 6 ? 316 : 356;
+      const H = n <= 2 ? 196 : n <= 4 ? 286 : n <= 6 ? 326 : 368;
       const cx = W / 2;
       const cy = H / 2;
-      const rx = n <= 2 ? 108 : Math.min(138, 96 + n * 7);
-      const ry = n <= 2 ? 32 : Math.min(118, 72 + n * 7);
-      const HW = 62;
-      const HH = 22;
+      const rx = n <= 2 ? 120 : Math.min(156, 108 + n * 7);
+      const ry = n <= 2 ? 34 : Math.min(122, 76 + n * 7);
+      const HW = 74;
+      const HH = 23;
 
       if (n === 1) {
         nodes.set(ordered[0].member_id, { m: ordered[0], x: cx, y: cy });
@@ -384,7 +384,7 @@
       const arrow = svgEl('marker', {
         id: 'arrow', markerWidth: 7, markerHeight: 7, refX: 6, refY: 3.5, orient: 'auto', markerUnits: 'userSpaceOnUse',
       });
-      arrow.append(svgEl('path', { d: 'M0 0.5 L6.5 3.5 L0 6.5 Z', fill: 'var(--sw-fg-muted)' }));
+      arrow.append(svgEl('path', { d: 'M0 0.8 L6.5 3.5 L0 6.2 L1.4 3.5 Z', class: 'arrow-head' }));
       defs.append(arrow);
       graph.append(defs);
 
@@ -493,15 +493,15 @@
         );
         if (beeSrc) {
           g.append(
-            svgEl('image', { class: 'node-bee', href: beeSrc, x: -HW + 7, y: -9, width: 22, height: 18 }),
-            svgEl('circle', { class: 'node-dot', cx: -HW + 26, cy: 8, r: 3.1 }),
-            svgEl('text', { x: 14, y: -1 }, clipText(id, 11)),
+            svgEl('image', { class: 'node-bee', href: beeSrc, x: -HW + 8, y: -9, width: 22, height: 18 }),
+            svgEl('circle', { class: 'node-dot', cx: -HW + 27, cy: 8, r: 3.1 }),
+            svgEl('text', { x: 14, y: -1 }, clipText(id, 15)),
             svgEl('text', { x: 14, y: 12, class: 'sub' }, `${m.driver} · ${m.status}`),
           );
         } else {
           g.append(
             svgEl('circle', { class: 'node-dot', cx: -HW + 14, cy: -4, r: 3.6 }),
-            svgEl('text', { x: 5, y: -1 }, clipText(id, 12)),
+            svgEl('text', { x: 5, y: -1 }, clipText(id, 16)),
             svgEl('text', { x: 0, y: 12, class: 'sub' }, `${m.driver} · ${m.status}`),
           );
         }
@@ -683,7 +683,7 @@
 
       // Center coordinator hexagon
       const centerCell = svgEl('path', {
-        class: `hv-cell${extra.stage?.current === 'COMPLETED' ? ' full' : ''}`,
+        class: `hv-cell center${extra.stage?.current === 'COMPLETED' ? ' full' : ''}`,
         d: hexPath(ox, oy, R, 0),
       });
       centerCell.append(svgEl('title', {}, `Coordinator · ${members.length} 成员 · ${workingCount} 工作中`));
