@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from '../vendor/zod.mjs';
-import { addMember, appendEvent, BoardError, DEFAULT_BREAKER_LIMIT, extractMentions, getMember, getSwarmBreakerLimits, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
+import { addMember, appendEvent, BoardError, DEFAULT_BREAKER_LIMIT, extractMentions, getFinalAuditApprovalState, getMember, getSwarmBreakerLimits, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
 import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
 import { schemas } from '../mcp/tools.ts';
 import { profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
@@ -223,8 +223,8 @@ function progress(db: DatabaseSync, id: string, swarm: Row, open_worktrees: numb
       AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
     ORDER BY id DESC LIMIT 1`);
   const pre = Number(approval.get(id, 'PRE_AUDIT')?.approval_id ?? 0);
-  const final = Number(approval.get(id, 'FINAL_AUDIT')?.approval_id ?? 0);
-  const pre_audit_approved = pre > 0, final_audit_approved = pre > 0 && final > pre;
+  const pre_audit_approved = pre > 0;
+  const final_audit_approved = getFinalAuditApprovalState(db, id, pre).approved;
   const seen = new Set(db.prepare(`SELECT stage FROM board_events WHERE swarm_id=? UNION
     SELECT stage FROM audit_verdicts WHERE swarm_id=? UNION SELECT 'DESIGN_BLIND' FROM board_events
     WHERE swarm_id=? AND event_type='blind_draft'`).all(id, id, id).map(r => r.stage));

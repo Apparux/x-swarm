@@ -244,3 +244,47 @@ test('multiple live working members get multi-member swarm_wait(member_ids=...) 
     assert.match(mixed.reason, /w2（进程已退出/);
     assert.match(mixed.reason, /swarm_wait\(member_id="w1"\)/);
   }));
+
+test('multi-worker FINAL_AUDIT gate blocks until every write worker with worktree/branch is approved', () =>
+  withBoard((db, cwd) => {
+    db.exec(`${active};
+      INSERT INTO members(swarm_id, member_id, role, driver, mode, worktree_path, branch_name)
+      VALUES('s','coordinator','coordinator','agy','readonly',NULL,NULL),
+            ('s','worker_a','worker','claude','write','/wt/a','x-swarm/s/worker_a'),
+            ('s','worker_b','worker','codex','write',NULL,'x-swarm/s/worker_b'),
+            ('s','v1','verifier','codex','readonly',NULL,NULL)`);
+    const cast = db.prepare(`INSERT INTO audit_verdicts(swarm_id,stage,round,reviewer_id,target_member_id,verdict,reason)
+      VALUES('s',?,1,?,?,?,'checked')`);
+    cast.run('PRE_AUDIT', 'coordinator', 'coordinator', 'APPROVE');
+
+    // Approve only worker_a -> Stop Gate must report worker_b missing.
+    cast.run('FINAL_AUDIT', 'coordinator', 'worker_a', 'APPROVE');
+    const missingB = stop({ cwd });
+    assert.equal(missingB.decision, 'continue');
+    assert.match(missingB.reason, /FINAL_AUDIT APPROVE/);
+    assert.match(missingB.reason, /缺少写 Worker：worker_b/);
+    assert.doesNotMatch(missingB.reason, /缺少写 Worker：[^）]*worker_a/);
+
+    // Approve worker_b -> MISSING_FINAL_AUDIT_APPROVE clears (only OPEN_WORKTREES remains).
+    cast.run('FINAL_AUDIT', 'coordinator', 'worker_b', 'APPROVE');
+    const bothApproved = stop({ cwd });
+    assert.equal(bothApproved.decision, 'continue');
+    assert.doesNotMatch(bothApproved.reason, /FINAL_AUDIT APPROVE|缺少写 Worker/);
+    assert.match(bothApproved.reason, /Worktree/);
+
+    // Subsequent FINAL_AUDIT ACCEPT_FIX targeting worker_a re-triggers MISSING_FINAL_AUDIT_APPROVE for worker_a only.
+    cast.run('FINAL_AUDIT', 'v1', 'worker_a', 'ACCEPT_FIX');
+    const invalidatedA = stop({ cwd });
+    assert.equal(invalidatedA.decision, 'continue');
+    assert.match(invalidatedA.reason, /FINAL_AUDIT APPROVE/);
+    assert.match(invalidatedA.reason, /缺少写 Worker：worker_a/);
+    assert.doesNotMatch(invalidatedA.reason, /缺少写 Worker：[^）]*worker_b/);
+
+    // Re-approve worker_a and detach worktree/branch -> only swarm_finish reminder remains.
+    cast.run('FINAL_AUDIT', 'coordinator', 'worker_a', 'APPROVE');
+    db.exec('UPDATE members SET worktree_path=NULL, branch_name=NULL');
+    const ready = stop({ cwd });
+    assert.equal(ready.decision, 'continue');
+    assert.doesNotMatch(ready.reason, /FINAL_AUDIT APPROVE|缺少写 Worker|Worktree/);
+    assert.match(ready.reason, /swarm_finish/);
+  }));

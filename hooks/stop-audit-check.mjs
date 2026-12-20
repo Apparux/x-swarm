@@ -81,8 +81,27 @@ function inspect(path) {
       FROM audit_verdicts WHERE swarm_id = ? AND stage = ?
         AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
       ORDER BY id DESC LIMIT 1`);
-    const preId = approval.get(swarm.id, 'PRE_AUDIT')?.approval_id ?? 0;
-    const finalId = approval.get(swarm.id, 'FINAL_AUDIT')?.approval_id ?? 0;
+    const preId = Number(approval.get(swarm.id, 'PRE_AUDIT')?.approval_id ?? 0);
+    const writeWorkers = db.prepare(`SELECT member_id FROM members
+      WHERE swarm_id = ? AND role = 'worker' AND (worktree_path IS NOT NULL OR branch_name IS NOT NULL)
+      ORDER BY rowid`).all(swarm.id).map(r => String(r.member_id));
+    let finalApproved = false;
+    const missingFinalWorkers = [];
+    if (writeWorkers.length > 0) {
+      const workerApproval = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
+        FROM audit_verdicts
+        WHERE swarm_id = ? AND stage = 'FINAL_AUDIT' AND target_member_id = ?
+          AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
+        ORDER BY id DESC LIMIT 1`);
+      for (const memberId of writeWorkers) {
+        const workerFinalId = Number(workerApproval.get(swarm.id, memberId)?.approval_id ?? 0);
+        if (workerFinalId <= preId) missingFinalWorkers.push(memberId);
+      }
+      finalApproved = preId > 0 && missingFinalWorkers.length === 0;
+    } else {
+      const finalId = Number(approval.get(swarm.id, 'FINAL_AUDIT')?.approval_id ?? 0);
+      finalApproved = preId > 0 && finalId > preId;
+    }
     const counts = db.prepare(`SELECT
       (SELECT COUNT(*) FROM audit_verdicts WHERE swarm_id = ? AND stage = 'FINAL_AUDIT') AS final_total,
       (SELECT COUNT(*) FROM members WHERE swarm_id = ? AND worktree_path IS NOT NULL) AS open_worktrees,
@@ -90,7 +109,16 @@ function inspect(path) {
       .get(swarm.id, swarm.id, swarm.id);
     const working_members = db.prepare(`SELECT member_id, updated_at FROM members
       WHERE swarm_id = ? AND status = 'working' AND role != 'coordinator' ORDER BY rowid`).all(swarm.id);
-    return { swarm, counts: { ...counts, working_members, pre_approved: preId > 0, final_approved: preId > 0 && finalId > preId } };
+    return {
+      swarm,
+      counts: {
+        ...counts,
+        working_members,
+        pre_approved: preId > 0,
+        final_approved: finalApproved,
+        missing_final_workers: missingFinalWorkers,
+      },
+    };
   } finally { db.close(); }
 }
 
@@ -144,7 +172,12 @@ function stop({ cwd, workspacePaths, terminationReason, conversationId, continua
   } else {
     const verifierLabel = counts.verifiers || '只读 Verifier';
     if (!counts.pre_approved) missing.MISSING_PRE_AUDIT_APPROVE = `缺主控 PRE_AUDIT APPROVE：派 ${verifierLabel} 只读预审，主控逐条 cast_verdict，验证修复后批准`;
-    if (!counts.final_approved) missing.MISSING_FINAL_AUDIT_APPROVE = `缺有效预审之后的主控 FINAL_AUDIT APPROVE（已有 ${counts.final_total} 条裁决）：让 ${verifierLabel} 复核真实 Diff 与测试回归，主控逐条 cast_verdict，闭环后批准`;
+    if (!counts.final_approved) {
+      const missingWorkersNote = Array.isArray(counts.missing_final_workers) && counts.missing_final_workers.length > 0
+        ? `（缺少写 Worker：${counts.missing_final_workers.join('、')}）`
+        : '';
+      missing.MISSING_FINAL_AUDIT_APPROVE = `缺有效预审之后的主控 FINAL_AUDIT APPROVE${missingWorkersNote}（已有 ${counts.final_total} 条裁决）：让 ${verifierLabel} 复核真实 Diff 与测试回归，主控逐条 cast_verdict，闭环后批准`;
+    }
     if (counts.open_worktrees) missing.OPEN_WORKTREES = `残留 ${counts.open_worktrees} 个 Worktree：确认已提交且合入目标分支，回归通过再 swarm_finish，禁止强删`;
     if (!Object.keys(missing).length) missing.SWARM_NOT_COMPLETED = '审查已通过但仍 ACTIVE：确认合入与回归结果，调用 swarm_finish 标记 COMPLETED';
   }

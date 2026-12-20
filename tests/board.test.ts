@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
@@ -7,8 +7,8 @@ import { assertClean, git, initRepo } from './helpers.ts';
 import { getDriver } from '../src/drivers/index.ts';
 import { DriverError, type AgentRunRequest } from '../src/drivers/types.ts';
 import {
-  castVerdict, createSwarm, DEFAULT_BREAKER_LIMIT, getBreakerLimitForStage, getMember, getSwarm,
-  getSwarmBreakerLimits, MAX_BREAKER_LIMIT, openBoardDb, serializeSwarmConfig,
+  BLIND_REVEAL_MD_THRESHOLD_BYTES, castVerdict, createSwarm, DEFAULT_BREAKER_LIMIT, getBreakerLimitForStage,
+  getMember, getSwarm, getSwarmBreakerLimits, MAX_BREAKER_LIMIT, openBoardDb, serializeSwarmConfig,
 } from '../src/db/board.ts';
 import { callTool } from '../src/mcp/tools.ts';
 import { loadPreset } from '../src/orchestrator/preset.ts';
@@ -402,4 +402,70 @@ test('configurable per-stage breaker limits, validation, malformed fallback, and
   assert.equal(finHalt.breaker_limit, 3);
   assert.equal(finHalt.remaining_rounds, 0);
   assert.equal(finHalt.halted_reason, 'Stage FINAL_AUDIT: 3 unconverged rounds');
+});
+
+test('blind_reveal unpacks content & metadata, omits .md below 4 KiB, exports >= 4 KiB UTF-8 .md safely with sanitized group', async t => {
+  assert.equal(BLIND_REVEAL_MD_THRESHOLD_BYTES, 4096);
+  const { root, call } = await setup(t);
+
+  // 1. Short draft (4095 bytes UTF-8) with metadata vs long draft (exact 4096 bytes UTF-8) without metadata
+  const shortContent = 's'.repeat(4095);
+  assert.equal(Buffer.byteLength(shortContent, 'utf8'), 4095);
+  const prefix = '## Design\n"quoted" & `inline`\n';
+  const filler = '中'.repeat(1350);
+  const longContent = prefix + filler + 'x'.repeat(4096 - Buffer.byteLength(prefix + filler, 'utf8'));
+  assert.equal(Buffer.byteLength(longContent, 'utf8'), 4096);
+
+  const weirdGroup = '../weird group';
+  const shortMeta = { version: 2, tags: ['short', 'inline'] };
+  await call(a, 'blind_submit', { blind_group: weirdGroup, stage: 'DESIGN_BLIND', round: 2, content: shortContent, metadata: shortMeta });
+  await call(b, 'blind_submit', { blind_group: weirdGroup, stage: 'DESIGN_BLIND', round: 2, content: longContent });
+
+  const revealed = await call(leader, 'blind_reveal', { blind_group: weirdGroup, expected_members: [a, b] }) as {
+    revealed: boolean;
+    blind_group: string;
+    unlocked_count: number;
+    revealed_events: Array<Record<string, unknown>>;
+  };
+  assert.equal(revealed.revealed, true);
+  assert.equal(revealed.unlocked_count, 2);
+  assert.equal(revealed.revealed_events.length, 2);
+
+  const [evA, evB] = revealed.revealed_events;
+  assert.equal(evA.sender_id, a);
+  assert.equal(JSON.parse(String(evA.payload_json)).content, shortContent);
+  assert.equal(evA.content, shortContent);
+  assert.deepEqual(evA.metadata, shortMeta);
+  assert.equal('content_md_path' in evA, false);
+  assert.equal('content_md_rel_path' in evA, false);
+
+  assert.equal(evB.sender_id, b);
+  assert.equal(JSON.parse(String(evB.payload_json)).content, longContent);
+  assert.equal(evB.content, longContent);
+  assert.equal('metadata' in evB, false);
+
+  const expectedRel = `.x-swarm/runtime/blind/___weird_group/${evB.id}-${b}.md`;
+  const expectedFull = join(root, expectedRel);
+  assert.equal(evB.content_md_rel_path, expectedRel);
+  assert.equal(evB.content_md_path, expectedFull);
+  assert.ok(existsSync(expectedFull));
+  assert.equal(
+    readFileSync(expectedFull, 'utf8'),
+    `# Blind Draft · ${weirdGroup} · ${b} (event #${evB.id}, DESIGN_BLIND R2)\n\n${longContent}`,
+  );
+
+  // 2. Symlink safety: a pre-planted symlinked blind group directory is never followed
+  const outsideDir = realpathSync(mkdtempSync('/tmp/x-swarm-sym-outside-'));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  mkdirSync(join(root, '.x-swarm', 'runtime', 'blind'), { recursive: true });
+  symlinkSync(outsideDir, join(root, '.x-swarm', 'runtime', 'blind', 'sym-group'));
+
+  await call(a, 'blind_submit', { blind_group: 'sym-group', content: longContent });
+  await call(b, 'blind_submit', { blind_group: 'sym-group', content: shortContent });
+  const symRevealed = await call(leader, 'blind_reveal', { blind_group: 'sym-group', expected_members: [a, b] }) as {
+    revealed_events: Array<Record<string, unknown>>;
+  };
+  assert.equal(symRevealed.revealed_events[0].content, longContent);
+  assert.equal('content_md_path' in symRevealed.revealed_events[0], false);
+  assert.equal(existsSync(join(outsideDir, `${symRevealed.revealed_events[0].id}-${a}.md`)), false);
 });

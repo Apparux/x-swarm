@@ -1191,3 +1191,148 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
     assert.doesNotMatch(workerRec.prompt, /\[x-swarm verifier contract/);
   });
 });
+
+test('Item #4b: timeout_ms supports 5000-900000, write defaults to 300000 vs readonly 150000, and DRIVER_TIMEOUT returns recommended_resume', { timeout: 30000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+
+  const fakeCodex = `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const argv = process.argv.slice(2);
+const cdIdx = argv.indexOf('-C');
+const targetDir = cdIdx >= 0 ? argv[cdIdx + 1] : process.cwd();
+const prompt = argv.at(-1) ?? '';
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-4b-1' }));
+if (prompt.includes('HANG_WRITE')) {
+  writeFileSync(join(targetDir, 'partial.ts'), 'export const partial = 1;\\n');
+  console.log(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'npm test' } }));
+  setInterval(() => {}, 1000);
+} else if (prompt.includes('HANG_RO')) {
+  console.log(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'npm test' } }));
+  setInterval(() => {}, 1000);
+} else {
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'OK_4B' } }));
+}
+`;
+  const binDir = makeFakeBin(t, 'codex', fakeCodex);
+
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }, async (call, listTools) => {
+    // 1. Schemas & descriptions expose 5000–900000 and defaults (write 300000, readonly/verify 150000), with no effort/efforts.
+    const tools = await listTools();
+    for (const toolName of ['swarm_dispatch', 'swarm_blind_round', 'swarm_resume_feedback', 'swarm_wake_mentions']) {
+      const tool = tools.find(item => item.name === toolName);
+      assert.ok(tool, `${toolName} must exist`);
+      assert.equal(tool.inputSchema.properties.timeout_ms.minimum, 5_000);
+      assert.equal(tool.inputSchema.properties.timeout_ms.maximum, 900_000);
+      assert.match(tool.description, /5000.*900000/);
+      assert.match(tool.description, /300000/);
+      assert.match(tool.description, /150000/);
+    }
+
+    const init = await call('swarm_init', {
+      goal: 'item-4b-timeouts-and-resume',
+      dynamic: true,
+      members: [
+        { member_id: 'w_write', role: 'worker', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh', mode: 'write' },
+        { member_id: 'v_ro', role: 'verifier', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh', mode: 'readonly' },
+      ],
+    });
+    assert.equal(init.isError, false, JSON.stringify(init.body));
+    const swarmId = init.body.swarm_id as string;
+
+    await call('cast_verdict', {
+      swarm_id: swarmId, stage: 'PRE_AUDIT', round: 1,
+      target_member_id: 'coordinator', verdict: 'APPROVE', reason: 'ready', finding_ref: 'pre:1',
+    });
+
+    // 2. timeout_ms=900_001 is rejected; timeout_ms=900_000 is accepted.
+    const overMax = await call('swarm_dispatch', {
+      swarm_id: swarmId, member_id: 'v_ro', prompt: 'too high', readonly: true, timeout_ms: 900_001,
+    });
+    assert.equal(overMax.isError, true);
+    assert.equal(overMax.body.code, 'INVALID_ARGUMENT');
+
+    const atMax = await call('swarm_dispatch', {
+      swarm_id: swarmId, member_id: 'v_ro', prompt: 'max timeout ok', readonly: true, timeout_ms: 900_000,
+    });
+    assert.equal(atMax.isError, false, JSON.stringify(atMax.body));
+    assert.equal(atMax.body.timing.timeout_ms, 900_000);
+
+    // 3. Default timeout_ms: write-mode dispatch defaults to 300_000; readonly dispatch defaults to 150_000.
+    const writeDefault = await call('swarm_dispatch', {
+      swarm_id: swarmId, member_id: 'w_write', prompt: 'default write timeout',
+    });
+    assert.equal(writeDefault.isError, false, JSON.stringify(writeDefault.body));
+    assert.equal(writeDefault.body.timing.timeout_ms, 300_000);
+
+    const writeAsReadonly = await call('swarm_dispatch', {
+      swarm_id: swarmId, member_id: 'w_write', prompt: 'readonly on write worker', readonly: true,
+    });
+    assert.equal(writeAsReadonly.isError, false, JSON.stringify(writeAsReadonly.body));
+    assert.equal(writeAsReadonly.body.timing.timeout_ms, 150_000);
+
+    const roDefault = await call('swarm_dispatch', {
+      swarm_id: swarmId, member_id: 'v_ro', prompt: 'default ro timeout', readonly: true,
+    });
+    assert.equal(roDefault.isError, false, JSON.stringify(roDefault.body));
+    assert.equal(roDefault.body.timing.timeout_ms, 150_000);
+
+    // 4. Write-mode DRIVER_TIMEOUT includes worktree_summary, non-downgrade xhigh hint, and recommended_resume.
+    const timedOutWrite = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'w_write',
+      prompt: 'HANG_WRITE',
+      timeout_ms: 5_000,
+      keepWorktree: true,
+    });
+    assert.equal(timedOutWrite.isError, true);
+    assert.equal(timedOutWrite.body.code, 'DRIVER_TIMEOUT');
+    const wDet = timedOutWrite.body.details;
+    assert.equal(wDet.can_resume, true);
+    assert.equal(wDet.worktree_summary?.clean, false);
+    assert.equal(wDet.worktree_summary?.untracked, 1);
+    assert.deepEqual(wDet.recommended_resume, {
+      tool: 'swarm_dispatch',
+      arguments: {
+        swarm_id: swarmId,
+        member_id: 'w_write',
+        resume: true,
+        keepWorktree: true,
+        timeout_ms: 125_000,
+      },
+      effort_locked: true,
+    });
+    assert.match(wDet.hint, /effective_effort="xhigh".*timeout_ms.*do not downgrade/i);
+    assert.doesNotMatch(wDet.hint, /"medium"|lower per-dispatch effort/i);
+
+    // 5. Readonly DRIVER_TIMEOUT without worktree omits keepWorktree in recommended_resume.
+    const timedOutRo = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'v_ro',
+      prompt: 'HANG_RO',
+      readonly: true,
+      timeout_ms: 5_000,
+    });
+    assert.equal(timedOutRo.isError, true);
+    assert.equal(timedOutRo.body.code, 'DRIVER_TIMEOUT');
+    assert.deepEqual(timedOutRo.body.details.recommended_resume, {
+      tool: 'swarm_dispatch',
+      arguments: {
+        swarm_id: swarmId,
+        member_id: 'v_ro',
+        resume: true,
+        timeout_ms: 125_000,
+      },
+      effort_locked: true,
+    });
+
+    const cleanDb = openBoardDb(join(root, '.x-swarm/board.db'));
+    try {
+      await cleanupSwarmWorktrees(cleanDb, swarmId);
+      await assertClean(root);
+    } finally {
+      cleanDb.close();
+    }
+  });
+});

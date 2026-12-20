@@ -6,6 +6,7 @@ import { assertClean, createMcpClient, git, initRepo, peer, trackChildren } from
 import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
 import { X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS } from '../src/drivers/types.ts';
 import { createWorktree } from '../src/orchestrator/worktree.ts';
+import { readView } from '../src/sidecar/snapshot.ts';
 
 type Call = (name: string, args?: Record<string, unknown>, error?: string) => Promise<any>;
 async function withControl(run: (call: Call, db: ReturnType<typeof openBoardDb>, root: string, id: string) => Promise<void>) {
@@ -576,4 +577,171 @@ test('swarm_wait schema rejects ambiguous, duplicate, or invalid single vs multi
     await call('swarm_wait', { swarm_id: id, member_ids: ['worker_a'], run_id: 'r1' }, 'INVALID_ARGUMENT');
     await call('swarm_wait', { swarm_id: id, member_id: 'worker_a', mode: 'any' }, 'INVALID_ARGUMENT');
     await call('swarm_wait', { swarm_id: id, member_ids: ['worker_a', 'does_not_exist'] }, 'UNKNOWN_MEMBER');
+  }));
+
+test('Item #5 & #6: multi-worker FINAL_AUDIT gate, swarm_finish closing summary, and tool descriptions', () =>
+  withControl(async (call, db, root, id) => {
+    // 1. Verify tool descriptions document PRE_AUDIT vs per-worker FINAL_AUDIT contract and blind_reveal unpacking.
+    const descClient = createMcpClient({
+      name: 'desc-check-test',
+      command: process.execPath,
+      args: [resolve('src/mcp/server.ts'), '--coordinator'],
+    });
+    try {
+      await descClient.client.connect(descClient.transport);
+      const { tools } = await descClient.client.listTools();
+      const castDesc = tools.find(t => t.name === 'cast_verdict')?.description ?? '';
+      const finishDesc = tools.find(t => t.name === 'swarm_finish')?.description ?? '';
+      const revealDesc = tools.find(t => t.name === 'blind_reveal')?.description ?? '';
+      assert.match(castDesc, /PRE_AUDIT.*coordinator/i);
+      assert.match(castDesc, /FINAL_AUDIT.*APPROVE.*each write worker/i);
+      assert.match(finishDesc, /FINAL_AUDIT APPROVE.*missing_members/i);
+      assert.match(finishDesc, /summary/i);
+      assert.match(revealDesc, /content.*content_md_path/i);
+    } finally {
+      await descClient.client.close();
+    }
+
+    // 2. Bind two write workers with real worktrees/branches and merge both into target branch.
+    const baseCommit = getSwarm(db, id).base_commit;
+    const wtA = await createWorktree(root, id, 'worker_a', baseCommit);
+    const wtB = await createWorktree(root, id, 'worker_b', baseCommit);
+    db.prepare("UPDATE members SET worktree_path=?, branch_name=? WHERE swarm_id=? AND member_id='worker_a'")
+      .run(wtA.worktreePath, wtA.branchName, id);
+    db.prepare("UPDATE members SET worktree_path=?, branch_name=? WHERE swarm_id=? AND member_id='worker_b'")
+      .run(wtB.worktreePath, wtB.branchName, id);
+
+    writeFileSync(join(wtA.worktreePath, 'a.txt'), 'worker a work\n');
+    await git(wtA.worktreePath, 'add', 'a.txt');
+    await git(wtA.worktreePath, 'commit', '-qm', 'feat: worker a');
+
+    writeFileSync(join(wtB.worktreePath, 'b.txt'), 'worker b work\n');
+    await git(wtB.worktreePath, 'add', 'b.txt');
+    await git(wtB.worktreePath, 'commit', '-qm', 'feat: worker b');
+
+    await git(root, 'merge', wtA.branchName);
+    await git(root, 'merge', wtB.branchName);
+
+    // 3. Cast PRE_AUDIT verdicts across 2 rounds (including DEFER, REJECT_OVERENGINEERING, ACCEPT_FIX, APPROVE).
+    const vPreDefer = await call('cast_verdict', {
+      swarm_id: id, stage: 'PRE_AUDIT', round: 1, target_member_id: 'worker_a',
+      verdict: 'DEFER', reason: 'defer telemetry cleanup', finding_ref: 'pre:r1:defer',
+    });
+    const vPreReject = await call('cast_verdict', {
+      swarm_id: id, stage: 'PRE_AUDIT', round: 1, target_member_id: 'worker_b',
+      verdict: 'REJECT_OVERENGINEERING', reason: 'skip speculative cache', finding_ref: 'pre:r1:reject',
+    });
+    await call('cast_verdict', {
+      swarm_id: id, stage: 'PRE_AUDIT', round: 1, target_member_id: 'worker_a',
+      verdict: 'ACCEPT_FIX', reason: 'tighten scope', finding_ref: 'pre:r1:fix',
+    });
+    await call('cast_verdict', {
+      swarm_id: id, stage: 'PRE_AUDIT', round: 2, target_member_id: 'coordinator',
+      verdict: 'APPROVE', reason: 'pre-audit scope approved', finding_ref: 'pre:r2:approve',
+    });
+
+    // 4. Approve ONLY worker_a in FINAL_AUDIT -> swarm_finish must reject listing ['worker_b'].
+    await call('cast_verdict', {
+      swarm_id: id, stage: 'FINAL_AUDIT', round: 1, target_member_id: 'worker_a',
+      verdict: 'APPROVE', reason: 'worker_a diff verified', finding_ref: 'fin:r1:a',
+    });
+    const missingB = await call('swarm_finish', { swarm_id: id }, 'AUDIT_REQUIRED');
+    assert.match(missingB.error, /worker_b/);
+    assert.equal(missingB.details.stage, 'FINAL_AUDIT');
+    assert.deepEqual(missingB.details.missing_members, ['worker_b']);
+    const snapMissingB = readView({ roots: [root], swarmId: id });
+    assert.ok('stage' in snapMissingB && snapMissingB.stage);
+    assert.equal(snapMissingB.stage.final_audit_approved, false);
+    assert.equal(snapMissingB.stage.current, 'FINAL_AUDIT');
+
+    // 5. Approve worker_b -> snapshot sees final_audit_approved=true; then cast FINAL_AUDIT ACCEPT_FIX targeting worker_a -> rejects ['worker_a'].
+    const vFinDefer = await call('cast_verdict', {
+      swarm_id: id, stage: 'FINAL_AUDIT', round: 1, target_member_id: 'worker_b',
+      verdict: 'DEFER', reason: 'minor naming suggestion', finding_ref: 'fin:r1:defer',
+    });
+    await call('cast_verdict', {
+      swarm_id: id, stage: 'FINAL_AUDIT', round: 1, target_member_id: 'worker_b',
+      verdict: 'APPROVE', reason: 'worker_b diff verified', finding_ref: 'fin:r1:b',
+    });
+    const snapBothApproved = readView({ roots: [root], swarmId: id });
+    assert.ok('stage' in snapBothApproved && snapBothApproved.stage);
+    assert.equal(snapBothApproved.stage.final_audit_approved, true);
+    assert.equal(snapBothApproved.stage.current, 'READY_TO_FINISH');
+
+    await call('cast_verdict', {
+      swarm_id: id, stage: 'FINAL_AUDIT', round: 2, target_member_id: 'worker_a',
+      verdict: 'ACCEPT_FIX', reason: 'add edge case assertion in worker_a', finding_ref: 'fin:r2:fix-a',
+    });
+    const missingA = await call('swarm_finish', { swarm_id: id }, 'AUDIT_REQUIRED');
+    assert.match(missingA.error, /worker_a/);
+    assert.deepEqual(missingA.details.missing_members, ['worker_a']);
+    const snapMissingA = readView({ roots: [root], swarmId: id });
+    assert.ok('stage' in snapMissingA && snapMissingA.stage);
+    assert.equal(snapMissingA.stage.final_audit_approved, false);
+    assert.equal(snapMissingA.stage.current, 'FINAL_AUDIT');
+
+    // 6. Re-approve worker_a -> swarm_finish succeeds and returns closing summary.
+    const vFinReject = await call('cast_verdict', {
+      swarm_id: id, stage: 'FINAL_AUDIT', round: 2, target_member_id: 'worker_a',
+      verdict: 'REJECT_OVERENGINEERING', reason: 'do not add extra abstraction layer', finding_ref: 'fin:r2:reject-a',
+    });
+    await call('cast_verdict', {
+      swarm_id: id, stage: 'FINAL_AUDIT', round: 2, target_member_id: 'worker_a',
+      verdict: 'APPROVE', reason: 'worker_a re-verified', finding_ref: 'fin:r2:a',
+    });
+    const snapReady = readView({ roots: [root], swarmId: id });
+    assert.ok('stage' in snapReady && snapReady.stage);
+    assert.equal(snapReady.stage.final_audit_approved, true);
+    assert.equal(snapReady.stage.current, 'READY_TO_FINISH');
+
+    const finished = await call('swarm_finish', { swarm_id: id });
+    assert.equal(finished.swarm_id, id);
+    assert.equal(finished.status, 'COMPLETED');
+    assert.deepEqual(finished.summary, {
+      pre_audit_rounds: 2,
+      final_audit_rounds: 2,
+      verdict_counts: {
+        ACCEPT_FIX: 2,
+        REJECT_OVERENGINEERING: 2,
+        DEFER: 2,
+        APPROVE: 4,
+      },
+      deferred_items: [
+        {
+          id: vPreDefer.verdict_id,
+          stage: 'PRE_AUDIT',
+          round: 1,
+          target_member_id: 'worker_a',
+          finding_ref: 'pre:r1:defer',
+          reason: 'defer telemetry cleanup',
+        },
+        {
+          id: vFinDefer.verdict_id,
+          stage: 'FINAL_AUDIT',
+          round: 1,
+          target_member_id: 'worker_b',
+          finding_ref: 'fin:r1:defer',
+          reason: 'minor naming suggestion',
+        },
+      ],
+      rejected_items: [
+        {
+          id: vPreReject.verdict_id,
+          stage: 'PRE_AUDIT',
+          round: 1,
+          target_member_id: 'worker_b',
+          finding_ref: 'pre:r1:reject',
+          reason: 'skip speculative cache',
+        },
+        {
+          id: vFinReject.verdict_id,
+          stage: 'FINAL_AUDIT',
+          round: 2,
+          target_member_id: 'worker_a',
+          finding_ref: 'fin:r2:reject-a',
+          reason: 'do not add extra abstraction layer',
+        },
+      ],
+    });
+    await assertClean(root);
   }));

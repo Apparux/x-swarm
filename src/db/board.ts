@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   DRIVER_CLI_EFFORTS, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
@@ -12,6 +12,7 @@ export const now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 export const DEFAULT_BREAKER_LIMIT = 3;
 export const MIN_BREAKER_LIMIT = 1;
 export const MAX_BREAKER_LIMIT = 10;
+export const BLIND_REVEAL_MD_THRESHOLD_BYTES = 4096;
 
 export interface SwarmConfig {
   pre_audit_max_rounds?: number;
@@ -284,6 +285,83 @@ export function readBoard({ db, swarmId, callerId }: ToolContext,
     next_after_id: events.at(-1)?.id ?? after_id };
 }
 
+function ensureSafeBlindDir(repoRoot: string, safeGroup: string): string | null {
+  const segments = [
+    join(repoRoot, '.x-swarm'),
+    join(repoRoot, '.x-swarm', 'runtime'),
+    join(repoRoot, '.x-swarm', 'runtime', 'blind'),
+    join(repoRoot, '.x-swarm', 'runtime', 'blind', safeGroup),
+  ];
+  for (const dir of segments) {
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (info && (info.isSymbolicLink() || !info.isDirectory())) return null;
+  }
+  const targetDir = segments[segments.length - 1];
+  mkdirSync(targetDir, { recursive: true });
+  for (const dir of segments) {
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) return null;
+  }
+  return targetDir;
+}
+
+function parseBlindDraftPayload(rawPayload: unknown): { content: string | null; metadata?: unknown } {
+  try {
+    const parsed = JSON.parse(String(rawPayload));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { content: null };
+    }
+    const rec = parsed as Record<string, unknown>;
+    const content = typeof rec.content === 'string' ? rec.content : null;
+    return 'metadata' in rec && rec.metadata !== undefined
+      ? { content, metadata: rec.metadata }
+      : { content };
+  } catch {
+    return { content: null };
+  }
+}
+
+/**
+ * Evaluate FINAL_AUDIT approval state:
+ * - If active write workers with a bound worktree or branch exist, every one of them must have a
+ *   coordinator FINAL_AUDIT APPROVE (more recent than preId and not superseded by ACCEPT_FIX).
+ * - Otherwise fall back to swarm-level FINAL_AUDIT approval after preId.
+ */
+export function getFinalAuditApprovalState(db: DatabaseSync, swarmId: string, preId: number): {
+  approved: boolean;
+  perWorker: boolean;
+  missing_members: string[];
+} {
+  const writeWorkers = db.prepare(`SELECT member_id FROM members
+    WHERE swarm_id = ? AND role = 'worker' AND (worktree_path IS NOT NULL OR branch_name IS NOT NULL)
+    ORDER BY rowid`).all(swarmId).map(r => String(r.member_id));
+  if (writeWorkers.length > 0) {
+    const workerApproval = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
+      FROM audit_verdicts
+      WHERE swarm_id = ? AND stage = 'FINAL_AUDIT' AND target_member_id = ?
+        AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
+      ORDER BY id DESC LIMIT 1`);
+    const missing_members = writeWorkers.filter(
+      memberId => Number(workerApproval.get(swarmId, memberId)?.approval_id ?? 0) <= preId,
+    );
+    return {
+      approved: preId > 0 && missing_members.length === 0,
+      perWorker: true,
+      missing_members,
+    };
+  }
+  const row = db.prepare(`SELECT CASE WHEN verdict = 'APPROVE' THEN id END AS approval_id
+    FROM audit_verdicts WHERE swarm_id = ? AND stage = 'FINAL_AUDIT'
+      AND ((verdict = 'APPROVE' AND reviewer_id = 'coordinator') OR verdict = 'ACCEPT_FIX')
+    ORDER BY id DESC LIMIT 1`).get(swarmId);
+  const finalId = Number(row?.approval_id ?? 0);
+  return {
+    approved: preId > 0 && finalId > preId,
+    perWorker: false,
+    missing_members: [],
+  };
+}
+
 export function reveal(ctx: ToolContext, blind_group: string, expected: string[]) {
   const { db, swarmId } = ctx;
   const senders = db.prepare(`SELECT DISTINCT sender_id FROM board_events
@@ -304,9 +382,44 @@ export function reveal(ctx: ToolContext, blind_group: string, expected: string[]
     ? firstDraft.round : 1;
   appendEvent(ctx, 'blind_revealed', { blind_group, expected_members: expected, unlocked_count: changes },
     { stage, round, blind_group });
-  const revealed_events = db.prepare(`SELECT * FROM board_events
+  const swarm = getSwarm(db, swarmId);
+  const safeGroup = blind_group.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'group';
+  const rows = db.prepare(`SELECT * FROM board_events
     WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft' AND blind_locked = 0 ORDER BY id`)
-    .all(swarmId, blind_group);
+    .all(swarmId, blind_group) as Array<Record<string, unknown>>;
+  const revealed_events = rows.map(row => {
+    const parsed = parseBlindDraftPayload(row.payload_json);
+    const entry: Record<string, unknown> = {
+      ...row,
+      content: parsed.content,
+      ...('metadata' in parsed ? { metadata: parsed.metadata } : {}),
+    };
+    if (
+      typeof parsed.content === 'string'
+      && Buffer.byteLength(parsed.content, 'utf8') >= BLIND_REVEAL_MD_THRESHOLD_BYTES
+      && swarm.repo_root
+      && existsSync(swarm.repo_root)
+    ) {
+      try {
+        const groupDir = ensureSafeBlindDir(swarm.repo_root, safeGroup);
+        if (groupDir) {
+          const safeSender = String(row.sender_id).replace(/[^a-zA-Z0-9_-]/g, '_') || 'member';
+          const fileName = `${row.id}-${safeSender}.md`;
+          const fullPath = join(groupDir, fileName);
+          const fileInfo = lstatSync(fullPath, { throwIfNoEntry: false });
+          if (!fileInfo || (!fileInfo.isSymbolicLink() && fileInfo.isFile() && fileInfo.nlink === 1)) {
+            const md = `# Blind Draft · ${blind_group} · ${row.sender_id} (event #${row.id}, ${row.stage} R${row.round})\n\n${parsed.content}`;
+            writeFileSync(fullPath, md, { mode: 0o600 });
+            entry.content_md_path = fullPath;
+            entry.content_md_rel_path = `.x-swarm/runtime/blind/${safeGroup}/${fileName}`;
+          }
+        }
+      } catch {
+        // Best-effort fail-safe export: never abort reveal() on filesystem write issues.
+      }
+    }
+    return entry;
+  });
   return { revealed: true, blind_group, unlocked_count: changes, revealed_events };
 }
 
