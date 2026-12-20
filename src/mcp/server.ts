@@ -983,6 +983,7 @@ async function coordinate(name: string, args: unknown) {
         const waitStartedAt = Date.now();
         const deadline = waitStartedAt + waitMs;
         const seenExternalRunIds = new Map<string, string | null>();
+        const settledCache = new Map<string, Record<string, unknown>>();
 
         type InspectedMember =
           | { state: 'settled'; entry: Record<string, unknown> }
@@ -1105,8 +1106,14 @@ async function coordinate(name: string, args: unknown) {
           let hasExternalWorking = false;
 
           for (const id of member_ids) {
+            const cached = settledCache.get(id);
+            if (cached) {
+              settled.push(cached);
+              continue;
+            }
             const info = await inspectTarget(id);
             if (info.state === 'settled') {
+              settledCache.set(id, info.entry);
               settled.push(info.entry);
             } else {
               stillWorking.push(info.snapshot);

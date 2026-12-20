@@ -39,6 +39,9 @@ test('verify mode and coordinator MCP bindings build exact CLI flags across agy,
   assert.ok(claudeVerify.args.includes('Read,Glob,Grep,Bash'));
   assert.ok(claudeVerify.args.includes('--disallowedTools'));
   assert.ok(claudeVerify.args.includes('Edit,Write,NotebookEdit'));
+  const claudeVerifySettings = JSON.parse(claudeVerify.args[claudeVerify.args.indexOf('--settings') + 1]);
+  assert.deepEqual(claudeVerifySettings, { sandbox: { network: { allowLocalBinding: true } } });
+  assert.equal('enabled' in claudeVerifySettings.sandbox, false);
 
   const agyVerify = getDriver('agy').buildArgs({ prompt: 'test', mode: 'verify', targetDir: wtDir, mcp });
   const agySettings = JSON.parse(agyVerify.args[agyVerify.args.indexOf('--settings') + 1]);

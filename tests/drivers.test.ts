@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { extractActivityFromLine, extractSessionIdFromLine, readMemberActivity, writeMemberActivity, clearMemberActivity } from '../src/drivers/activity.ts';
-import { parseAgy } from '../src/drivers/agy.ts';
-import { parseClaude } from '../src/drivers/claude.ts';
-import { buildCodexArgs, parseCodex, resolveWorktreeGitWritablePaths } from '../src/drivers/codex.ts';
+import { agyDriver, buildAgyArgs, clearAgyFallbackCache, isAgyEffortRejectionError, parseAgy } from '../src/drivers/agy.ts';
+import { buildClaudeArgs, claudeDriver, clearClaudeFallbackCache, isClaudeSettingsRejectionError, parseClaude, toClaudeSandboxPath } from '../src/drivers/claude.ts';
+import {
+  buildCodexArgs, clearCodexCapabilityCache, codexDriver, detectCodexSandboxCapability,
+  isCodexV2RejectionError, parseCodex, parseCodexFeaturesOutput, resolveWorktreeGitWritablePaths,
+} from '../src/drivers/codex.ts';
+import { resolveWorktreeGitWritablePaths as resolveWorktreeGitWritablePathsShared } from '../src/drivers/worktree-git.ts';
 import { getDriver } from '../src/drivers/index.ts';
 import { runAgent, spawnCli } from '../src/drivers/spawn.ts';
 import { DriverError, X_SWARM_TOOLS, type DriverName } from '../src/drivers/types.ts';
@@ -37,6 +41,9 @@ test('exact fresh and resume matrix in both permission modes, including isolated
     const req = { prompt, mode, targetDir, mcp, model: 'model', effort: 'high' as const, resumeSessionId };
     const suffix = ['--model', 'model', '--effort', 'high'];
     const claude = getDriver('claude').buildArgs(req);
+    const claudeSandboxArgs = mode === 'readonly'
+      ? []
+      : ['--settings', '{"sandbox":{"network":{"allowLocalBinding":true}}}'];
     assert.deepEqual(claude, { spawnCwd: targetDir, args: [
       '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode',
       ...write
@@ -44,6 +51,7 @@ test('exact fresh and resume matrix in both permission modes, including isolated
         : verify
           ? ['dontAsk', '--tools', 'Read,Glob,Grep,Bash', '--allowedTools', 'Read,Glob,Grep,Bash,mcp__x_swarm__*', '--disallowedTools', 'Edit,Write,NotebookEdit']
           : ['dontAsk', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep,mcp__x_swarm__*'],
+      ...claudeSandboxArgs,
       '--mcp-config', config, '--strict-mcp-config', ...suffix,
       ...resumeSessionId ? ['--resume', 'sid'] : [], '--', prompt,
     ] });
@@ -87,7 +95,7 @@ test('exact fresh and resume matrix in both permission modes, including isolated
         ? ['auto', '--dangerously-skip-permissions', '--add-dir', targetDir]
         : verify
           ? ['plan', '--add-dir', targetDir, '--settings', '{"permissions":{"allow":["mcp(x_swarm/*)","command(*)"],"deny":["write_file(*)","edit_file(*)"]}}']
-          : ['plan', '--add-dir', targetDir, '--settings', '{"permissions":{"allow":["mcp(x_swarm/*)"],"deny":["write_file(*)","command(*)"]}}'],
+          : ['plan', '--add-dir', targetDir, '--settings', '{"permissions":{"allow":["mcp(x_swarm/*)"],"deny":["write_file(*)","edit_file(*)","command(*)"]}}'],
       ...suffix, ...resumeSessionId ? ['--conversation', 'sid'] : [],
     ] });
     const tools: Record<string, { eager: boolean }> = Object.fromEntries(X_SWARM_TOOLS.map(key => [key, { eager: true }]));
@@ -642,4 +650,421 @@ srv.listen(0, '127.0.0.1', async () => {
   assert.equal(verifyResult.wt_write_blocked, true);
   assert.equal(verifyResult.loopback, '200:VERIFY_PONG');
   assert.equal(verifyResult.outbound, 'ERR:EPERM');
+});
+
+function writeFakeExe(dir: string, name: string, source: string): string {
+  const full = join(dir, name);
+  writeFileSync(full, source, { mode: 0o755 });
+  chmodSync(full, 0o755);
+  return full;
+}
+
+test('Codex version-agnostic capability probe handles all feature states and fails closed safely', async t => {
+  assert.equal(resolveWorktreeGitWritablePaths, resolveWorktreeGitWritablePathsShared);
+
+  // Pure parser tests
+  const parsed = parseCodexFeaturesOutput([
+    'agent_message_board                      under development  false',
+    'network_proxy                            experimental       true',
+    'collaboration_modes                      removed            true',
+    'apply_patch_freeform                     removed            false',
+    '  ',
+    'unmatched header line',
+  ].join('\n'));
+  assert.deepEqual(parsed.get('agent_message_board'), { name: 'agent_message_board', stage: 'under development', effective: false });
+  assert.deepEqual(parsed.get('network_proxy'), { name: 'network_proxy', stage: 'experimental', effective: true });
+  assert.deepEqual(parsed.get('collaboration_modes'), { name: 'collaboration_modes', stage: 'removed', effective: true });
+  assert.deepEqual(parsed.get('apply_patch_freeform'), { name: 'apply_patch_freeform', stage: 'removed', effective: false });
+  assert.equal(parsed.size, 4);
+
+  // Pure error classifier tests
+  assert.equal(isCodexV2RejectionError('Error: Unknown feature flag: network_proxy'), true);
+  assert.equal(isCodexV2RejectionError('Error: unknown configuration field `permissions.*.foo` for -c/--config.'), true);
+  assert.equal(isCodexV2RejectionError('Error: unknown configuration field `default_permissions` for -c/--config.'), true);
+  assert.equal(isCodexV2RejectionError('Error: default_permissions requires a `[permissions]` table'), true);
+  assert.equal(isCodexV2RejectionError('Error: permissions profile `xswarm` cannot extend unsupported built-in profile `:workspace`'), true);
+  assert.equal(isCodexV2RejectionError('Error loading config.toml: unknown variant `limited`, expected `full`\nin `permissions`'), true);
+  assert.equal(isCodexV2RejectionError("error: unexpected argument '--enable' found"), true);
+  assert.equal(isCodexV2RejectionError('Error: 401 Unauthorized invalid API key'), false);
+  assert.equal(isCodexV2RejectionError('Error: connection reset by peer'), false);
+
+  const dir = realpathSync(mkdtempSync('/tmp/x-swarm-codex-probe-tests-'));
+  t.after(() => {
+    clearCodexCapabilityCache();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  clearCodexCapabilityCache();
+
+  // 1. v2 + network_proxy experimental true -> { compat: 'v2', enableNetworkProxyFlag: true }
+  const b1 = writeFakeExe(dir, 'codex-exp-true', `#!/bin/sh
+echo "network_proxy                            experimental       true"
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b1, bypassCache: true }), {
+    compat: 'v2',
+    enableNetworkProxyFlag: true,
+  });
+
+  // 2. v2 + network_proxy removed true -> graduated permanent-on, omit --enable flag
+  const b2 = writeFakeExe(dir, 'codex-removed-true', `#!/bin/sh
+echo "network_proxy                            removed            true"
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b2, bypassCache: true }), {
+    compat: 'v2',
+    enableNetworkProxyFlag: false,
+  });
+
+  // 3. v2 + network_proxy removed false -> FAIL CLOSED to legacy (never leak outbound!)
+  const b3 = writeFakeExe(dir, 'codex-removed-false', `#!/bin/sh
+echo "network_proxy                            removed            false"
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b3, bypassCache: true }), {
+    compat: 'legacy',
+    enableNetworkProxyFlag: false,
+  });
+
+  // 4. Step 1 rejects Unknown feature flag: network_proxy -> Step 2 succeeds with network_proxy stable true
+  const b4 = writeFakeExe(dir, 'codex-step2-true', `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes('--enable')) {
+  console.error('Error: Unknown feature flag: network_proxy');
+  process.exit(1);
+}
+console.log('network_proxy                            stable             true');
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b4, bypassCache: true }), {
+    compat: 'v2',
+    enableNetworkProxyFlag: false,
+  });
+
+  // 5a. Step 1 rejects Unknown feature flag -> Step 2 reports network_proxy false -> FAIL CLOSED
+  const b5a = writeFakeExe(dir, 'codex-step2-false', `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes('--enable')) {
+  console.error('Error: Unknown feature flag: network_proxy');
+  process.exit(1);
+}
+console.log('network_proxy                            stable             false');
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b5a, bypassCache: true }), {
+    compat: 'legacy',
+    enableNetworkProxyFlag: false,
+  });
+
+  // 5b. Step 1 rejects Unknown feature flag -> Step 2 omits network_proxy completely -> FAIL CLOSED
+  const b5b = writeFakeExe(dir, 'codex-step2-absent', `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes('--enable')) {
+  console.error('Error: Unknown feature flag: network_proxy');
+  process.exit(1);
+}
+console.log('shell_tool                               stable             true');
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b5b, bypassCache: true }), {
+    compat: 'legacy',
+    enableNetworkProxyFlag: false,
+  });
+
+  // 6. Old codex fails codex features on unknown default_permissions field -> FAIL CLOSED
+  const b6 = writeFakeExe(dir, 'codex-old', `#!/bin/sh
+echo 'Error: unknown configuration field \`default_permissions\` for -c/--config.' >&2
+exit 1
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b6, bypassCache: true }), {
+    compat: 'legacy',
+    enableNetworkProxyFlag: false,
+  });
+
+  // 7. Caching avoids re-running binary for identical stat signature
+  const countFile = join(dir, 'probe-count.txt');
+  const b7 = writeFakeExe(dir, 'codex-cached', `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(countFile)}, '1\\n');
+console.log('network_proxy                            experimental       true');
+`);
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b7 }), { compat: 'v2', enableNetworkProxyFlag: true });
+  assert.deepEqual(await detectCodexSandboxCapability({ bin: b7 }), { compat: 'v2', enableNetworkProxyFlag: true });
+  assert.equal(readFileSync(countFile, 'utf8').trim().split('\n').length, 1);
+
+  // 8. buildCodexArgs respects enableNetworkProxy: false without dropping v2 permissions
+  const mcp = {
+    runtimeDir: join(dir, 'rt'),
+    serverScriptPath: join(dir, 'server.ts'),
+    dbPath: join(dir, 'board.db'),
+    repoRoot: dir,
+    memberId: 'w1',
+    swarmId: 's1',
+  };
+  const noFlag = buildCodexArgs({ prompt: 'hi', mode: 'verify', targetDir: dir, mcp, sandboxCompat: 'v2', enableNetworkProxy: false });
+  assert.ok(!noFlag.args.includes('--enable'));
+  assert.ok(!noFlag.args.includes('network_proxy'));
+  assert.ok(noFlag.args.includes('default_permissions="xswarm"'));
+  assert.ok(noFlag.args.includes('permissions.xswarm.network.allow_local_binding=true'));
+});
+
+test('Codex Layer 2 reactive fallback retries ONCE in legacy, caches downgrade, and respects env overrides', async t => {
+  const dir = realpathSync(mkdtempSync('/tmp/x-swarm-codex-fallback-'));
+  const prevPath = process.env.PATH ?? '';
+  const prevCompat = process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+  t.after(() => {
+    process.env.PATH = prevPath;
+    if (prevCompat === undefined) delete process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+    else process.env.XSWARM_CODEX_SANDBOX_COMPAT = prevCompat;
+    clearCodexCapabilityCache();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  delete process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+  clearCodexCapabilityCache();
+
+  const logFile = join(dir, 'calls.jsonl');
+  // Fake codex: passes `features list` as v2, but rejects v2 `exec`/`exec resume` with config error and accepts legacy!
+  writeFakeExe(dir, 'codex', `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(argv) + '\\n');
+if (argv[0] === 'features') {
+  console.log('network_proxy                            experimental       true');
+  process.exit(0);
+}
+if (argv.includes('--enable') || argv.some(a => a.startsWith('default_permissions='))) {
+  console.error('Error: unknown configuration field \`default_permissions\` for -c/--config.');
+  process.exit(1);
+}
+const isResume = argv[1] === 'resume';
+const tid = isResume ? argv[argv.indexOf('--') + 1] : 'cx-fb-1';
+console.log(JSON.stringify({ type: 'thread.started', thread_id: tid }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'LEGACY_OK' } }));
+`);
+  process.env.PATH = `${dir}${delimiter}${prevPath}`;
+
+  const mcp = {
+    runtimeDir: join(dir, 'rt'),
+    serverScriptPath: join(dir, 'server.ts'),
+    dbPath: join(dir, 'board.db'),
+    repoRoot: dir,
+    memberId: 'w1',
+    swarmId: 's1',
+  };
+  const readCalls = () => readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as string[]);
+
+  // Call 1 (auto): probe -> v2 exec fails -> automatic single legacy retry succeeds & caches legacy
+  const res1 = await codexDriver.run({ prompt: 'hello', mode: 'write', targetDir: dir, mcp, timeoutMs: 10_000 });
+  assert.equal(res1.text, 'LEGACY_OK');
+  assert.equal(res1.sessionId, 'cx-fb-1');
+  const calls1 = readCalls();
+  assert.equal(calls1.length, 3, `expected probe + v2 fail + legacy retry, got ${calls1.length}`);
+  assert.equal(calls1[0][0], 'features');
+  assert.ok(calls1[1].includes('--enable'));
+  assert.ok(calls1[2].includes('-s') && calls1[2].includes('workspace-write'));
+
+  // Call 2 (auto, resume): cache hit -> skips probe and v2, goes straight to legacy exec resume!
+  const res2 = await codexDriver.run({
+    prompt: 'continue', mode: 'write', targetDir: dir, mcp, resumeSessionId: 'cx-fb-1', timeoutMs: 10_000,
+  });
+  assert.equal(res2.text, 'LEGACY_OK');
+  const calls2 = readCalls();
+  assert.equal(calls2.length, 4, 'second call must use cached legacy with zero probe or retry');
+  assert.equal(calls2[3][0], 'exec');
+  assert.equal(calls2[3][1], 'resume');
+  assert.ok(calls2[3].includes('sandbox_mode="workspace-write"'));
+
+  // XSWARM_CODEX_SANDBOX_COMPAT=v2 disables reactive fallback and propagates DriverError
+  clearCodexCapabilityCache();
+  process.env.XSWARM_CODEX_SANDBOX_COMPAT = 'v2';
+  await assert.rejects(
+    codexDriver.run({ prompt: 'forced v2', mode: 'write', targetDir: dir, mcp, timeoutMs: 10_000 }),
+    err => err instanceof DriverError && err.exitCode === 1 && /default_permissions/.test(err.stderr),
+  );
+  assert.equal(readCalls().length, 5, 'forced v2 must neither probe nor retry legacy');
+
+  // XSWARM_CODEX_SANDBOX_COMPAT=legacy skips probe completely and runs legacy directly
+  clearCodexCapabilityCache();
+  process.env.XSWARM_CODEX_SANDBOX_COMPAT = 'legacy';
+  const res3 = await codexDriver.run({ prompt: 'forced legacy', mode: 'verify', targetDir: dir, mcp, timeoutMs: 10_000 });
+  assert.equal(res3.text, 'LEGACY_OK');
+  const calls3 = readCalls();
+  assert.equal(calls3.length, 6, 'forced legacy must skip probe completely');
+  assert.ok(calls3[5].includes('-s') && calls3[5].includes('read-only'));
+});
+
+test('real installed codex binary passes version-agnostic capability probe', {
+  skip: spawnSync('codex', ['features', '--help'], { encoding: 'utf8', timeout: 5000 }).status !== 0
+    ? 'Requires codex binary with features subcommand on PATH'
+    : false,
+  timeout: 15_000,
+}, async t => {
+  t.after(() => clearCodexCapabilityCache());
+  clearCodexCapabilityCache();
+  const cap = await detectCodexSandboxCapability({ bypassCache: true });
+  assert.equal(cap.compat, 'v2');
+  assert.equal(cap.enableNetworkProxyFlag, true);
+});
+
+test('Claude Code sandbox --settings merging, //abs paths, and Layer 2 reactive fallback', async t => {
+  assert.equal(toClaudeSandboxPath('/Users/a/b'), '//Users/a/b');
+  assert.equal(toClaudeSandboxPath('//Users/a/b'), '//Users/a/b');
+  assert.equal(toClaudeSandboxPath('C:\\repo\\.git'), 'C:\\repo\\.git');
+  assert.equal(isClaudeSettingsRejectionError("error: unknown option '--settings'"), true);
+  assert.equal(isClaudeSettingsRejectionError('Error: sandbox required: settings passed with --settings failed validation'), true);
+  assert.equal(isClaudeSettingsRejectionError('Not logged in'), false);
+
+  const dir = realpathSync(mkdtempSync('/tmp/x-swarm-claude-compat-'));
+  const prevPath = process.env.PATH ?? '';
+  t.after(() => {
+    process.env.PATH = prevPath;
+    clearClaudeFallbackCache();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  clearClaudeFallbackCache();
+
+  // Set up real git repo + linked worktree to verify write/verify/readonly --settings
+  const repo = join(dir, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main']);
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+  writeFileSync(join(repo, 'a.txt'), 'hi\n');
+  execFileSync('git', ['-C', repo, 'add', 'a.txt']);
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'init']);
+  const wt = join(repo, '.x-swarm', 'wt', 's1', 'w1');
+  mkdirSync(join(repo, '.x-swarm', 'wt', 's1'), { recursive: true });
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'x-swarm/s1/w1', wt, 'HEAD']);
+
+  const mcp = {
+    runtimeDir: join(repo, '.x-swarm/runtime/w1'),
+    serverScriptPath: join(repo, 'server.ts'),
+    dbPath: join(repo, '.x-swarm/board.db'),
+    repoRoot: repo,
+    memberId: 'w1',
+    swarmId: 's1',
+  };
+
+  // Non-worktree write: allowLocalBinding only, NO enabled, NO filesystem
+  const writeNonWt = buildClaudeArgs({ prompt: 'p', mode: 'write', targetDir: repo, mcp });
+  const writeNonWtSettings = JSON.parse(writeNonWt.args[writeNonWt.args.indexOf('--settings') + 1]);
+  assert.deepEqual(writeNonWtSettings, { sandbox: { network: { allowLocalBinding: true } } });
+  assert.equal('enabled' in writeNonWtSettings.sandbox, false);
+
+  // Linked worktree write: allowLocalBinding + //abs allowWrite, NO enabled
+  const writeWt = buildClaudeArgs({ prompt: 'p', mode: 'write', targetDir: wt, mcp });
+  const writeWtSettings = JSON.parse(writeWt.args[writeWt.args.indexOf('--settings') + 1]);
+  const expectedGitPaths = resolveWorktreeGitWritablePaths(wt).map(toClaudeSandboxPath);
+  assert.ok(expectedGitPaths.length >= 3 && expectedGitPaths.every(p => p.startsWith('//')));
+  assert.deepEqual(writeWtSettings, {
+    sandbox: {
+      network: { allowLocalBinding: true },
+      filesystem: { allowWrite: expectedGitPaths },
+    },
+  });
+  assert.equal('enabled' in writeWtSettings.sandbox, false);
+
+  // Verify in worktree: allowLocalBinding only, NO filesystem, NO enabled
+  const verifyWt = buildClaudeArgs({ prompt: 'p', mode: 'verify', targetDir: wt, mcp });
+  const verifySettings = JSON.parse(verifyWt.args[verifyWt.args.indexOf('--settings') + 1]);
+  assert.deepEqual(verifySettings, { sandbox: { network: { allowLocalBinding: true } } });
+  assert.equal('enabled' in verifySettings.sandbox, false);
+
+  // Readonly: NO --settings
+  const ro = buildClaudeArgs({ prompt: 'p', mode: 'readonly', targetDir: repo, mcp });
+  assert.ok(!ro.args.includes('--settings'));
+
+  // skipSandboxSettings: omits --settings in write & verify
+  assert.ok(!buildClaudeArgs({ prompt: 'p', mode: 'write', targetDir: wt, mcp, skipSandboxSettings: true }).args.includes('--settings'));
+
+  // Layer 2 reactive fallback when fake claude rejects --settings
+  const binDir = join(dir, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const logFile = join(dir, 'claude-calls.jsonl');
+  writeFakeExe(binDir, 'claude', `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(argv) + '\\n');
+if (argv.includes('--settings')) {
+  console.error("error: unknown option '--settings'");
+  process.exit(1);
+}
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'cl-fb-1', result: 'CLAUDE_FB_OK' }));
+`);
+  process.env.PATH = `${binDir}${delimiter}${prevPath}`;
+  const readCalls = () => readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as string[]);
+
+  const r1 = await claudeDriver.run({ prompt: 'go', mode: 'write', targetDir: wt, mcp, timeoutMs: 10_000 });
+  assert.equal(r1.text, 'CLAUDE_FB_OK');
+  assert.equal(r1.sessionId, 'cl-fb-1');
+  const calls1 = readCalls();
+  assert.equal(calls1.length, 2, 'should fail once with --settings then retry cleanly without it');
+  assert.ok(calls1[0].includes('--settings'));
+  assert.ok(!calls1[1].includes('--settings'));
+
+  // Second run hits cache and skips --settings on the very first attempt
+  const r2 = await claudeDriver.run({ prompt: 'go2', mode: 'verify', targetDir: wt, mcp, timeoutMs: 10_000 });
+  assert.equal(r2.text, 'CLAUDE_FB_OK');
+  const calls2 = readCalls();
+  assert.equal(calls2.length, 3, 'cached skip must avoid failed --settings retry on subsequent run');
+  assert.ok(!calls2[2].includes('--settings'));
+});
+
+test('AGY readonly denies edit_file(*) and Layer 2 reactive fallback drops unsupported --effort', async t => {
+  assert.equal(isAgyEffortRejectionError('flags provided but not defined: -effort'), true);
+  assert.equal(isAgyEffortRejectionError('flags provided but not defined: --effort'), true);
+  assert.equal(isAgyEffortRejectionError('Error: --settings: unknown setting "sandbox"'), false);
+
+  const dir = realpathSync(mkdtempSync('/tmp/x-swarm-agy-compat-'));
+  const prevPath = process.env.PATH ?? '';
+  t.after(() => {
+    process.env.PATH = prevPath;
+    clearAgyFallbackCache();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  clearAgyFallbackCache();
+
+  const mcp = {
+    runtimeDir: join(dir, 'rt'),
+    serverScriptPath: join(dir, 'server.ts'),
+    dbPath: join(dir, 'board.db'),
+    repoRoot: dir,
+    memberId: 'a1',
+    swarmId: 's1',
+  };
+
+  // Readonly deny list includes write_file(*), edit_file(*), command(*)
+  const ro = buildAgyArgs({ prompt: 'audit', mode: 'readonly', targetDir: dir, mcp });
+  const roSettings = JSON.parse(ro.args[ro.args.indexOf('--settings') + 1]);
+  assert.deepEqual(roSettings, {
+    permissions: {
+      allow: ['mcp(x_swarm/*)'],
+      deny: ['write_file(*)', 'edit_file(*)', 'command(*)'],
+    },
+  });
+
+  // Layer 2 fallback on older agy binary rejecting --effort (exit 2, 0 stdout)
+  const binDir = join(dir, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const logFile = join(dir, 'agy-calls.jsonl');
+  writeFakeExe(binDir, 'agy', `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(argv) + '\\n');
+if (argv.includes('--effort')) {
+  console.error('flags provided but not defined: -effort');
+  process.exit(2);
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-fb-1', status: 'SUCCESS', response: 'AGY_FB_OK' } }));
+`);
+  process.env.PATH = `${binDir}${delimiter}${prevPath}`;
+  const readCalls = () => readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as string[]);
+
+  const r1 = await agyDriver.run({ prompt: 'go', mode: 'verify', targetDir: dir, effort: 'high', mcp, timeoutMs: 10_000 });
+  assert.equal(r1.text, 'AGY_FB_OK');
+  assert.equal(r1.sessionId, 'ag-fb-1');
+  const calls1 = readCalls();
+  assert.equal(calls1.length, 2);
+  assert.ok(calls1[0].includes('--effort'));
+  assert.ok(!calls1[1].includes('--effort'));
+
+  // Subsequent run hits cached skipEffort and omits --effort immediately
+  const r2 = await agyDriver.run({ prompt: 'go2', mode: 'verify', targetDir: dir, effort: 'medium', mcp, timeoutMs: 10_000 });
+  assert.equal(r2.text, 'AGY_FB_OK');
+  const calls2 = readCalls();
+  assert.equal(calls2.length, 3);
+  assert.ok(!calls2[2].includes('--effort'));
 });

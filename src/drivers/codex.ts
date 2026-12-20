@@ -1,80 +1,278 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
-import { mcpEnv, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS, type AgentDriver, type AgentRunRequest } from './types.ts';
+import { spawn } from 'node:child_process';
+import { accessSync, constants, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, sep } from 'node:path';
+import {
+  DriverError, mcpEnv, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS,
+  type AgentDriver, type AgentRunRequest,
+} from './types.ts';
 import { runAgent, sessionId as requireId } from './spawn.ts';
+import { resolveWorktreeGitWritablePaths } from './worktree-git.ts';
+
+export { resolveWorktreeGitWritablePaths };
 
 export type CodexSandboxCompat = 'v2' | 'legacy';
+export type CodexSandboxCompatSetting = 'auto' | CodexSandboxCompat;
 
-function canonicalPath(p: string): string {
+export interface CodexSandboxCapability {
+  compat: CodexSandboxCompat;
+  enableNetworkProxyFlag: boolean;
+}
+
+export interface CodexFeatureEntry {
+  name: string;
+  stage: string;
+  effective: boolean;
+}
+
+const FEATURE_LINE_RE = /^([a-z0-9_.-]+)\s+(.+?)\s+(true|false)\s*$/;
+const UNKNOWN_NETWORK_PROXY_FLAG_RE = /Unknown feature flag:\s*network_proxy/i;
+const CODEX_V2_REJECTION_RE =
+  /Unknown feature flag:\s*network_proxy|unknown configuration field\s+[`'"]?(?:default_permissions|permissions\.)|\b(?:default_permissions|permissions(?:\.xswarm)?)\b.*(?:requires|unknown|unsupported|invalid|expected|unrecognized)|(?:Error loading config\.toml|failed to load (?:bootstrap )?configuration)[\s\S]*\b(?:permissions|default_permissions|network_proxy)\b|unexpected argument\s+'--enable'/i;
+
+const PROBE_MAX_OUTPUT_BYTES = 512 * 1024;
+const DEFAULT_PROBE_TIMEOUT_MS = 3000;
+const LEGACY_CAPABILITY: CodexSandboxCapability = Object.freeze({
+  compat: 'legacy',
+  enableNetworkProxyFlag: false,
+});
+
+const codexCapCache = new Map<string, CodexSandboxCapability>();
+const codexCapInFlight = new Map<string, Promise<CodexSandboxCapability>>();
+
+function resolveBinaryCacheKey(bin: string): string {
+  const sigFor = (candidate: string): string | null => {
+    try {
+      const info = statSync(candidate, { throwIfNoEntry: false, bigint: true });
+      if (!info?.isFile()) return null;
+      accessSync(candidate, constants.X_OK);
+      let real = candidate;
+      try { real = realpathSync(candidate); } catch { /* Keep candidate path. */ }
+      const realInfo = statSync(real, { throwIfNoEntry: false, bigint: true }) ?? info;
+      return `${real}:${realInfo.ino}:${realInfo.size}:${realInfo.mtimeNs}`;
+    } catch {
+      return null;
+    }
+  };
+  if (bin.includes('/') || bin.includes(sep)) {
+    return sigFor(bin) ?? `path:${bin}`;
+  }
+  const rawPath = process.env.PATH ?? '';
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue;
+    const hit = sigFor(join(dir, bin));
+    if (hit) return hit;
+  }
+  return `missing:${rawPath}:${bin}`;
+}
+
+function resolveCodexCompatEnv(): CodexSandboxCompatSetting {
+  const raw = process.env.XSWARM_CODEX_SANDBOX_COMPAT?.trim().toLowerCase();
+  if (raw === 'legacy') return 'legacy';
+  if (raw === 'v2') return 'v2';
+  return 'auto';
+}
+
+export function parseCodexFeaturesOutput(stdout: string): Map<string, CodexFeatureEntry> {
+  const map = new Map<string, CodexFeatureEntry>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = FEATURE_LINE_RE.exec(line);
+    if (!match) continue;
+    map.set(match[1], {
+      name: match[1],
+      stage: match[2].trim().toLowerCase(),
+      effective: match[3] === 'true',
+    });
+  }
+  return map;
+}
+
+export function isCodexV2RejectionError(stderr: string): boolean {
+  return CODEX_V2_REJECTION_RE.test(stderr);
+}
+
+export function clearCodexCapabilityCache(): void {
+  codexCapCache.clear();
+  codexCapInFlight.clear();
+}
+
+interface ProbeOutcome {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  abortedBySignal?: NodeJS.Signals;
+  error?: Error;
+}
+
+function runCodexProbe(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<ProbeOutcome> {
+  return new Promise(resolve => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let abortedBySignal: NodeJS.Signals | undefined;
+    let settled = false;
+    let error: Error | undefined;
+
+    const child = spawn(bin, args, {
+      shell: false,
+      detached: true,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const killTree = () => {
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+    };
+
+    const onSigTerm = () => abortForSignal('SIGTERM');
+    const onSigInt = () => abortForSignal('SIGINT');
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.off('SIGTERM', onSigTerm);
+      process.off('SIGINT', onSigInt);
+      killTree();
+      resolve({ code, stdout, stderr, timedOut, abortedBySignal, error });
+    };
+
+    const abortForSignal = (sig: NodeJS.Signals) => {
+      abortedBySignal = sig;
+      killTree();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finish(null);
+    };
+
+    process.once('SIGTERM', onSigTerm);
+    process.once('SIGINT', onSigInt);
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.setEncoding('utf8').on('data', chunk => {
+      if (stdout.length < PROBE_MAX_OUTPUT_BYTES) {
+        stdout += chunk.slice(0, PROBE_MAX_OUTPUT_BYTES - stdout.length);
+      }
+    });
+    child.stderr?.setEncoding('utf8').on('data', chunk => {
+      if (stderr.length < PROBE_MAX_OUTPUT_BYTES) {
+        stderr += chunk.slice(0, PROBE_MAX_OUTPUT_BYTES - stderr.length);
+      }
+    });
+    child.once('error', err => {
+      error = err;
+      finish(null);
+    });
+    child.once('close', code => {
+      finish(code);
+    });
+  });
+}
+
+async function probeCodexBinary(bin: string, timeoutMs: number): Promise<CodexSandboxCapability> {
+  let probeDir: string | null = null;
   try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
+    probeDir = mkdtempSync(join(tmpdir(), 'xswarm-codex-probe-'));
+    let canonicalProbeDir = probeDir;
+    try { canonicalProbeDir = realpathSync(probeDir); } catch { /* Keep raw temp path. */ }
+
+    const probeEnv: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: canonicalProbeDir };
+    const v2ConfigArgs = [
+      '-c', 'default_permissions="xswarm"',
+      '-c', 'permissions.xswarm.extends=":workspace"',
+      '-c', 'permissions.xswarm.network.enabled=true',
+      '-c', 'permissions.xswarm.network.allow_local_binding=true',
+      '-c', 'permissions.xswarm.network.mode="limited"',
+      '-c', `permissions.xswarm.filesystem={ ${JSON.stringify(canonicalProbeDir)}="write" }`,
+    ];
+
+    // Step 1: validate full v2 schema + --enable network_proxy in a single ~100ms call.
+    const step1Args = ['features', '--enable', 'network_proxy', ...v2ConfigArgs, 'list'];
+    const step1 = await runCodexProbe(bin, step1Args, probeEnv, timeoutMs);
+    if (step1.abortedBySignal) {
+      throw new DriverError(bin, step1Args, canonicalProbeDir, null, false, step1.stderr, step1.stdout, new Error(step1.abortedBySignal));
+    }
+    if (!step1.error && !step1.timedOut && step1.code === 0) {
+      const np = parseCodexFeaturesOutput(step1.stdout).get('network_proxy');
+      if (np?.effective) {
+        return {
+          compat: 'v2',
+          enableNetworkProxyFlag: np.stage !== 'removed',
+        };
+      }
+      // Fail closed: NEVER set permissions.xswarm.network.enabled=true without verified active network_proxy.
+      return { ...LEGACY_CAPABILITY };
+    }
+
+    // Step 2: if a future Codex graduated and deleted the --enable network_proxy toggle, retry without --enable.
+    if (!step1.error && !step1.timedOut && UNKNOWN_NETWORK_PROXY_FLAG_RE.test(step1.stderr)) {
+      const step2Args = ['features', ...v2ConfigArgs, 'list'];
+      const step2 = await runCodexProbe(bin, step2Args, probeEnv, timeoutMs);
+      if (step2.abortedBySignal) {
+        throw new DriverError(bin, step2Args, canonicalProbeDir, null, false, step2.stderr, step2.stdout, new Error(step2.abortedBySignal));
+      }
+      if (!step2.error && !step2.timedOut && step2.code === 0) {
+        const np = parseCodexFeaturesOutput(step2.stdout).get('network_proxy');
+        if (np?.effective) {
+          return { compat: 'v2', enableNetworkProxyFlag: false };
+        }
+      }
+    }
+
+    return { ...LEGACY_CAPABILITY };
+  } catch (err) {
+    if (err instanceof DriverError) throw err;
+    return { ...LEGACY_CAPABILITY };
+  } finally {
+    if (probeDir) {
+      try { rmSync(probeDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
   }
 }
 
-export function resolveWorktreeGitWritablePaths(targetDir: string): string[] {
-  try {
-    const dotGitPath = join(targetDir, '.git');
-    const dotGitStat = statSync(dotGitPath, { throwIfNoEntry: false });
-    if (!dotGitStat?.isFile()) return [];
+export async function detectCodexSandboxCapability(
+  opts?: { bin?: string; bypassCache?: boolean; timeoutMs?: number },
+): Promise<CodexSandboxCapability> {
+  const bin = opts?.bin || 'codex';
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const cacheKey = resolveBinaryCacheKey(bin);
 
-    const dotGitContent = readFileSync(dotGitPath, 'utf8');
-    const gitDirMatch = /^gitdir:\s*(.+)$/m.exec(dotGitContent);
-    if (!gitDirMatch) return [];
-
-    const baseDir = canonicalPath(targetDir);
-    const gitDir = canonicalPath(resolve(baseDir, gitDirMatch[1].trim()));
-
-    let rawCommonDir = resolve(gitDir, '../..');
-    try {
-      const commonDirFile = join(gitDir, 'commondir');
-      if (statSync(commonDirFile, { throwIfNoEntry: false })?.isFile()) {
-        const commonRel = readFileSync(commonDirFile, 'utf8').trim();
-        if (commonRel) rawCommonDir = resolve(gitDir, commonRel);
-      }
-    } catch { /* Fallback to parent-of-worktrees directory. */ }
-    const gitCommonDir = canonicalPath(rawCommonDir);
-
-    const paths: string[] = [gitDir, join(gitCommonDir, 'objects')];
-
-    try {
-      const headFile = join(gitDir, 'HEAD');
-      if (statSync(headFile, { throwIfNoEntry: false })?.isFile()) {
-        const headContent = readFileSync(headFile, 'utf8');
-        const refMatch = /^ref:\s*(.+)$/m.exec(headContent);
-        if (refMatch) {
-          const refName = refMatch[1].trim();
-          const refsRoot = join(gitCommonDir, 'refs');
-          const logsRefsRoot = join(gitCommonDir, 'logs', 'refs');
-          const refPath = resolve(gitCommonDir, refName);
-          const logPath = resolve(join(gitCommonDir, 'logs'), refName);
-          if (refName.startsWith('refs/') && refPath.startsWith(refsRoot + sep) && logPath.startsWith(logsRefsRoot + sep)) {
-            const refsHeadsDir = join(refsRoot, 'heads');
-            const logsHeadsDir = join(logsRefsRoot, 'heads');
-            const refDir = dirname(refPath);
-            const logDir = dirname(logPath);
-            const isScopedSubdir = refDir !== refsHeadsDir && refDir.startsWith(refsHeadsDir + sep);
-            if (isScopedSubdir) {
-              paths.push(refDir);
-              if (logDir !== logsHeadsDir && logDir.startsWith(logsHeadsDir + sep) && existsSync(logDir)) {
-                paths.push(logDir);
-              } else {
-                paths.push(logPath, `${logPath}.lock`);
-              }
-            } else {
-              // Flat top-level branch (e.g. refs/heads/foo): never grant all of refs/heads.
-              paths.push(refPath, `${refPath}.lock`, logPath, `${logPath}.lock`);
-            }
-          }
-        }
-      }
-    } catch { /* Detached or unreadable HEAD: keep gitDir + objects. */ }
-
-    return [...new Set(paths)];
-  } catch {
-    return [];
+  if (!opts?.bypassCache) {
+    const cached = codexCapCache.get(cacheKey);
+    if (cached) return cached;
+    const existing = codexCapInFlight.get(cacheKey);
+    if (existing) return existing;
   }
+
+  const task = probeCodexBinary(bin, timeoutMs).then(result => {
+    if (codexCapCache.size > 32) codexCapCache.clear();
+    codexCapCache.set(cacheKey, result);
+    return result;
+  }).finally(() => {
+    if (codexCapInFlight.get(cacheKey) === task) {
+      codexCapInFlight.delete(cacheKey);
+    }
+  });
+
+  if (!opts?.bypassCache) {
+    codexCapInFlight.set(cacheKey, task);
+  }
+  return task;
 }
 
 export function parseCodex(stdout: string) {
@@ -97,11 +295,12 @@ export function parseCodex(stdout: string) {
 }
 
 export function buildCodexArgs(
-  req: AgentRunRequest & { sandboxCompat?: CodexSandboxCompat },
+  req: AgentRunRequest & { sandboxCompat?: CodexSandboxCompat; enableNetworkProxy?: boolean },
 ): { args: string[]; spawnCwd: string } {
   const { prompt, mode, targetDir, model, effort, resumeSessionId, mcp } = req;
   const compat: CodexSandboxCompat = req.sandboxCompat
-    ?? (process.env.XSWARM_CODEX_SANDBOX_COMPAT === 'legacy' ? 'legacy' : 'v2');
+    ?? (resolveCodexCompatEnv() === 'legacy' ? 'legacy' : 'v2');
+  const enableNetworkProxy = req.enableNetworkProxy ?? true;
   const gitWritablePaths = mode === 'write' ? resolveWorktreeGitWritablePaths(targetDir) : [];
 
   const args: string[] = [];
@@ -125,8 +324,10 @@ export function buildCodexArgs(
       args.push('-c', 'default_permissions=":read-only"');
     } else {
       const baseProfile = mode === 'write' ? ':workspace' : ':read-only';
+      if (enableNetworkProxy) {
+        args.push('--enable', 'network_proxy');
+      }
       args.push(
-        '--enable', 'network_proxy',
         '-c', 'default_permissions="xswarm"',
         '-c', `permissions.xswarm.extends="${baseProfile}"`,
         '-c', 'permissions.xswarm.network.enabled=true',
@@ -165,7 +366,54 @@ export const codexDriver: AgentDriver = {
   name: 'codex',
   buildArgs(req) { return buildCodexArgs(req); },
   async run(req) {
-    const res = await runAgent(codexDriver, req, parseCodex);
-    return { ...res, timing: res.timing };
+    const envMode = resolveCodexCompatEnv();
+    let cap: CodexSandboxCapability;
+    let allowFallback = false;
+
+    if (envMode === 'legacy') {
+      cap = { ...LEGACY_CAPABILITY };
+    } else if (envMode === 'v2') {
+      cap = { compat: 'v2', enableNetworkProxyFlag: true };
+    } else {
+      const probeTimeoutMs = req.timeoutMs !== undefined
+        ? Math.min(DEFAULT_PROBE_TIMEOUT_MS, Math.max(500, Math.floor(req.timeoutMs / 3)))
+        : DEFAULT_PROBE_TIMEOUT_MS;
+      cap = await detectCodexSandboxCapability({ timeoutMs: probeTimeoutMs });
+      allowFallback = cap.compat === 'v2';
+    }
+
+    const runWithCap = (selected: CodexSandboxCapability) => {
+      const runner: AgentDriver = {
+        ...codexDriver,
+        buildArgs: (r) => buildCodexArgs({
+          ...r,
+          sandboxCompat: selected.compat,
+          enableNetworkProxy: selected.enableNetworkProxyFlag,
+        }),
+      };
+      return runAgent(runner, req, parseCodex);
+    };
+
+    try {
+      const res = await runWithCap(cap);
+      return { ...res, timing: res.timing };
+    } catch (err) {
+      if (
+        allowFallback &&
+        err instanceof DriverError &&
+        !err.timedOut &&
+        (err.exitCode === 1 || err.exitCode === 2) &&
+        (err.timing?.stdout_bytes ?? 0) === 0 &&
+        !err.stdoutSnippet.trim() &&
+        isCodexV2RejectionError(err.stderr)
+      ) {
+        const cacheKey = resolveBinaryCacheKey('codex');
+        if (codexCapCache.size > 32) codexCapCache.clear();
+        codexCapCache.set(cacheKey, { ...LEGACY_CAPABILITY });
+        const retryRes = await runWithCap(LEGACY_CAPABILITY);
+        return { ...retryRes, timing: retryRes.timing };
+      }
+      throw err;
+    }
   },
 };

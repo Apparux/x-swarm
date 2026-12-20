@@ -1,5 +1,45 @@
-import type { AgentDriver } from './types.ts';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { delimiter, join, sep } from 'node:path';
+import { DriverError, type AgentDriver, type AgentRunRequest } from './types.ts';
 import { runAgent, sessionId, writeMcpConfig } from './spawn.ts';
+
+const AGY_EFFORT_REJECTION_RE = /flags provided but not defined:\s*-+effort/i;
+
+const agySkipEffortCache = new Map<string, boolean>();
+
+function resolveBinaryCacheKey(bin: string): string {
+  const sigFor = (candidate: string): string | null => {
+    try {
+      const info = statSync(candidate, { throwIfNoEntry: false, bigint: true });
+      if (!info?.isFile()) return null;
+      accessSync(candidate, constants.X_OK);
+      let real = candidate;
+      try { real = realpathSync(candidate); } catch { /* Keep candidate path. */ }
+      const realInfo = statSync(real, { throwIfNoEntry: false, bigint: true }) ?? info;
+      return `${real}:${realInfo.ino}:${realInfo.size}:${realInfo.mtimeNs}`;
+    } catch {
+      return null;
+    }
+  };
+  if (bin.includes('/') || bin.includes(sep)) {
+    return sigFor(bin) ?? `path:${bin}`;
+  }
+  const rawPath = process.env.PATH ?? '';
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue;
+    const hit = sigFor(join(dir, bin));
+    if (hit) return hit;
+  }
+  return `missing:${rawPath}:${bin}`;
+}
+
+export function isAgyEffortRejectionError(stderr: string): boolean {
+  return AGY_EFFORT_REJECTION_RE.test(stderr);
+}
+
+export function clearAgyFallbackCache(): void {
+  agySkipEffortCache.clear();
+}
 
 function extractAgyResult(stdout: string): Record<string, any> {
   const trimmed = stdout.trim();
@@ -35,23 +75,49 @@ export function parseAgy(stdout: string) {
   return { sessionId: sessionId(result.conversation_id), text: typeof result.response === 'string' ? result.response.trimEnd() : '' };
 }
 
+export function buildAgyArgs(req: AgentRunRequest): { args: string[]; spawnCwd: string } {
+  const { prompt, mode, targetDir, model, effort, resumeSessionId, mcp } = req;
+  writeMcpConfig(mcp, true);
+  const args = ['-p', prompt, '--output-format', 'stream-json', '--mode'];
+  if (mode === 'write') args.push('auto', '--dangerously-skip-permissions', '--add-dir', targetDir);
+  else if (mode === 'verify') args.push('plan', '--add-dir', targetDir, '--settings',
+    '{"permissions":{"allow":["mcp(x_swarm/*)","command(*)"],"deny":["write_file(*)","edit_file(*)"]}}');
+  else args.push('plan', '--add-dir', targetDir, '--settings',
+    '{"permissions":{"allow":["mcp(x_swarm/*)"],"deny":["write_file(*)","edit_file(*)","command(*)"]}}');
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
+  if (resumeSessionId) args.push('--conversation', resumeSessionId);
+  return { args, spawnCwd: mcp.runtimeDir };
+}
+
 export const agyDriver: AgentDriver = {
   name: 'agy',
-  buildArgs({ prompt, mode, targetDir, model, effort, resumeSessionId, mcp }) {
-    writeMcpConfig(mcp, true);
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--mode'];
-    if (mode === 'write') args.push('auto', '--dangerously-skip-permissions', '--add-dir', targetDir);
-    else if (mode === 'verify') args.push('plan', '--add-dir', targetDir, '--settings',
-      '{"permissions":{"allow":["mcp(x_swarm/*)","command(*)"],"deny":["write_file(*)","edit_file(*)"]}}');
-    else args.push('plan', '--add-dir', targetDir, '--settings',
-      '{"permissions":{"allow":["mcp(x_swarm/*)"],"deny":["write_file(*)","command(*)"]}}');
-    if (model) args.push('--model', model);
-    if (effort) args.push('--effort', effort);
-    if (resumeSessionId) args.push('--conversation', resumeSessionId);
-    return { args, spawnCwd: mcp.runtimeDir };
-  },
+  buildArgs(req) { return buildAgyArgs(req); },
   async run(req) {
-    const res = await runAgent(agyDriver, req, parseAgy);
-    return { ...res, timing: res.timing };
+    const cacheKey = resolveBinaryCacheKey('agy');
+    const skipEffort = agySkipEffortCache.get(cacheKey) === true;
+    const effectiveReq = skipEffort && req.effort ? { ...req, effort: null } : req;
+
+    try {
+      const res = await runAgent(agyDriver, effectiveReq, parseAgy);
+      return { ...res, timing: res.timing };
+    } catch (err) {
+      if (
+        !skipEffort &&
+        req.effort &&
+        err instanceof DriverError &&
+        !err.timedOut &&
+        err.exitCode === 2 &&
+        (err.timing?.stdout_bytes ?? 0) === 0 &&
+        !err.stdoutSnippet.trim() &&
+        isAgyEffortRejectionError(err.stderr)
+      ) {
+        if (agySkipEffortCache.size > 32) agySkipEffortCache.clear();
+        agySkipEffortCache.set(cacheKey, true);
+        const retryRes = await runAgent(agyDriver, { ...req, effort: null }, parseAgy);
+        return { ...retryRes, timing: retryRes.timing };
+      }
+      throw err;
+    }
   },
 };

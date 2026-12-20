@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -8,6 +9,7 @@ import { getMember, openBoardDb } from '../src/db/board.ts';
 import { writeLastRunRecord } from '../src/drivers/activity.ts';
 import { MCP_SAFE_WAIT_MS } from '../src/drivers/spawn.ts';
 import { cleanupSwarmWorktrees } from '../src/orchestrator/runner.ts';
+import { createWorktree } from '../src/orchestrator/worktree.ts';
 
 function tmpRepo(t: TestContext, prefix = '/tmp/x-swarm-resilience-') {
   const root = realpathSync(mkdtempSync(prefix));
@@ -710,6 +712,92 @@ if (prompt.includes('SLOW')) {
     assert.equal(deadWait.body.settled[0].code, 'PROCESS_EXITED');
     // Finish remaining local w_slow before exit.
     await call('swarm_wait', { swarm_id: swarmId, member_id: 'w_slow', timeout_ms: 10_000 });
+  });
+});
+
+test('Verifier Minor #3: swarm_wait mode=all caches settled entries across 300ms external polls without redundant git spawns', { timeout: 20000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const gitLog = join(root, '.x-swarm/git-calls.log');
+  const gitBinDir = realpathSync(mkdtempSync('/tmp/x-swarm-git-spy-'));
+  t.after(() => rmSync(gitBinDir, { recursive: true, force: true }));
+  const spyPath = join(gitBinDir, 'git');
+  writeFileSync(spyPath, `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(gitLog)}
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+  chmodSync(spyPath, 0o755);
+
+  await withControlMcp(t, root, { PATH: `${gitBinDir}${delimiter}${process.env.PATH ?? ''}` }, async (call) => {
+    const init = await call('swarm_init', {
+      goal: 'settled-cache-test',
+      dynamic: true,
+      members: [
+        { member_id: 'w_dead', role: 'worker', driver: 'agy', mode: 'write' },
+        { member_id: 'w_ext', role: 'verifier', driver: 'agy', mode: 'readonly' },
+      ],
+    });
+    assert.equal(init.isError, false, JSON.stringify(init.body));
+    const swarmId = init.body.swarm_id as string;
+
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    t.after(() => { if (db.isOpen) db.close(); });
+    const deadRt = join(root, '.x-swarm/runtime/w_dead');
+    const extRt = join(root, '.x-swarm/runtime/w_ext');
+    mkdirSync(deadRt, { recursive: true });
+    mkdirSync(extRt, { recursive: true });
+
+    // w_dead has a real worktree and a dead external PID -> immediately settles via summarizeWorktreeDirtyState (spawns git).
+    const baseCommit = (db.prepare('SELECT base_commit FROM swarms WHERE id = ?').get(swarmId) as { base_commit: string }).base_commit;
+    const wt = await createWorktree(root, swarmId, 'w_dead', baseCommit);
+    const deadPid = getDeadPid();
+    db.prepare("UPDATE members SET status = 'working', worktree_path = ?, branch_name = ? WHERE swarm_id = ? AND member_id = 'w_dead'")
+      .run(wt.worktreePath, wt.branchName, swarmId);
+    writeFileSync(join(deadRt, 'run.pid'), JSON.stringify({
+      pid: deadPid, swarm_id: swarmId, run_id: 'dead-cache-1', started_at: Date.now() - 1000, timeout_ms: 30_000,
+    }));
+
+    // w_ext is externally working for ~1050ms -> forces >=3 poll iterations at 300ms each in mode='all'.
+    db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id = 'w_ext'").run(swarmId);
+    writeFileSync(join(extRt, 'run.pid'), JSON.stringify({
+      pid: process.pid, swarm_id: swarmId, run_id: 'ext-cache-1', started_at: Date.now(), timeout_ms: 30_000,
+    }));
+
+    // Clear git calls accumulated during swarm_init before starting swarm_wait.
+    writeFileSync(gitLog, '');
+
+    const finishExt = (async () => {
+      await delay(1050);
+      writeLastRunRecord(extRt, {
+        swarm_id: swarmId,
+        member_id: 'w_ext',
+        run_id: 'ext-cache-1',
+        started_at: Date.now() - 1050,
+        finished_at: Date.now(),
+        timeout_ms: 30_000,
+        ok: true,
+        result: { status: 'completed', run_id: 'ext-cache-1', member_id: 'w_ext', driver: 'agy', text: 'EXT_DONE', durationMs: 1050 },
+      });
+      db.prepare("UPDATE members SET status = 'waiting' WHERE swarm_id = ? AND member_id = 'w_ext'").run(swarmId);
+    })();
+
+    const waited = await call('swarm_wait', {
+      swarm_id: swarmId,
+      member_ids: ['w_dead', 'w_ext'],
+      mode: 'all',
+      timeout_ms: 5_000,
+    });
+    await finishExt;
+    assert.equal(waited.isError, false, JSON.stringify(waited.body));
+    assert.equal(waited.body.status, 'completed');
+    assert.equal(waited.body.settled.find((s: any) => s.member_id === 'w_dead')?.code, 'PROCESS_EXITED');
+    assert.equal(waited.body.settled.find((s: any) => s.member_id === 'w_ext')?.text, 'EXT_DONE');
+
+    const gitCalls = readFileSync(gitLog, 'utf8').trim().split('\n').filter(Boolean);
+    const statusCalls = gitCalls.filter(line => line.includes('status --porcelain'));
+    assert.equal(statusCalls.length, 1, `expected w_dead git status once (cached across 300ms polls), got ${statusCalls.length}: ${JSON.stringify(gitCalls)}`);
   });
 });
 

@@ -77,6 +77,7 @@ test('P1-1: coordinator/run rejects write mode, eliminates double-click TOCTOU, 
 
   const countFile = join(root, '.x-swarm/fake-codex-runs.txt');
   const binDir = makeFakeBin(t, 'codex', `#!/bin/sh
+[ "$1" = "features" ] && exit 1
 echo run >> "${countFile}"
 sleep 0.25
 printf '%s\n' '{"type":"thread.started","thread_id":"fake-coord-sess"}'
