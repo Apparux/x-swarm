@@ -17,7 +17,7 @@
 
 ## סקירה כללית
 
-**X-Swarm** (`v0.7.0`) הוא תוסף ל-[Antigravity](https://antigravity.google) עם ממשק Sidecar נייטיב (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) המתזמר סוכני קידוד חוצי-ספקים (**Antigravity CLI `agy`**, **Claude Code `claude`** ו-**Codex CLI `codex`**) מעל לוח הודעות משותף מסוג SQLite WAL בהוספה בלבד (append-only) ושרת stdio MCP מאוחד.
+**X-Swarm** (`v0.8.0`) הוא תוסף ל-[Antigravity](https://antigravity.google) עם ממשק Sidecar נייטיב (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) המתזמר סוכני קידוד חוצי-ספקים (**Antigravity CLI `agy`**, **Claude Code `claude`** ו-**Codex CLI `codex`**) מעל לוח הודעות משותף מסוג SQLite WAL בהוספה בלבד (append-only) ושרת stdio MCP מאוחד.
 
 כל תפקיד—**Coordinator**, **Workers** ו-**Verifiers**—ניתן להקצאה חופשית או להחלפה חמה (hot-swap) בין ספקים, בגיבוי גילוי אוטומטי של יכולות ה-CLI המקומי, שערי ביקורת קפדניים המבוססים על עקרונות ראשוניים (first-principles), עצי עבודה מבודדים ב-Git (Git worktrees), והשכמה וחידוש סשנים באמצעות `@mention`.
 
@@ -316,7 +316,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # מניפסט תוסף Antigravity (v0.7.0)
+├── plugin.json                  # מניפסט תוסף Antigravity (v0.8.0)
 ├── mcp_config.json              # הגדרת שרת ה-MCP של המתאם
 ├── hooks.json                   # רישום Stop-hook
 ├── assets/

@@ -17,7 +17,7 @@
 
 ## 概要
 
-**X-Swarm**（`v0.7.0`）は、[Antigravity](https://antigravity.google) 向けのカスタムプラグインおよびネイティブ Sidecar UI（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）です。**共有 SQLite WAL アペンドオンリーメッセージボード**と**統合 stdio MCP サーバー**を介して、**Antigravity CLI（`agy`）**、**Claude Code（`claude`）**、**Codex CLI（`codex`）** の 3 社のエージェントを一貫した開発コラボレーションワークフローへと統合します。
+**X-Swarm**（`v0.8.0`）は、[Antigravity](https://antigravity.google) 向けのカスタムプラグインおよびネイティブ Sidecar UI（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）です。**共有 SQLite WAL アペンドオンリーメッセージボード**と**統合 stdio MCP サーバー**を介して、**Antigravity CLI（`agy`）**、**Claude Code（`claude`）**、**Codex CLI（`codex`）** の 3 社のエージェントを一貫した開発コラボレーションワークフローへと統合します。
 
 **Coordinator（統括）**、**Worker（並列実装）**、**Verifier（対抗検証）** の全ロールをベンダー横断で自由に割り当て・ホットスワップでき、ローカル CLI のモデル・推論強度（reasoning effort）の自動検出、SQL レベルのブラインド隔離、独立した `git worktree` 分離、`@mention` によるセッション再開ウェイクアップ、および 2 段階監査の Stop フックゲートを備えています。
 
@@ -315,7 +315,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # Antigravity プラグインマニフェスト (v0.7.0)
+├── plugin.json                  # Antigravity プラグインマニフェスト (v0.8.0)
 ├── mcp_config.json              # Coordinator MCP サーバー設定
 ├── hooks.json                   # Stop フック登録マニフェスト
 ├── assets/

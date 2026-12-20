@@ -17,7 +17,7 @@
 
 ## Ringkasan
 
-**X-Swarm** (`v0.7.0`) adalah plugin [Antigravity](https://antigravity.google) + antarmuka Sidecar native (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) yang mengorkestrasi agen pengkodean lintas vendor (**Antigravity CLI `agy`**, **Claude Code `claude`**, dan **Codex CLI `codex`**) melalui papan pesan SQLite WAL append-only bersama dan server stdio MCP terpadu.
+**X-Swarm** (`v0.8.0`) adalah plugin [Antigravity](https://antigravity.google) + antarmuka Sidecar native (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) yang mengorkestrasi agen pengkodean lintas vendor (**Antigravity CLI `agy`**, **Claude Code `claude`**, dan **Codex CLI `codex`**) melalui papan pesan SQLite WAL append-only bersama dan server stdio MCP terpadu.
 
 Setiap peran—**Coordinator**, **Workers**, dan **Verifiers**—dapat ditetapkan secara bebas atau ditukar langsung (hot-swap) lintas vendor, didukung oleh penemuan otomatis kapabilitas CLI lokal, gerbang audit prinsip pertama yang ketat, Git worktree terisolasi, serta kebangkitan pemulihan sesi berbasis `@mention`.
 
@@ -316,7 +316,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # Manifes plugin Antigravity (v0.7.0)
+├── plugin.json                  # Manifes plugin Antigravity (v0.8.0)
 ├── mcp_config.json              # Definisi server MCP Coordinator
 ├── hooks.json                   # Pendaftaran Stop-hook
 ├── assets/

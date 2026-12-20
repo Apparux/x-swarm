@@ -17,7 +17,7 @@
 
 ## Обзор
 
-**X-Swarm** (`v0.7.0`) — это плагин для [Antigravity](https://antigravity.google) с нативным интерфейсом Sidecar UI (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), который оркестрирует кросс-вендорных агентов разработки (**Antigravity CLI `agy`**, **Claude Code `claude`** и **Codex CLI `codex`**) поверх общей append-only доски сообщений на SQLite WAL и единого stdio MCP-сервера.
+**X-Swarm** (`v0.8.0`) — это плагин для [Antigravity](https://antigravity.google) с нативным интерфейсом Sidecar UI (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), который оркестрирует кросс-вендорных агентов разработки (**Antigravity CLI `agy`**, **Claude Code `claude`** и **Codex CLI `codex`**) поверх общей append-only доски сообщений на SQLite WAL и единого stdio MCP-сервера.
 
 Любую роль — **Coordinator**, **Workers** и **Verifiers** — можно свободно назначать и переключать на лету между вендорами благодаря автообнаружению локальных возможностей CLI, строгим шлюзам аудита от первых принципов, изолированным Git worktree и пробуждению с восстановлением сессии по `@mention`.
 
@@ -316,7 +316,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # Манифест плагина Antigravity (v0.7.0)
+├── plugin.json                  # Манифест плагина Antigravity (v0.8.0)
 ├── mcp_config.json              # Конфигурация MCP-сервера координатора
 ├── hooks.json                   # Регистрация Stop-hook
 ├── assets/
