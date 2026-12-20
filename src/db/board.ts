@@ -9,6 +9,96 @@ import {
 const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 export const now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
+export const DEFAULT_BREAKER_LIMIT = 3;
+export const MIN_BREAKER_LIMIT = 1;
+export const MAX_BREAKER_LIMIT = 10;
+
+export interface SwarmConfig {
+  pre_audit_max_rounds?: number;
+  final_audit_max_rounds?: number;
+}
+
+export type SwarmBreakerLimits = {
+  default: number;
+  PRE_AUDIT: number;
+  FINAL_AUDIT: number;
+};
+
+export type CreateSwarmInput = {
+  id: string;
+  goal: string;
+  preset_name: string;
+  repo_root: string;
+  base_commit: string;
+  config?: SwarmConfig | null;
+};
+
+function isValidBreakerLimit(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isInteger(value)
+    && value >= MIN_BREAKER_LIMIT
+    && value <= MAX_BREAKER_LIMIT;
+}
+
+function validateBreakerLimit(field: string, value: unknown): number {
+  if (!isValidBreakerLimit(value)) {
+    throw new BoardError(
+      'INVALID_ARGUMENT',
+      `Invalid ${field}: expected an integer in [${MIN_BREAKER_LIMIT}, ${MAX_BREAKER_LIMIT}]`,
+    );
+  }
+  return value;
+}
+
+export function serializeSwarmConfig(config?: SwarmConfig | null): string | null {
+  if (config == null) return null;
+  if (typeof config !== 'object' || Array.isArray(config)) {
+    throw new BoardError('INVALID_ARGUMENT', 'Invalid swarm config: expected an object');
+  }
+  const clean: SwarmConfig = {};
+  if (config.pre_audit_max_rounds !== undefined) {
+    clean.pre_audit_max_rounds = validateBreakerLimit('pre_audit_max_rounds', config.pre_audit_max_rounds);
+  }
+  if (config.final_audit_max_rounds !== undefined) {
+    clean.final_audit_max_rounds = validateBreakerLimit('final_audit_max_rounds', config.final_audit_max_rounds);
+  }
+  return Object.keys(clean).length > 0 ? JSON.stringify(clean) : null;
+}
+
+export function getSwarmBreakerLimits(configJson: string | null | undefined): SwarmBreakerLimits {
+  const defaults: SwarmBreakerLimits = {
+    default: DEFAULT_BREAKER_LIMIT,
+    PRE_AUDIT: DEFAULT_BREAKER_LIMIT,
+    FINAL_AUDIT: DEFAULT_BREAKER_LIMIT,
+  };
+  if (typeof configJson !== 'string' || !configJson.trim()) return defaults;
+  try {
+    const parsed = JSON.parse(configJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults;
+    const rec = parsed as Record<string, unknown>;
+    return {
+      default: DEFAULT_BREAKER_LIMIT,
+      PRE_AUDIT: isValidBreakerLimit(rec.pre_audit_max_rounds) ? rec.pre_audit_max_rounds : DEFAULT_BREAKER_LIMIT,
+      FINAL_AUDIT: isValidBreakerLimit(rec.final_audit_max_rounds) ? rec.final_audit_max_rounds : DEFAULT_BREAKER_LIMIT,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function getBreakerLimitForStage(db: DatabaseSync, swarmId: string, stage: string): number {
+  const swarm = getSwarm(db, swarmId);
+  const limits = getSwarmBreakerLimits(swarm.config_json);
+  if (stage === 'PRE_AUDIT') return limits.PRE_AUDIT;
+  if (stage === 'FINAL_AUDIT') return limits.FINAL_AUDIT;
+  return limits.default;
+}
+
+function hasSwarmsConfigColumn(db: DatabaseSync): boolean {
+  const cols = db.prepare('PRAGMA table_info(swarms)').all() as Array<{ name?: unknown }>;
+  return cols.some(col => col.name === 'config_json');
+}
+
 export function openBoardDb(dbPath: string) {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -18,6 +108,11 @@ export function openBoardDb(dbPath: string) {
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;`);
     db.exec(schema);
+    if (!hasSwarmsConfigColumn(db)) {
+      immediate(db, () => {
+        if (!hasSwarmsConfigColumn(db)) db.exec('ALTER TABLE swarms ADD COLUMN config_json TEXT');
+      });
+    }
     return db;
   } catch (error) {
     db.close();
@@ -84,6 +179,14 @@ export function getMember(db: DatabaseSync, swarmId: string, id: string) {
   return row as Member;
 }
 
+export function createSwarm(db: DatabaseSync, input: CreateSwarmInput) {
+  const configJson = serializeSwarmConfig(input.config);
+  db.prepare(`INSERT INTO swarms (id, goal, preset_name, repo_root, base_commit, config_json)
+    VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(input.id, input.goal, input.preset_name, input.repo_root, input.base_commit, configJson);
+  return getSwarm(db, input.id);
+}
+
 export function getSwarm(db: DatabaseSync, swarmId: string) {
   const row = db.prepare('SELECT * FROM swarms WHERE id = ?').get(swarmId);
   if (!row) throw new BoardError('UNKNOWN_SWARM', 'No such swarm');
@@ -95,6 +198,7 @@ export function getSwarm(db: DatabaseSync, swarmId: string) {
     base_commit: string;
     status: string;
     halted_reason: string | null;
+    config_json: string | null;
     created_at: string;
     updated_at: string;
   };
@@ -215,6 +319,7 @@ export function castVerdict(ctx: ToolContext, input: Verdict) {
   const { db, swarmId, callerId } = ctx;
   const { stage, round, target_member_id, verdict, reason, finding_ref } = input;
   getMember(db, swarmId, target_member_id);
+  const limit = getBreakerLimitForStage(db, swarmId, stage);
   const { lastInsertRowid: verdict_id } = db.prepare(`INSERT INTO audit_verdicts
     (swarm_id, stage, round, reviewer_id, target_member_id, verdict, reason, finding_ref)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -222,15 +327,27 @@ export function castVerdict(ctx: ToolContext, input: Verdict) {
   appendEvent(ctx, 'verdict_cast', { ...input, verdict_id }, { stage, round, target_id: target_member_id });
   const { rounds } = db.prepare(`SELECT COUNT(DISTINCT round) AS rounds FROM audit_verdicts
     WHERE swarm_id = ? AND stage = ? AND verdict = 'ACCEPT_FIX'`).get(swarmId, stage)!;
-  const halted = verdict === 'ACCEPT_FIX' && Number(rounds) >= 3;
+  const unconverged = Number(rounds);
+  const halted = verdict === 'ACCEPT_FIX' && unconverged >= limit;
   const halted_reason = halted ? `Stage ${stage}: ${rounds} unconverged rounds` : null;
   if (halted) {
     db.prepare(`UPDATE swarms SET status = 'HALTED', halted_reason = ?, updated_at = ${now} WHERE id = ?`)
       .run(halted_reason, swarmId);
     appendEvent(ctx, 'swarm_halted', { halted_reason }, { stage, round });
   }
-  return { verdict_id, stage, round, verdict, reason, unconverged_rounds: rounds,
-    swarm_status: halted ? 'HALTED' : 'ACTIVE', halted, halted_reason };
+  return {
+    verdict_id,
+    stage,
+    round,
+    verdict,
+    reason,
+    unconverged_rounds: rounds,
+    breaker_limit: limit,
+    remaining_rounds: Math.max(0, limit - unconverged),
+    swarm_status: halted ? 'HALTED' : 'ACTIVE',
+    halted,
+    halted_reason,
+  };
 }
 
 export function switchMember(ctx: ToolContext, input: {

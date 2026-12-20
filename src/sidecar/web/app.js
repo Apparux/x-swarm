@@ -1893,8 +1893,12 @@ function renderOverview() {
   const root = styled('div', 'o2');
   const beeApi = bees();
 
+  const stageLimit = s => (Number.isInteger(s?.limit) && s.limit > 0 ? s.limit : (breaker.limit ?? 3));
+
   // Halted alert banner
   if (breaker.halted) {
+    const trippedStage = breaker.stages?.find(s => s.accept_fix_rounds >= stageLimit(s));
+    const fallbackLimit = trippedStage ? stageLimit(trippedStage) : (breaker.limit ?? 3);
     root.append(styled(
       'section',
       'o2-alert',
@@ -1903,7 +1907,7 @@ function renderOverview() {
         'div',
         'o2-alert-body',
         el('b', 'HALTED · 已触发熔断门禁'),
-        el('p', breaker.halted_reason || '同阶段连续 3 轮未收敛，自动暂停执行。'),
+        el('p', breaker.halted_reason || `同阶段达到 ${fallbackLimit} 个不同轮次 ACCEPT_FIX 未收敛，自动暂停执行。`),
         small('当前 Swarm 已锁定；请人工检查消息板分歧与 Worktree 改动，决定新建 Swarm 继续或清理残留工作区。'),
       ),
     ));
@@ -2026,12 +2030,15 @@ function renderOverview() {
     styled(
       'span',
       'o2-progr',
-      ...breaker.stages.map(s => styled(
-        'span',
-        `o2-pchip ${s.approved ? 'ok' : (s.accept_fix_rounds >= breaker.limit ? 'bad' : s.accept_fix_rounds > 0 ? 'warn' : '')}`,
-        el('i'),
-        `${s.stage === 'PRE_AUDIT' ? '预审' : '终审'} ${s.approved ? '✓' : `${s.accept_fix_rounds}/${breaker.limit}`}`,
-      )),
+      ...breaker.stages.map(s => {
+        const lim = stageLimit(s);
+        return styled(
+          'span',
+          `o2-pchip ${s.approved ? 'ok' : (s.accept_fix_rounds >= lim ? 'bad' : s.accept_fix_rounds > 0 ? 'warn' : '')}`,
+          el('i'),
+          `${s.stage === 'PRE_AUDIT' ? '预审' : '终审'} ${s.approved ? '✓' : `${s.accept_fix_rounds}/${lim}`}`,
+        );
+      }),
       styled('span', 'o2-chev'),
     ),
   );
@@ -2046,10 +2053,11 @@ function renderOverview() {
   const progBody = styled('div', 'o2-progb');
   progBody.hidden = !gatesOpen;
   for (const s of breaker.stages) {
-    const pct = s.approved ? 100 : Math.min(100, Math.round((s.accept_fix_rounds / breaker.limit) * 100));
+    const lim = stageLimit(s);
+    const pct = s.approved ? 100 : Math.min(100, Math.round((s.accept_fix_rounds / lim) * 100));
     const fill = el('i');
     setStyle(fill, 'width', `${pct}%`);
-    const barCls = s.approved ? 'gate-bar ok' : s.accept_fix_rounds >= breaker.limit ? 'gate-bar bad' : 'gate-bar';
+    const barCls = s.approved ? 'gate-bar ok' : s.accept_fix_rounds >= lim ? 'gate-bar bad' : 'gate-bar';
     progBody.append(styled(
       'div',
       'gate-row',
@@ -2058,13 +2066,17 @@ function renderOverview() {
         'gate-top',
         el('b', s.stage),
         styled('span', `gate-st${s.approved ? ' ok' : ''}`, s.approved ? '✓ APPROVE 已放行' : '○ 待主控放行'),
-        styled('span', 'gate-cnt', `ACCEPT_FIX ${s.accept_fix_rounds}/${breaker.limit}`),
+        styled('span', 'gate-cnt', `ACCEPT_FIX ${s.accept_fix_rounds}/${lim}`),
       ),
       styled('div', barCls, fill),
     ));
   }
   if (maxFixes > 0) {
-    progBody.append(styled('p', 'form-note', '同一阶段达到 3 个不同轮次 ACCEPT_FIX 将触发自动熔断。'));
+    const distinctLimits = new Set(breaker.stages.map(s => stageLimit(s)));
+    const note = distinctLimits.size === 1
+      ? `同一阶段达到 ${[...distinctLimits][0]} 个不同轮次 ACCEPT_FIX 将触发自动熔断。`
+      : `达到阶段上限（${breaker.stages.map(s => `${s.stage} ${stageLimit(s)} 轮`).join(' / ')}）不同轮次 ACCEPT_FIX 将触发自动熔断。`;
+    progBody.append(styled('p', 'form-note', note));
   }
   progCard.append(progHead, progBody);
   sideCol.append(progCard);

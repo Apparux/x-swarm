@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { ZodError } from '../src/vendor/zod.mjs';
 import { initRepo } from './helpers.ts';
-import { appendEvent, castVerdict, getMember, openBoardDb, reveal, SwarmHaltedError } from '../src/db/board.ts';
+import { appendEvent, castVerdict, createSwarm, getMember, openBoardDb, reveal, SwarmHaltedError } from '../src/db/board.ts';
 import { initSwarm } from '../src/orchestrator/runner.ts';
 import { readView, switchSwarmMember } from '../src/sidecar/snapshot.ts';
 
@@ -762,4 +763,145 @@ test('candidate pool editor supports adding profiles, toggling roles, binding co
   assert.equal(posted[0].body.agent_pool[3].id, 'gemini-fe');
   assert.equal(posted[0].body.agent_pool[3].specialty, '前端 UI / 交互');
   assert.deepEqual(posted[0].body.agent_pool[3].roles, ['worker', 'coordinator']);
+});
+
+test('snapshot reads legacy board.db without config_json (read-only) and exposes per-stage limits and remaining_rounds', async t => {
+  // 1. Legacy read-only board.db without config_json column (never migrated by openBoardDb)
+  const legacyRoot = tmp(t);
+  await initRepo(legacyRoot);
+  const legacyDir = join(legacyRoot, '.x-swarm');
+  mkdirSync(legacyDir, { recursive: true });
+  const legacyFile = join(legacyDir, 'board.db');
+  const legacyDb = new DatabaseSync(legacyFile);
+  legacyDb.exec(`
+    CREATE TABLE swarms (
+      id TEXT PRIMARY KEY,
+      goal TEXT NOT NULL,
+      preset_name TEXT NOT NULL,
+      repo_root TEXT NOT NULL,
+      base_commit TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      halted_reason TEXT,
+      created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z',
+      updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z'
+    );
+    CREATE TABLE members (
+      swarm_id TEXT NOT NULL, member_id TEXT NOT NULL, role TEXT NOT NULL, driver TEXT NOT NULL,
+      model TEXT, effort TEXT, mode TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting',
+      session_id TEXT, worktree_path TEXT, branch_name TEXT,
+      created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z',
+      updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z',
+      PRIMARY KEY (swarm_id, member_id)
+    );
+    CREATE TABLE board_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, swarm_id TEXT NOT NULL, sender_id TEXT NOT NULL,
+      target_id TEXT, event_type TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'default',
+      round INTEGER NOT NULL DEFAULT 1, blind_group TEXT, blind_locked INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z'
+    );
+    CREATE TABLE audit_verdicts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, swarm_id TEXT NOT NULL, stage TEXT NOT NULL,
+      round INTEGER NOT NULL, reviewer_id TEXT NOT NULL, target_member_id TEXT NOT NULL,
+      verdict TEXT NOT NULL, reason TEXT NOT NULL, finding_ref TEXT,
+      created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z'
+    );
+    INSERT INTO swarms (id, goal, preset_name, repo_root, base_commit)
+    VALUES ('leg-1', 'legacy goal', 'dynamic', '${legacyRoot.replaceAll("'", "''")}', 'base');
+    INSERT INTO members (swarm_id, member_id, role, driver, mode)
+    VALUES ('leg-1', 'coordinator', 'coordinator', 'agy', 'readonly');
+  `);
+  legacyDb.close();
+
+  const legacySnap = readView({ roots: [legacyRoot] });
+  assert.equal(legacySnap.empty, false);
+  assert.ok('circuit_breaker' in legacySnap && legacySnap.circuit_breaker);
+  assert.equal(legacySnap.circuit_breaker.limit, 3);
+  assert.deepEqual(
+    legacySnap.circuit_breaker.stages.map(s => ({ stage: s.stage, limit: s.limit, remaining_rounds: s.remaining_rounds })),
+    [
+      { stage: 'PRE_AUDIT', limit: 3, remaining_rounds: 3 },
+      { stage: 'FINAL_AUDIT', limit: 3, remaining_rounds: 3 },
+    ],
+  );
+  // Read-only immutable open must not create WAL side files
+  assert.deepEqual(readdirSync(legacyDir), ['board.db']);
+
+  // 2. Custom per-stage limits (PRE_AUDIT=5, FINAL_AUDIT=3) + equal custom limits (both 5)
+  const root = tmp(t);
+  await initRepo(root);
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  t.after(() => { if (db.isOpen) db.close(); });
+
+  createSwarm(db, {
+    id: 'sw-custom', goal: 'custom breaker', preset_name: 'dynamic', repo_root: root, base_commit: 'base',
+    config: { pre_audit_max_rounds: 5 },
+  });
+  db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, mode)
+    VALUES ('sw-custom', 'coordinator', 'coordinator', 'agy', 'readonly'),
+           ('sw-custom', 'worker_a', 'worker', 'claude', 'write')`).run();
+  const ctx = { db, swarmId: 'sw-custom', callerId: 'coordinator' };
+  castVerdict(ctx, { stage: 'PRE_AUDIT', round: 1, target_member_id: 'worker_a', verdict: 'ACCEPT_FIX', reason: 'r1' });
+  castVerdict(ctx, { stage: 'PRE_AUDIT', round: 2, target_member_id: 'worker_a', verdict: 'ACCEPT_FIX', reason: 'r2' });
+  castVerdict(ctx, { stage: 'FINAL_AUDIT', round: 1, target_member_id: 'worker_a', verdict: 'ACCEPT_FIX', reason: 'f1' });
+
+  const customSnap = readView({ roots: [root], swarmId: 'sw-custom' });
+  assert.equal(customSnap.empty, false);
+  assert.ok('circuit_breaker' in customSnap && customSnap.circuit_breaker);
+  assert.equal(customSnap.circuit_breaker.limit, 3);
+  assert.deepEqual(
+    customSnap.circuit_breaker.stages.map(s => ({
+      stage: s.stage, accept_fix_rounds: s.accept_fix_rounds, limit: s.limit, remaining_rounds: s.remaining_rounds,
+    })),
+    [
+      { stage: 'PRE_AUDIT', accept_fix_rounds: 2, limit: 5, remaining_rounds: 3 },
+      { stage: 'FINAL_AUDIT', accept_fix_rounds: 1, limit: 3, remaining_rounds: 2 },
+    ],
+  );
+
+  // Sidecar Overview UI renders per-stage limits (2/5 and 1/3) dynamically instead of hardcoded 3
+  const { ui, controls } = pane(() => ({}));
+  ui.apply(customSnap);
+  const collect = (node: any): string => {
+    if (typeof node === 'string') return node;
+    if (!node || typeof node !== 'object') return '';
+    return [node.textContent || '', ...(node.children ?? []).map(collect)].join(' ');
+  };
+  const overview = controls.find(c => c.tag === 'overview')!;
+  const ovText = collect(overview);
+  assert.match(ovText, /预审 2\/5/);
+  assert.match(ovText, /终审 1\/3/);
+  assert.match(ovText, /ACCEPT_FIX 2\/5/);
+  assert.match(ovText, /ACCEPT_FIX 1\/3/);
+  assert.match(ovText, /PRE_AUDIT 5 轮/);
+  assert.match(ovText, /FINAL_AUDIT 3 轮/);
+
+  // Halted fallback text uses stage limit (5) when halted_reason is null
+  ui.apply({
+    ...customSnap,
+    version: `${customSnap.version}:halted`,
+    swarm: { ...customSnap.swarm, status: 'HALTED', halted_reason: null },
+    circuit_breaker: {
+      ...customSnap.circuit_breaker,
+      halted: true,
+      halted_reason: null,
+      stages: [
+        { ...customSnap.circuit_breaker.stages[0], accept_fix_rounds: 5, remaining_rounds: 0 },
+        customSnap.circuit_breaker.stages[1],
+      ],
+    },
+  });
+  const haltedText = collect(overview);
+  assert.match(haltedText, /5 个不同轮次 ACCEPT_FIX/);
+
+  // When PRE_AUDIT and FINAL_AUDIT share the same custom limit (5), circuit_breaker.limit reflects 5
+  createSwarm(db, {
+    id: 'sw-both5', goal: 'both 5', preset_name: 'dynamic', repo_root: root, base_commit: 'base',
+    config: { pre_audit_max_rounds: 5, final_audit_max_rounds: 5 },
+  });
+  db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, mode)
+    VALUES ('sw-both5', 'coordinator', 'coordinator', 'agy', 'readonly')`).run();
+  const both5Snap = readView({ roots: [root], swarmId: 'sw-both5' });
+  assert.ok('circuit_breaker' in both5Snap && both5Snap.circuit_breaker);
+  assert.equal(both5Snap.circuit_breaker.limit, 5);
+  assert.deepEqual(both5Snap.circuit_breaker.stages.map(s => s.limit), [5, 5]);
 });

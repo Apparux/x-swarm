@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { constants } from 'node:sqlite';
+import { constants, DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { assertClean, git, initRepo } from './helpers.ts';
 import { getDriver } from '../src/drivers/index.ts';
 import { DriverError, type AgentRunRequest } from '../src/drivers/types.ts';
-import { getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
+import {
+  castVerdict, createSwarm, DEFAULT_BREAKER_LIMIT, getBreakerLimitForStage, getMember, getSwarm,
+  getSwarmBreakerLimits, MAX_BREAKER_LIMIT, openBoardDb, serializeSwarmConfig,
+} from '../src/db/board.ts';
 import { callTool } from '../src/mcp/tools.ts';
 import { loadPreset } from '../src/orchestrator/preset.ts';
 import {
@@ -222,4 +225,181 @@ test('busy guard, same-driver session preservation and no fallback on cold resum
   await resumeWithUserFeedback(db, swarmId, [a], 'summary', raw);
   const [feedback] = await read(a, { event_type: 'user_feedback' });
   assert.equal(JSON.parse(String(feedback.payload_json)).user_verbatim, raw);
+});
+
+test('castVerdict exposes breaker_limit and remaining_rounds; DEFER/REJECT and same-round fixes do not burn rounds', async t => {
+  const { db, swarmId } = await setup(t);
+  const ctx = { db, swarmId, callerId: 'coordinator' };
+  const base = { stage: 'PRE_AUDIT', target_member_id: a, reason: 'review finding' };
+
+  const deferred = castVerdict(ctx, { ...base, round: 1, verdict: 'DEFER' });
+  assert.equal(deferred.unconverged_rounds, 0);
+  assert.equal(deferred.breaker_limit, DEFAULT_BREAKER_LIMIT);
+  assert.equal(deferred.remaining_rounds, 3);
+  assert.equal(deferred.halted, false);
+
+  const rejected = castVerdict(ctx, { ...base, round: 2, verdict: 'REJECT_OVERENGINEERING' });
+  assert.equal(rejected.unconverged_rounds, 0);
+  assert.equal(rejected.breaker_limit, 3);
+  assert.equal(rejected.remaining_rounds, 3);
+  assert.equal(rejected.halted, false);
+
+  const r1a = castVerdict(ctx, { ...base, round: 1, verdict: 'ACCEPT_FIX' });
+  assert.equal(r1a.unconverged_rounds, 1);
+  assert.equal(r1a.breaker_limit, 3);
+  assert.equal(r1a.remaining_rounds, 2);
+  assert.equal(r1a.halted, false);
+
+  // Same-round multiple ACCEPT_FIX counts as 1 distinct round
+  const r1b = castVerdict(ctx, { ...base, round: 1, verdict: 'ACCEPT_FIX' });
+  assert.equal(r1b.unconverged_rounds, 1);
+  assert.equal(r1b.breaker_limit, 3);
+  assert.equal(r1b.remaining_rounds, 2);
+  assert.equal(r1b.halted, false);
+
+  const r2 = castVerdict(ctx, { ...base, round: 2, verdict: 'ACCEPT_FIX' });
+  assert.equal(r2.unconverged_rounds, 2);
+  assert.equal(r2.breaker_limit, 3);
+  assert.equal(r2.remaining_rounds, 1);
+  assert.equal(r2.halted, false);
+
+  const r3 = castVerdict(ctx, { ...base, round: 3, verdict: 'ACCEPT_FIX' });
+  assert.equal(r3.unconverged_rounds, 3);
+  assert.equal(r3.breaker_limit, 3);
+  assert.equal(r3.remaining_rounds, 0);
+  assert.equal(r3.halted, true);
+  assert.equal(r3.swarm_status, 'HALTED');
+  assert.equal(r3.halted_reason, 'Stage PRE_AUDIT: 3 unconverged rounds');
+});
+
+test('configurable per-stage breaker limits, validation, malformed fallback, and legacy DB migration', async t => {
+  assert.equal(DEFAULT_BREAKER_LIMIT, 3);
+  assert.equal(MAX_BREAKER_LIMIT, 10);
+
+  const root = realpathSync(mkdtempSync('/tmp/x-swarm-breaker-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dbPath = join(root, '.x-swarm/board.db');
+
+  // 1. Seed a legacy board.db lacking config_json on swarms, then migrate idempotently via openBoardDb
+  const legacyRaw = new DatabaseSync(join(root, 'legacy.db'));
+  legacyRaw.exec(`
+    CREATE TABLE swarms (
+      id TEXT PRIMARY KEY,
+      goal TEXT NOT NULL,
+      preset_name TEXT NOT NULL,
+      repo_root TEXT NOT NULL,
+      base_commit TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'COMPLETED', 'HALTED', 'FAILED')),
+      halted_reason TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    INSERT INTO swarms (id, goal, preset_name, repo_root, base_commit)
+    VALUES ('legacy-1', 'old swarm', 'dynamic', '/repo', 'abc123');
+  `);
+  legacyRaw.close();
+
+  const migrated = openBoardDb(join(root, 'legacy.db'));
+  try {
+    const cols = migrated.prepare('PRAGMA table_info(swarms)').all() as Array<{ name: string }>;
+    assert.ok(cols.some(c => c.name === 'config_json'));
+    const legacyRow = getSwarm(migrated, 'legacy-1');
+    assert.equal(legacyRow.config_json, null);
+    assert.equal(getBreakerLimitForStage(migrated, 'legacy-1', 'PRE_AUDIT'), 3);
+    assert.equal(getBreakerLimitForStage(migrated, 'legacy-1', 'FINAL_AUDIT'), 3);
+  } finally {
+    migrated.close();
+  }
+  // Reopening migrated DB is idempotent
+  const migratedAgain = openBoardDb(join(root, 'legacy.db'));
+  migratedAgain.close();
+
+  // 2. Config validation & serialization
+  assert.equal(serializeSwarmConfig(undefined), null);
+  assert.equal(serializeSwarmConfig(null), null);
+  assert.equal(serializeSwarmConfig({}), null);
+  assert.equal(serializeSwarmConfig({ pre_audit_max_rounds: 5 }), JSON.stringify({ pre_audit_max_rounds: 5 }));
+  assert.equal(
+    serializeSwarmConfig({ pre_audit_max_rounds: 1, final_audit_max_rounds: 10 }),
+    JSON.stringify({ pre_audit_max_rounds: 1, final_audit_max_rounds: 10 }),
+  );
+  for (const bad of [0, -1, 11, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '5' as unknown as number, null as unknown as number]) {
+    assert.throws(() => serializeSwarmConfig({ pre_audit_max_rounds: bad }), { code: 'INVALID_ARGUMENT' });
+    assert.throws(() => serializeSwarmConfig({ final_audit_max_rounds: bad }), { code: 'INVALID_ARGUMENT' });
+  }
+  assert.throws(() => serializeSwarmConfig([] as unknown as Record<string, never>), { code: 'INVALID_ARGUMENT' });
+
+  // Malformed / out-of-range config_json gracefully falls back to DEFAULT_BREAKER_LIMIT
+  for (const raw of [null, undefined, '', '{broken', '[]', '"str"', JSON.stringify({ pre_audit_max_rounds: 0, final_audit_max_rounds: 99 })]) {
+    assert.deepEqual(getSwarmBreakerLimits(raw), { default: 3, PRE_AUDIT: 3, FINAL_AUDIT: 3 });
+  }
+
+  // 3. createSwarm with custom config: PRE_AUDIT=5 allows 4 rounds & halts on 5; FINAL_AUDIT still halts on 3
+  const db = openBoardDb(dbPath);
+  t.after(() => { if (db.isOpen) db.close(); });
+
+  assert.throws(() => createSwarm(db, {
+    id: 'bad-cfg', goal: 'bad', preset_name: 'dynamic', repo_root: root, base_commit: 'abc',
+    config: { pre_audit_max_rounds: 11 },
+  }), { code: 'INVALID_ARGUMENT' });
+
+  const sDefault = createSwarm(db, {
+    id: 'sw-default', goal: 'default', preset_name: 'dynamic', repo_root: root, base_commit: 'abc',
+  });
+  assert.equal(sDefault.config_json, null);
+
+  const sPre5 = createSwarm(db, {
+    id: 'sw-pre5', goal: 'pre5', preset_name: 'dynamic', repo_root: root, base_commit: 'abc',
+    config: { pre_audit_max_rounds: 5 },
+  });
+  assert.equal(sPre5.config_json, JSON.stringify({ pre_audit_max_rounds: 5 }));
+  db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, mode) VALUES (?, 'coordinator', 'coordinator', 'agy', 'readonly'), (?, 'w1', 'worker', 'claude', 'write')`)
+    .run('sw-pre5', 'sw-pre5');
+
+  assert.equal(getBreakerLimitForStage(db, 'sw-pre5', 'PRE_AUDIT'), 5);
+  assert.equal(getBreakerLimitForStage(db, 'sw-pre5', 'FINAL_AUDIT'), 3);
+  assert.equal(getBreakerLimitForStage(db, 'sw-pre5', 'CUSTOM_STAGE'), 3);
+
+  const ctxPre5 = { db, swarmId: 'sw-pre5', callerId: 'coordinator' };
+  for (const round of [1, 2, 3, 4]) {
+    const res = castVerdict(ctxPre5, {
+      stage: 'PRE_AUDIT', round, target_member_id: 'w1', verdict: 'ACCEPT_FIX', reason: `fix ${round}`,
+    });
+    assert.equal(res.halted, false);
+    assert.equal(res.breaker_limit, 5);
+    assert.equal(res.remaining_rounds, 5 - round);
+    assert.equal(res.unconverged_rounds, round);
+  }
+  const r5 = castVerdict(ctxPre5, {
+    stage: 'PRE_AUDIT', round: 5, target_member_id: 'w1', verdict: 'ACCEPT_FIX', reason: 'fix 5',
+  });
+  assert.equal(r5.halted, true);
+  assert.equal(r5.breaker_limit, 5);
+  assert.equal(r5.remaining_rounds, 0);
+  assert.equal(r5.swarm_status, 'HALTED');
+  assert.equal(r5.halted_reason, 'Stage PRE_AUDIT: 5 unconverged rounds');
+
+  // Verify FINAL_AUDIT on a { pre_audit_max_rounds: 5 } swarm still halts at round 3
+  createSwarm(db, {
+    id: 'sw-fin3', goal: 'fin3', preset_name: 'dynamic', repo_root: root, base_commit: 'abc',
+    config: { pre_audit_max_rounds: 5 },
+  });
+  db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, mode) VALUES (?, 'coordinator', 'coordinator', 'agy', 'readonly'), (?, 'w1', 'worker', 'claude', 'write')`)
+    .run('sw-fin3', 'sw-fin3');
+  const ctxFin3 = { db, swarmId: 'sw-fin3', callerId: 'coordinator' };
+  for (const round of [1, 2]) {
+    const res = castVerdict(ctxFin3, {
+      stage: 'FINAL_AUDIT', round, target_member_id: 'w1', verdict: 'ACCEPT_FIX', reason: `fin ${round}`,
+    });
+    assert.equal(res.halted, false);
+    assert.equal(res.breaker_limit, 3);
+    assert.equal(res.remaining_rounds, 3 - round);
+  }
+  const finHalt = castVerdict(ctxFin3, {
+    stage: 'FINAL_AUDIT', round: 3, target_member_id: 'w1', verdict: 'ACCEPT_FIX', reason: 'fin 3',
+  });
+  assert.equal(finHalt.halted, true);
+  assert.equal(finHalt.breaker_limit, 3);
+  assert.equal(finHalt.remaining_rounds, 0);
+  assert.equal(finHalt.halted_reason, 'Stage FINAL_AUDIT: 3 unconverged rounds');
 });

@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from '../vendor/zod.mjs';
-import { addMember, appendEvent, BoardError, extractMentions, getMember, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
+import { addMember, appendEvent, BoardError, DEFAULT_BREAKER_LIMIT, extractMentions, getMember, getSwarmBreakerLimits, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
 import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
 import { schemas } from '../mcp/tools.ts';
 import { profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
@@ -27,7 +27,7 @@ type SnapshotView = {
   plan: { status: string; error: string | null; updated_at: string | null; data: ReturnType<typeof planSchema.parse> | null };
   counts: Record<string, SQLOutputValue | number>;
   stage: { current: string; pre_audit_approved: boolean; final_audit_approved: boolean; open_worktrees: number };
-  circuit_breaker: { limit: number; halted: boolean; halted_reason: SQLOutputValue; stages: Array<{ stage: string; rounds: SQLOutputValue[]; accept_fix_rounds: number; approved: boolean }> };
+  circuit_breaker: { limit: number; halted: boolean; halted_reason: SQLOutputValue; stages: Array<{ stage: string; rounds: SQLOutputValue[]; accept_fix_rounds: number; limit: number; remaining_rounds: number; approved: boolean }> };
 };
 
 type CachedProbe = {
@@ -231,13 +231,23 @@ function progress(db: DatabaseSync, id: string, swarm: Row, open_worktrees: numb
   const current = swarm.status === 'COMPLETED' ? 'COMPLETED' : final_audit_approved ? 'READY_TO_FINISH'
     : seen.has('FINAL_AUDIT') ? 'FINAL_AUDIT' : pre_audit_approved || seen.has('EXECUTION') || open_worktrees ? 'EXECUTION'
     : seen.has('PRE_AUDIT') ? 'PRE_AUDIT' : seen.has('DESIGN_BLIND') ? 'DESIGN_BLIND' : 'INIT';
+  const limits = getSwarmBreakerLimits(typeof swarm.config_json === 'string' ? swarm.config_json : null);
   const fixes = db.prepare(`SELECT DISTINCT round FROM audit_verdicts WHERE swarm_id=? AND stage=? AND verdict='ACCEPT_FIX' ORDER BY round`);
-  const stages = ['PRE_AUDIT', 'FINAL_AUDIT'].map(stage => {
+  const stages = (['PRE_AUDIT', 'FINAL_AUDIT'] as const).map(stage => {
     const rounds = fixes.all(id, stage).map(r => r.round);
-    return { stage, rounds, accept_fix_rounds: rounds.length, approved: stage === 'PRE_AUDIT' ? pre_audit_approved : final_audit_approved };
+    const stageLimit = limits[stage];
+    return {
+      stage,
+      rounds,
+      accept_fix_rounds: rounds.length,
+      limit: stageLimit,
+      remaining_rounds: Math.max(0, stageLimit - rounds.length),
+      approved: stage === 'PRE_AUDIT' ? pre_audit_approved : final_audit_approved,
+    };
   });
+  const limit = limits.PRE_AUDIT === limits.FINAL_AUDIT ? limits.PRE_AUDIT : DEFAULT_BREAKER_LIMIT;
   return { stage: { current, pre_audit_approved, final_audit_approved, open_worktrees },
-    circuit_breaker: { limit: 3, halted: swarm.status === 'HALTED', halted_reason: swarm.halted_reason, stages } };
+    circuit_breaker: { limit, halted: swarm.status === 'HALTED', halted_reason: swarm.halted_reason, stages } };
 }
 
 // Redact before either serialization or grouping, including metadata and malformed locked payloads.
