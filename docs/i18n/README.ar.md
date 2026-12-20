@@ -17,7 +17,7 @@
 
 ## نظرة عامة
 
-**X-Swarm** (`v0.8.0`) هي إضافة لمنصة [Antigravity](https://antigravity.google) مزوّدة بواجهة Sidecar أصلية (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) لتنسيق وكلاء البرمجة من مزوّدين متعددين (**Antigravity CLI `agy`** و**Claude Code `claude`** و**Codex CLI `codex`**) فوق لوحة رسائل مشتركة تعتمد على SQLite WAL للإلحاق فقط (append-only) وخادم stdio MCP موحّد.
+**X-Swarm** (`v0.8.1`) هي إضافة لمنصة [Antigravity](https://antigravity.google) مزوّدة بواجهة Sidecar أصلية (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) لتنسيق وكلاء البرمجة من مزوّدين متعددين (**Antigravity CLI `agy`** و**Claude Code `claude`** و**Codex CLI `codex`**) فوق لوحة رسائل مشتركة تعتمد على SQLite WAL للإلحاق فقط (append-only) وخادم stdio MCP موحّد.
 
 يمكن تعيين أو التبديل الفوري لكل دور—**Coordinator** و**Workers** و**Verifiers**—عبر مختلف المزوّدين، مع اكتشاف تلقائي لقدرات واجهات الأوامر المحلية، وبوابات تدقيق صارمة قائمة على المبادئ الأولى، وأشجار عمل Git (Git worktrees) معزولة، وإيقاظ الجلسات واستئنافها عبر الإشارات `@mention`.
 
@@ -316,7 +316,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # بيان إضافة Antigravity ‏(v0.8.0)
+├── plugin.json                  # بيان إضافة Antigravity ‏(v0.8.1)
 ├── mcp_config.json              # تعريف خادم MCP الخاص بالمنسّق
 ├── hooks.json                   # تسجيل خطّاف التوقف Stop-hook
 ├── assets/
