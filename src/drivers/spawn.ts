@@ -198,7 +198,8 @@ export function sessionId(value: unknown) {
 }
 
 export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
-  parse: (stdout: string) => { sessionId: string; text: string }): Promise<AgentRunResult> {
+  parse: (stdout: string) => { sessionId: string; text: string },
+  env: NodeJS.ProcessEnv = process.env): Promise<AgentRunResult> {
   const { args, spawnCwd } = driver.buildArgs(req);
   let reportedSession = false;
   const onLine = req.onActivity || req.onSessionId
@@ -216,7 +217,7 @@ export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
         }
       }
     : undefined;
-  const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs, process.env, true, onLine);
+  const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs, env, true, onLine);
   try {
     const parsed = parse(output.rawStdout);
     if (req.resumeSessionId && parsed.sessionId !== req.resumeSessionId) {

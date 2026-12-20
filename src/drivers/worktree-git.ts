@@ -32,7 +32,7 @@ export function resolveWorktreeGitWritablePaths(targetDir: string): string[] {
     } catch { /* Fallback to parent-of-worktrees directory. */ }
     const gitCommonDir = canonicalPath(rawCommonDir);
 
-    const paths: string[] = [gitDir, join(gitCommonDir, 'objects')];
+    const paths: string[] = [gitDir, join(gitCommonDir, 'objects'), join(gitCommonDir, 'packed-refs.lock')];
 
     try {
       const headFile = join(gitDir, 'HEAD');

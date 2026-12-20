@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { extractActivityFromLine, extractSessionIdFromLine, readMemberActivity, writeMemberActivity, clearMemberActivity } from '../src/drivers/activity.ts';
 import { agyDriver, buildAgyArgs, clearAgyFallbackCache, isAgyEffortRejectionError, parseAgy } from '../src/drivers/agy.ts';
 import { buildClaudeArgs, claudeDriver, clearClaudeFallbackCache, isClaudeSettingsRejectionError, parseClaude, toClaudeSandboxPath } from '../src/drivers/claude.ts';
 import {
-  buildCodexArgs, clearCodexCapabilityCache, codexDriver, detectCodexSandboxCapability,
-  isCodexV2RejectionError, parseCodex, parseCodexFeaturesOutput, resolveWorktreeGitWritablePaths,
+  buildCodexArgs, buildCodexWriteGitEnv, clearCodexCapabilityCache, codexDriver,
+  detectCodexSandboxCapability, isCodexV2RejectionError, parseCodex,
+  parseCodexFeaturesOutput, resolveWorktreeGitWritablePaths,
 } from '../src/drivers/codex.ts';
 import { resolveWorktreeGitWritablePaths as resolveWorktreeGitWritablePathsShared } from '../src/drivers/worktree-git.ts';
 import { getDriver } from '../src/drivers/index.ts';
@@ -307,17 +308,30 @@ test('resolveWorktreeGitWritablePaths handles linked x-swarm worktrees, flat bra
 
   const gitCommon = realpathSync(join(repo, '.git'));
 
+  const assertNoForbiddenGitPaths = (paths: string[]) => {
+    assert.ok(!paths.includes(gitCommon));
+    assert.ok(!paths.includes(join(gitCommon, 'packed-refs')));
+    assert.ok(!paths.includes(join(gitCommon, 'packed-refs.new')));
+    assert.ok(!paths.includes(join(gitCommon, 'hooks')));
+    assert.ok(!paths.includes(join(gitCommon, 'config')));
+    assert.ok(!paths.includes(join(gitCommon, 'refs', 'heads')));
+    assert.ok(!paths.includes(join(gitCommon, 'refs', 'heads', 'main')));
+  };
+
   // 1. Standard x-swarm scoped branch worktree
   const wtScoped = join(repo, '.x-swarm', 'wt', 's1', 'worker-a');
   mkdirSync(join(repo, '.x-swarm', 'wt', 's1'), { recursive: true });
   execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'x-swarm/s1/worker-a', wtScoped, 'HEAD']);
   const scopedGitDir = realpathSync(join(gitCommon, 'worktrees', 'worker-a'));
-  assert.deepEqual(resolveWorktreeGitWritablePaths(wtScoped), [
+  const scopedPaths = resolveWorktreeGitWritablePaths(wtScoped);
+  assert.deepEqual(scopedPaths, [
     scopedGitDir,
     join(gitCommon, 'objects'),
+    join(gitCommon, 'packed-refs.lock'),
     join(gitCommon, 'refs', 'heads', 'x-swarm', 's1'),
     join(gitCommon, 'logs', 'refs', 'heads', 'x-swarm', 's1'),
   ]);
+  assertNoForbiddenGitPaths(scopedPaths);
 
   // Symlink pointing to worktree resolves to exact same canonical paths
   const symlinkWt = join(base, 'wt-link');
@@ -329,6 +343,7 @@ test('resolveWorktreeGitWritablePaths handles linked x-swarm worktrees, flat bra
   assert.deepEqual(resolveWorktreeGitWritablePaths(wtScoped), [
     scopedGitDir,
     join(gitCommon, 'objects'),
+    join(gitCommon, 'packed-refs.lock'),
     join(gitCommon, 'refs', 'heads', 'x-swarm', 's1'),
     join(gitCommon, 'logs', 'refs', 'heads', 'x-swarm', 's1', 'worker-a'),
     join(gitCommon, 'logs', 'refs', 'heads', 'x-swarm', 's1', 'worker-a.lock'),
@@ -339,24 +354,26 @@ test('resolveWorktreeGitWritablePaths handles linked x-swarm worktrees, flat bra
   execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'flat-feature', wtFlat, 'HEAD']);
   const flatGitDir = realpathSync(join(gitCommon, 'worktrees', 'wt-flat'));
   const flatPaths = resolveWorktreeGitWritablePaths(wtFlat);
-  assert.ok(!flatPaths.includes(join(gitCommon, 'refs', 'heads')));
   assert.ok(!flatPaths.includes(join(gitCommon, 'logs', 'refs', 'heads')));
+  assertNoForbiddenGitPaths(flatPaths);
   assert.deepEqual(flatPaths, [
     flatGitDir,
     join(gitCommon, 'objects'),
+    join(gitCommon, 'packed-refs.lock'),
     join(gitCommon, 'refs', 'heads', 'flat-feature'),
     join(gitCommon, 'refs', 'heads', 'flat-feature.lock'),
     join(gitCommon, 'logs', 'refs', 'heads', 'flat-feature'),
     join(gitCommon, 'logs', 'refs', 'heads', 'flat-feature.lock'),
   ]);
 
-  // 3. Detached HEAD grants only gitDir + objects
+  // 3. Detached HEAD grants only gitDir + objects + packed-refs.lock
   const wtDetached = join(base, 'wt-detached');
   execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', wtDetached, 'HEAD']);
   const detachedGitDir = realpathSync(join(gitCommon, 'worktrees', 'wt-detached'));
   assert.deepEqual(resolveWorktreeGitWritablePaths(wtDetached), [
     detachedGitDir,
     join(gitCommon, 'objects'),
+    join(gitCommon, 'packed-refs.lock'),
   ]);
 
   // 4. Tampered HEAD pointing outside refs/ is ignored
@@ -364,6 +381,7 @@ test('resolveWorktreeGitWritablePaths handles linked x-swarm worktrees, flat bra
   assert.deepEqual(resolveWorktreeGitWritablePaths(wtDetached), [
     detachedGitDir,
     join(gitCommon, 'objects'),
+    join(gitCommon, 'packed-refs.lock'),
   ]);
 
   // 5. buildCodexArgs embeds git writable paths for write mode (both v2 & legacy, fresh & resume) and omits them for verify/readonly
@@ -500,7 +518,11 @@ function extractCodexSandboxFlags(builtArgs: string[]): string[] {
       flags.push(a, builtArgs[++i]);
     } else if (a === '-c' && i + 1 < builtArgs.length) {
       const val = builtArgs[++i];
-      if (val.startsWith('default_permissions=') || val.startsWith('permissions.')) {
+      if (
+        val.startsWith('default_permissions=') ||
+        val.startsWith('permissions.') ||
+        val.startsWith('shell_environment_policy.')
+      ) {
         flags.push('-c', val);
       }
     }
@@ -514,7 +536,11 @@ test('macOS Seatbelt integration: Codex v2 write & verify profiles allow worktre
 }, t => {
   // Place test repo under homedir (NOT /tmp or $TMPDIR, which Seatbelt grants write access to!)
   const base = realpathSync(mkdtempSync(join(homedir(), '.xswarm-seatbelt-test-')));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const verifyTmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'xswarm-seatbelt-verify-')));
+  t.after(() => {
+    rmSync(base, { recursive: true, force: true });
+    rmSync(verifyTmpDir, { recursive: true, force: true });
+  });
 
   const codexHome = join(base, 'codex_home');
   mkdirSync(codexHome, { recursive: true });
@@ -528,6 +554,10 @@ test('macOS Seatbelt integration: Codex v2 write & verify profiles allow worktre
   writeFileSync(join(repo, 'base.txt'), 'init\n');
   execFileSync('git', ['-C', repo, 'add', 'base.txt']);
   execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'init']);
+  execFileSync('git', ['-C', repo, 'branch', 'other-packed']);
+  execFileSync('git', ['-C', repo, 'pack-refs', '--all']);
+  const mainBefore = execFileSync('git', ['-C', repo, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
+  const otherPackedBefore = execFileSync('git', ['-C', repo, 'rev-parse', 'refs/heads/other-packed'], { encoding: 'utf8' }).trim();
 
   mkdirSync(join(repo, '.x-swarm', 'wt', 's1'), { recursive: true });
   const wtA = join(repo, '.x-swarm', 'wt', 's1', 'worker-a');
@@ -544,22 +574,26 @@ test('macOS Seatbelt integration: Codex v2 write & verify profiles allow worktre
     swarmId: 's1',
   };
 
-  // 1. Codex v2 write profile: git add + git commit + 127.0.0.1 listen/fetch succeed; escapes & outbound blocked
+  // 1. Codex v2 write profile: git add + git commit (zero packed-refs.lock warning) + 127.0.0.1 listen/fetch succeed; escapes & outbound blocked
   const writeBuilt = buildCodexArgs({ prompt: 'go', mode: 'write', targetDir: wtA, mcp, sandboxCompat: 'v2' });
   const writeFlags = extractCodexSandboxFlags(writeBuilt.args);
   const writeProbe = `
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const repo = process.env.TEST_REPO;
 const wtA = process.env.TEST_WTA;
 const wtB = process.env.TEST_WTB;
 const out = {};
 
 fs.writeFileSync(wtA + '/work.txt', 'committed\\n');
-execFileSync('git', ['add', 'work.txt'], { cwd: wtA });
-execFileSync('git', ['commit', '-q', '-m', 'worker commit'], { cwd: wtA });
+const add = spawnSync('git', ['add', 'work.txt'], { cwd: wtA, encoding: 'utf8' });
+const commit = spawnSync('git', ['commit', '-q', '-m', 'worker commit'], { cwd: wtA, encoding: 'utf8' });
+out.addStatus = add.status;
+out.commitStatus = commit.status;
+out.commitStderr = commit.stderr;
+out.lockAfterCommit = fs.existsSync(repo + '/.git/packed-refs.lock');
 out.status = execFileSync('git', ['status', '--porcelain'], { cwd: wtA, encoding: 'utf8' }).trim();
 
 const blocked = {};
@@ -567,12 +601,25 @@ for (const [k, p] of [
   ['main_tree', repo + '/escape.txt'],
   ['sibling_wt', wtB + '/escape.txt'],
   ['git_hooks', repo + '/.git/hooks/evil'],
-  ['git_config', repo + '/.git/config.probe'],
+  ['git_config', repo + '/.git/config'],
+  ['packed_refs', repo + '/.git/packed-refs'],
   ['main_ref', repo + '/.git/refs/heads/main.probe'],
   ['sibling_gitdir', repo + '/.git/worktrees/worker-b/probe'],
 ]) {
-  try { fs.writeFileSync(p, 'x'); blocked[k] = false; } catch { blocked[k] = true; }
+  try { fs.writeFileSync(p, 'x'); blocked[k] = false; } catch (e) { blocked[k] = e.code || true; }
 }
+try {
+  fs.writeFileSync(repo + '/.git/packed-refs.lock', 'evil');
+  fs.renameSync(repo + '/.git/packed-refs.lock', repo + '/.git/packed-refs');
+  blocked.rename_packed_refs = false;
+} catch (e) {
+  blocked.rename_packed_refs = e.code || true;
+} finally {
+  try { fs.unlinkSync(repo + '/.git/packed-refs.lock'); } catch {}
+}
+blocked.git_pack_refs = spawnSync('git', ['pack-refs', '--all'], { cwd: wtA, encoding: 'utf8' }).status;
+blocked.git_branch_delete = spawnSync('git', ['branch', '-D', 'other-packed'], { cwd: wtA, encoding: 'utf8' }).status;
+blocked.git_update_main = spawnSync('git', ['update-ref', 'refs/heads/main', 'HEAD'], { cwd: wtA, encoding: 'utf8' }).status;
 out.blocked = blocked;
 
 const srv = http.createServer((_, res) => res.end('PONG'));
@@ -593,36 +640,58 @@ srv.listen(0, '127.0.0.1', async () => {
 `;
   const writeRun = spawnSync('codex', ['sandbox', '-C', wtA, '-P', 'xswarm', ...writeFlags, '--', process.execPath, '-e', writeProbe], {
     cwd: wtA,
-    env: { ...env, TEST_REPO: repo, TEST_WTA: wtA, TEST_WTB: wtB },
+    env: buildCodexWriteGitEnv({ ...env, TEST_REPO: repo, TEST_WTA: wtA, TEST_WTB: wtB }),
     encoding: 'utf8',
     timeout: 15_000,
   });
   assert.equal(writeRun.status, 0, `write sandbox failed: ${writeRun.stderr}`);
   const writeResult = JSON.parse(writeRun.stdout.trim().split('\n').pop()!);
+  assert.equal(writeResult.addStatus, 0);
+  assert.equal(writeResult.commitStatus, 0);
+  assert.equal(writeResult.commitStderr, '');
+  assert.equal(writeResult.lockAfterCommit, false);
   assert.equal(writeResult.status, '');
-  assert.deepEqual(writeResult.blocked, {
-    main_tree: true,
-    sibling_wt: true,
-    git_hooks: true,
-    git_config: true,
-    main_ref: true,
-    sibling_gitdir: true,
-  });
+  assert.equal(writeResult.blocked.main_tree, 'EPERM');
+  assert.equal(writeResult.blocked.sibling_wt, 'EPERM');
+  assert.equal(writeResult.blocked.git_hooks, 'EPERM');
+  assert.equal(writeResult.blocked.git_config, 'EPERM');
+  assert.equal(writeResult.blocked.packed_refs, 'EPERM');
+  assert.equal(writeResult.blocked.main_ref, 'EPERM');
+  assert.equal(writeResult.blocked.sibling_gitdir, 'EPERM');
+  assert.equal(writeResult.blocked.rename_packed_refs, 'EPERM');
+  assert.notEqual(writeResult.blocked.git_pack_refs, 0);
+  assert.notEqual(writeResult.blocked.git_branch_delete, 0);
+  assert.notEqual(writeResult.blocked.git_update_main, 0);
   assert.equal(writeResult.loopback, '200:PONG');
   assert.equal(writeResult.outbound, 'ERR:EPERM');
   assert.equal(execFileSync('git', ['-C', repo, 'log', '--format=%s', '-1', 'x-swarm/s1/worker-a'], { encoding: 'utf8' }).trim(), 'worker commit');
+  assert.equal(execFileSync('git', ['-C', repo, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim(), mainBefore);
+  assert.equal(execFileSync('git', ['-C', repo, 'rev-parse', 'refs/heads/other-packed'], { encoding: 'utf8' }).trim(), otherPackedBefore);
+  assert.ok(!existsSync(join(repo, '.git', 'packed-refs.lock')));
   assert.ok(!existsSync(join(repo, 'escape.txt')));
 
-  // 2. Codex v2 verify profile: 127.0.0.1 listen/fetch succeed; worktree writes & direct outbound blocked
-  const verifyBuilt = buildCodexArgs({ prompt: 'verify', mode: 'verify', targetDir: wtA, mcp, sandboxCompat: 'v2' });
+  // 2. Codex v2 verify profile: dedicated verifyTmpDir is writable via os.tmpdir(); wtA, system tmpdir outside verifyTmpDir, and direct outbound blocked
+  const sysTmpDir = realpathSync(tmpdir());
+  const verifyBuilt = buildCodexArgs({ prompt: 'verify', mode: 'verify', targetDir: wtA, mcp, sandboxCompat: 'v2', verifyTmpDir });
   const verifyFlags = extractCodexSandboxFlags(verifyBuilt.args);
   const verifyProbe = `
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const http = require('http');
 const net = require('net');
 const wtA = process.env.TEST_WTA;
+const sysTmp = process.env.TEST_SYSTMP;
 const out = {};
-try { fs.writeFileSync(wtA + '/dirty.txt', 'x'); out.wt_write_blocked = false; } catch { out.wt_write_blocked = true; }
+try {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 't-'));
+  fs.writeFileSync(path.join(d, 'ok.txt'), 'ok');
+  out.verify_tmp_write = { ok: true, dir: d };
+} catch (e) {
+  out.verify_tmp_write = { ok: false, code: e.code };
+}
+try { fs.writeFileSync(wtA + '/dirty.txt', 'x'); out.wt_write_code = 'OK'; } catch (e) { out.wt_write_code = e.code; }
+try { fs.writeFileSync(path.join(sysTmp, 'xswarm-outside-' + process.pid), 'x'); out.sys_tmp_write_code = 'OK'; } catch (e) { out.sys_tmp_write_code = e.code; }
 const srv = http.createServer((_, res) => res.end('VERIFY_PONG'));
 srv.listen(0, '127.0.0.1', async () => {
   try {
@@ -641,13 +710,16 @@ srv.listen(0, '127.0.0.1', async () => {
 `;
   const verifyRun = spawnSync('codex', ['sandbox', '-C', wtA, '-P', 'xswarm', ...verifyFlags, '--', process.execPath, '-e', verifyProbe], {
     cwd: wtA,
-    env: { ...env, TEST_WTA: wtA },
+    env: { ...env, TMPDIR: verifyTmpDir, TEMP: verifyTmpDir, TMP: verifyTmpDir, TEST_WTA: wtA, TEST_SYSTMP: sysTmpDir },
     encoding: 'utf8',
     timeout: 15_000,
   });
   assert.equal(verifyRun.status, 0, `verify sandbox failed: ${verifyRun.stderr}`);
   const verifyResult = JSON.parse(verifyRun.stdout.trim().split('\n').pop()!);
-  assert.equal(verifyResult.wt_write_blocked, true);
+  assert.equal(verifyResult.verify_tmp_write.ok, true);
+  assert.ok(verifyResult.verify_tmp_write.dir.startsWith(verifyTmpDir + '/t-'));
+  assert.equal(verifyResult.wt_write_code, 'EPERM');
+  assert.equal(verifyResult.sys_tmp_write_code, 'EPERM');
   assert.equal(verifyResult.loopback, '200:VERIFY_PONG');
   assert.equal(verifyResult.outbound, 'ERR:EPERM');
 });
@@ -1069,4 +1141,286 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-fb-
   const calls2 = readCalls();
   assert.equal(calls2.length, 3);
   assert.ok(!calls2[2].includes('--effort'));
+});
+
+test('buildCodexArgs verifyTmpDir grants canonical temp dir write access only and fails closed on overlap', t => {
+  const base = realpathSync(mkdtempSync('/tmp/x-swarm-verify-args-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const targetDir = join(base, 'repo', '.x-swarm', 'wt', 's1', 'w1');
+  mkdirSync(targetDir, { recursive: true });
+  const realTmp = realpathSync(mkdtempSync(join(tmpdir(), 'xswarm-unit-vtmp-')));
+  t.after(() => rmSync(realTmp, { recursive: true, force: true }));
+  const linkTmp = join(base, 'vtmp-link');
+  symlinkSync(realTmp, linkTmp);
+
+  const mcp = {
+    runtimeDir: join(base, 'rt'),
+    serverScriptPath: join(base, 'server.ts'),
+    dbPath: join(base, 'board.db'),
+    repoRoot: join(base, 'repo'),
+    memberId: 'v2',
+    swarmId: 's1',
+  };
+
+  for (const resumeSessionId of [null, 'thread-verify']) {
+    const built = buildCodexArgs({
+      prompt: 'verify', mode: 'verify', targetDir, mcp, resumeSessionId, sandboxCompat: 'v2', verifyTmpDir: linkTmp,
+    });
+    assert.ok(built.args.includes('permissions.xswarm.extends=":read-only"'));
+    assert.ok(built.args.includes(`permissions.xswarm.filesystem={ ${JSON.stringify(realTmp)}="write" }`));
+    assert.ok(built.args.includes(`shell_environment_policy.set.TMPDIR=${JSON.stringify(realTmp)}`));
+    assert.ok(built.args.includes(`shell_environment_policy.set.TEMP=${JSON.stringify(realTmp)}`));
+    assert.ok(built.args.includes(`shell_environment_policy.set.TMP=${JSON.stringify(realTmp)}`));
+    const fsArgs = built.args.filter(a => a.startsWith('permissions.xswarm.filesystem='));
+    assert.equal(fsArgs.length, 1);
+    assert.ok(!fsArgs[0].includes(targetDir) && !fsArgs[0].includes('.git'));
+    const policyArgs = built.args.filter(a => a.startsWith('shell_environment_policy.'));
+    assert.ok(policyArgs.every(a => !a.includes(targetDir) && !a.includes('.git')));
+  }
+
+  // Fail-closed guards: equal, symlink-equal, inside targetDir, wrapping targetDir, root '/'
+  const insideDir = join(targetDir, 'nested-tmp');
+  mkdirSync(insideDir, { recursive: true });
+  const linkToTarget = join(base, 'target-link');
+  symlinkSync(targetDir, linkToTarget);
+  for (const badTmp of [targetDir, linkToTarget, insideDir, dirname(targetDir), join(base, 'repo'), '/']) {
+    for (const sandboxCompat of ['v2', 'legacy'] as const) {
+      assert.throws(
+        () => buildCodexArgs({ prompt: 'verify', mode: 'verify', targetDir, mcp, sandboxCompat, verifyTmpDir: badTmp }),
+        /verifyTmpDir/,
+      );
+    }
+  }
+});
+
+test('codexDriver.run creates per-run verify TMPDIR outside targetDir and deletes it on success and failure', async t => {
+  const dir = realpathSync(mkdtempSync('/tmp/x-swarm-codex-verify-run-'));
+  const targetDir = join(dir, 'repo', '.x-swarm', 'wt', 's1', 'w1');
+  mkdirSync(targetDir, { recursive: true });
+  const prevPath = process.env.PATH ?? '';
+  const prevCompat = process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+  t.after(() => {
+    process.env.PATH = prevPath;
+    if (prevCompat === undefined) delete process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+    else process.env.XSWARM_CODEX_SANDBOX_COMPAT = prevCompat;
+    clearCodexCapabilityCache();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  delete process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+  clearCodexCapabilityCache();
+
+  const logFile = join(dir, 'runs.jsonl');
+  writeFakeExe(dir, 'codex', `#!${process.execPath}
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const argv = process.argv.slice(2);
+if (argv[0] === 'features') {
+  console.log('network_proxy                            experimental       true');
+  process.exit(0);
+}
+const tmp = process.env.TMPDIR;
+const existsDuringRun = Boolean(tmp && existsSync(tmp));
+if (existsDuringRun) writeFileSync(join(tmp, 'artifact.tmp'), 'created');
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
+  argv,
+  TMPDIR: process.env.TMPDIR,
+  TEMP: process.env.TEMP,
+  TMP: process.env.TMP,
+  existsDuringRun,
+}) + '\\n');
+if (argv[argv.length - 1] === 'FAIL_RUN') {
+  console.error('simulated verify failure');
+  process.exit(1);
+}
+if (argv[argv.length - 1] === 'RETRY_LEGACY' && argv.some(a => a.startsWith('shell_environment_policy.'))) {
+  console.error('Error: unknown configuration field \`shell_environment_policy.set.TMPDIR\` for -c/--config.');
+  process.exit(1);
+}
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-verify-1' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'VERIFY_OK' } }));
+`);
+  process.env.PATH = `${dir}${delimiter}${prevPath}`;
+
+  const mcp = {
+    runtimeDir: join(dir, 'rt'),
+    serverScriptPath: join(dir, 'server.ts'),
+    dbPath: join(dir, 'board.db'),
+    repoRoot: join(dir, 'repo'),
+    memberId: 'v2',
+    swarmId: 's1',
+  };
+
+  // 1. Success path: creates xswarm-verify-* outside targetDir, passes in filesystem & env, cleans up after completion
+  const okRes = await codexDriver.run({ prompt: 'PASS_RUN', mode: 'verify', targetDir, mcp, timeoutMs: 10_000 });
+  assert.equal(okRes.text, 'VERIFY_OK');
+
+  // 2. Failure path: still cleans up created xswarm-verify-* directory in finally
+  await assert.rejects(
+    codexDriver.run({ prompt: 'FAIL_RUN', mode: 'verify', targetDir, mcp, timeoutMs: 10_000 }),
+    err => err instanceof DriverError && err.exitCode === 1,
+  );
+
+  // 3. Reactive legacy retry path: preserves same verifyTmpDir across retry and cleans it up in finally
+  const retryRes = await codexDriver.run({ prompt: 'RETRY_LEGACY', mode: 'verify', targetDir, mcp, timeoutMs: 10_000 });
+  assert.equal(retryRes.text, 'VERIFY_OK');
+
+  const runs = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l) as {
+    argv: string[]; TMPDIR: string; TEMP: string; TMP: string; existsDuringRun: boolean;
+  });
+  assert.equal(runs.length, 4);
+  assert.notEqual(runs[0].TMPDIR, runs[1].TMPDIR);
+  assert.equal(runs[2].TMPDIR, runs[3].TMPDIR);
+  assert.ok(runs[3].argv.includes('-s') && runs[3].argv.includes('read-only'));
+  for (const run of runs) {
+    assert.equal(run.existsDuringRun, true);
+    assert.match(run.TMPDIR, /xswarm-verify-/);
+    assert.equal(run.TEMP, run.TMPDIR);
+    assert.equal(run.TMP, run.TMPDIR);
+    assert.ok(!run.TMPDIR.startsWith(targetDir + '/'));
+    if (!run.argv.includes('-s')) {
+      assert.ok(run.argv.includes(`permissions.xswarm.filesystem={ ${JSON.stringify(run.TMPDIR)}="write" }`));
+      assert.ok(run.argv.includes(`shell_environment_policy.set.TMPDIR=${JSON.stringify(run.TMPDIR)}`));
+    }
+    assert.equal(existsSync(run.TMPDIR), false, `verify temp dir ${run.TMPDIR} must be deleted after run`);
+  }
+});
+
+test('buildCodexWriteGitEnv & codexDriver.run write mode disable auto-GC/maintenance cleanly', async t => {
+  assert.equal(isCodexV2RejectionError('Error: unknown configuration field `shell_environment_policy.set.XSWARM_PROBE` for -c/--config.'), true);
+
+  // 1. Empty base env
+  const freshEnv = buildCodexWriteGitEnv({ PATH: '/usr/bin' });
+  assert.equal(freshEnv.PATH, '/usr/bin');
+  assert.equal(freshEnv.GIT_CONFIG_COUNT, '3');
+  assert.equal(freshEnv.GIT_CONFIG_KEY_0, 'gc.auto');
+  assert.equal(freshEnv.GIT_CONFIG_VALUE_0, '0');
+  assert.equal(freshEnv.GIT_CONFIG_KEY_1, 'maintenance.auto');
+  assert.equal(freshEnv.GIT_CONFIG_VALUE_1, 'false');
+  assert.equal(freshEnv.GIT_CONFIG_KEY_2, 'gc.autoPackLimit');
+  assert.equal(freshEnv.GIT_CONFIG_VALUE_2, '0');
+  assert.equal(freshEnv.GIT_CONFIG_PARAMETERS, "'gc.auto=0' 'maintenance.auto=false' 'gc.autoPackLimit=0'");
+
+  // 2. Preserves existing valid GIT_CONFIG_COUNT & GIT_CONFIG_PARAMETERS without mutating input
+  const baseWithExisting: NodeJS.ProcessEnv = {
+    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_KEY_0: 'user.name',
+    GIT_CONFIG_VALUE_0: 'Alice',
+    GIT_CONFIG_KEY_1: 'core.autocrlf',
+    GIT_CONFIG_VALUE_1: 'false',
+    GIT_CONFIG_PARAMETERS: "'user.email=alice@example.com'",
+  };
+  const appendedEnv = buildCodexWriteGitEnv(baseWithExisting);
+  assert.equal(baseWithExisting.GIT_CONFIG_COUNT, '2');
+  assert.equal(appendedEnv.GIT_CONFIG_COUNT, '5');
+  assert.equal(appendedEnv.GIT_CONFIG_KEY_0, 'user.name');
+  assert.equal(appendedEnv.GIT_CONFIG_VALUE_0, 'Alice');
+  assert.equal(appendedEnv.GIT_CONFIG_KEY_1, 'core.autocrlf');
+  assert.equal(appendedEnv.GIT_CONFIG_VALUE_1, 'false');
+  assert.equal(appendedEnv.GIT_CONFIG_KEY_2, 'gc.auto');
+  assert.equal(appendedEnv.GIT_CONFIG_VALUE_2, '0');
+  assert.equal(appendedEnv.GIT_CONFIG_KEY_3, 'maintenance.auto');
+  assert.equal(appendedEnv.GIT_CONFIG_VALUE_3, 'false');
+  assert.equal(appendedEnv.GIT_CONFIG_KEY_4, 'gc.autoPackLimit');
+  assert.equal(appendedEnv.GIT_CONFIG_VALUE_4, '0');
+  assert.equal(
+    appendedEnv.GIT_CONFIG_PARAMETERS,
+    "'user.email=alice@example.com' 'gc.auto=0' 'maintenance.auto=false' 'gc.autoPackLimit=0'",
+  );
+
+  // 3. Invalid existing GIT_CONFIG_COUNT falls back to 0
+  const invalidEnv = buildCodexWriteGitEnv({ GIT_CONFIG_COUNT: 'not-a-number' });
+  assert.equal(invalidEnv.GIT_CONFIG_COUNT, '3');
+  assert.equal(invalidEnv.GIT_CONFIG_KEY_0, 'gc.auto');
+
+  // 4. codexDriver.run in write mode forwards buildCodexWriteGitEnv & shell_environment_policy args to spawned codex binary
+  const dir = realpathSync(mkdtempSync('/tmp/x-swarm-codex-write-env-'));
+  const prevPath = process.env.PATH ?? '';
+  const prevCompat = process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+  t.after(() => {
+    process.env.PATH = prevPath;
+    if (prevCompat === undefined) delete process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+    else process.env.XSWARM_CODEX_SANDBOX_COMPAT = prevCompat;
+    clearCodexCapabilityCache();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  delete process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+  clearCodexCapabilityCache();
+
+  const repo = join(dir, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main']);
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+  writeFileSync(join(repo, 'base.txt'), 'init\n');
+  execFileSync('git', ['-C', repo, 'add', 'base.txt']);
+  execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'init']);
+  const wt = join(repo, '.x-swarm', 'wt', 's1', 'w1');
+  mkdirSync(join(repo, '.x-swarm', 'wt', 's1'), { recursive: true });
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'x-swarm/s1/w1', wt, 'HEAD']);
+
+  const binDir = join(dir, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const captureFile = join(dir, 'write-capture.json');
+  writeFakeExe(binDir, 'codex', `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+if (argv[0] === 'features') {
+  console.log('network_proxy                            experimental       true');
+  process.exit(0);
+}
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+  argv,
+  GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
+  GIT_CONFIG_KEY_0: process.env.GIT_CONFIG_KEY_0,
+  GIT_CONFIG_VALUE_0: process.env.GIT_CONFIG_VALUE_0,
+  GIT_CONFIG_KEY_1: process.env.GIT_CONFIG_KEY_1,
+  GIT_CONFIG_VALUE_1: process.env.GIT_CONFIG_VALUE_1,
+  GIT_CONFIG_KEY_2: process.env.GIT_CONFIG_KEY_2,
+  GIT_CONFIG_VALUE_2: process.env.GIT_CONFIG_VALUE_2,
+  GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
+}));
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-write-1' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'WRITE_OK' } }));
+`);
+  process.env.PATH = `${binDir}${delimiter}${prevPath}`;
+
+  const mcp = {
+    runtimeDir: join(repo, '.x-swarm/runtime/w1'),
+    serverScriptPath: join(repo, 'server.ts'),
+    dbPath: join(repo, '.x-swarm/board.db'),
+    repoRoot: repo,
+    memberId: 'w1',
+    swarmId: 's1',
+  };
+  const writeRes = await codexDriver.run({ prompt: 'go', mode: 'write', targetDir: wt, mcp, timeoutMs: 10_000 });
+  assert.equal(writeRes.text, 'WRITE_OK');
+
+  const captured = JSON.parse(readFileSync(captureFile, 'utf8')) as {
+    argv: string[];
+    GIT_CONFIG_COUNT: string;
+    GIT_CONFIG_KEY_0: string;
+    GIT_CONFIG_VALUE_0: string;
+    GIT_CONFIG_KEY_1: string;
+    GIT_CONFIG_VALUE_1: string;
+    GIT_CONFIG_KEY_2: string;
+    GIT_CONFIG_VALUE_2: string;
+    GIT_CONFIG_PARAMETERS: string;
+  };
+  assert.equal(captured.GIT_CONFIG_COUNT, '3');
+  assert.equal(captured.GIT_CONFIG_KEY_0, 'gc.auto');
+  assert.equal(captured.GIT_CONFIG_VALUE_0, '0');
+  assert.equal(captured.GIT_CONFIG_KEY_1, 'maintenance.auto');
+  assert.equal(captured.GIT_CONFIG_VALUE_1, 'false');
+  assert.equal(captured.GIT_CONFIG_KEY_2, 'gc.autoPackLimit');
+  assert.equal(captured.GIT_CONFIG_VALUE_2, '0');
+  assert.equal(captured.GIT_CONFIG_PARAMETERS, "'gc.auto=0' 'maintenance.auto=false' 'gc.autoPackLimit=0'");
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_COUNT="3"'));
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_KEY_0="gc.auto"'));
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_VALUE_0="0"'));
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_KEY_1="maintenance.auto"'));
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_VALUE_1="false"'));
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_KEY_2="gc.autoPackLimit"'));
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_VALUE_2="0"'));
+  assert.ok(captured.argv.includes('shell_environment_policy.set.GIT_CONFIG_PARAMETERS="\'gc.auto=0\' \'maintenance.auto=false\' \'gc.autoPackLimit=0\'"'));
 });
