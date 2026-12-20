@@ -2,8 +2,10 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DriverError, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS, mcpEnv } from './types.ts';
-import type { AgentDriver, AgentRunRequest, AgentRunResult, McpBinding } from './types.ts';
+import type { AgentDriver, AgentRunRequest, AgentRunResult, DriverTiming, McpBinding, SpawnResult } from './types.ts';
 import { extractActivityFromLine, extractSessionIdFromLine } from './activity.ts';
+
+export type { SpawnResult };
 
 export function writeMcpConfig(binding: McpBinding, agy = false) {
   const dir = agy ? join(binding.runtimeDir, '.agents') : binding.runtimeDir;
@@ -19,8 +21,6 @@ export function writeMcpConfig(binding: McpBinding, agy = false) {
   writeFileSync(path, JSON.stringify({ mcpServers: { x_swarm } }));
   return path;
 }
-
-type Output = Pick<AgentRunResult, 'rawStdout' | 'rawStderr' | 'durationMs' | 'exitCode'>;
 
 type ActiveChild = {
   pid: number;
@@ -71,12 +71,22 @@ export function capRawOutput(text: string, limit: number, head: number): string 
 
 export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 180_000,
                          env: NodeJS.ProcessEnv = process.env, detached = true,
-                         onStdoutLine?: (line: string) => void): Promise<Output> {
+                         onStdoutLine?: (line: string) => void): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const child = spawn(cmd, args, { shell: false, detached, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let rawStdout = '', rawStderr = '', lineBuf = '';
+    let firstStdoutAt: number | null = null;
+    let lastStdoutAt: number | null = null;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     child.stdout.setEncoding('utf8').on('data', chunk => {
+      if (chunk.length > 0) {
+        const nowMs = Date.now();
+        if (firstStdoutAt === null) firstStdoutAt = nowMs;
+        lastStdoutAt = nowMs;
+        stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+      }
       rawStdout += chunk;
       if (rawStdout.length > RAW_STDOUT_LIMIT * 1.25) {
         rawStdout = capRawOutput(rawStdout, RAW_STDOUT_LIMIT, RAW_STDOUT_HEAD);
@@ -93,6 +103,7 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
       if (lineBuf.length > 4 * 1024 * 1024) lineBuf = '';
     });
     child.stderr.setEncoding('utf8').on('data', chunk => {
+      if (chunk.length > 0) stderrBytes += Buffer.byteLength(chunk, 'utf8');
       rawStderr += chunk;
       if (rawStderr.length > RAW_STDERR_LIMIT * 1.25) {
         rawStderr = capRawOutput(rawStderr, RAW_STDERR_LIMIT, RAW_STDERR_HEAD);
@@ -161,11 +172,21 @@ export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 1
       if (exitDestroy) clearTimeout(exitDestroy);
       // 组长退出且管道关闭后，仍可能有关闭了 stdio 的子进程。
       if (detached) terminate('SIGKILL');
+      const closedAt = Date.now();
+      const driverMs = Math.max(0, closedAt - start);
+      const timing: DriverTiming = {
+        driver_ms: driverMs,
+        first_output_ms: firstStdoutAt === null ? null : Math.max(0, firstStdoutAt - start),
+        last_output_ms_ago: lastStdoutAt === null ? null : Math.max(0, closedAt - lastStdoutAt),
+        timeout_ms: timeoutMs,
+        stdout_bytes: stdoutBytes,
+        stderr_bytes: stderrBytes,
+      };
       if (grace || failure || exitCode !== 0) {
         const cause = failure ?? (signal ? new Error(signal) : undefined);
-        reject(new DriverError(cmd, args, cwd, exitCode, !!grace, rawStderr, rawStdout, cause));
+        reject(new DriverError(cmd, args, cwd, exitCode, !!grace, rawStderr, rawStdout, cause, timing));
       } else {
-        resolve({ rawStdout, rawStderr, exitCode, durationMs: Date.now() - start });
+        resolve({ rawStdout, rawStderr, exitCode, durationMs: driverMs, timing });
       }
     });
   });
@@ -201,9 +222,9 @@ export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
     if (req.resumeSessionId && parsed.sessionId !== req.resumeSessionId) {
       throw new Error(`Resume session mismatch: expected ${req.resumeSessionId}, got ${parsed.sessionId}`);
     }
-    return { ...output, driver: driver.name, ...parsed };
+    return { ...output, driver: driver.name, ...parsed, timing: output.timing };
   } catch (error) {
     throw new DriverError(driver.name, args, spawnCwd, output.exitCode, false,
-      output.rawStderr, output.rawStdout, error);
+      output.rawStderr, output.rawStdout, error, output.timing);
   }
 }

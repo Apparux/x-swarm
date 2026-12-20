@@ -48,5 +48,8 @@ export const claudeDriver: AgentDriver = {
     args.push('--', prompt);
     return { args, spawnCwd: targetDir };
   },
-  run(req) { return runAgent(claudeDriver, req, parseClaude); },
+  async run(req) {
+    const res = await runAgent(claudeDriver, req, parseClaude);
+    return { ...res, timing: res.timing };
+  },
 };

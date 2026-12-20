@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { git, initRepo } from './helpers.ts';
 import { addMember, appendEvent, extractMentions, getMember, getSwarm, openBoardDb } from '../src/db/board.ts';
+import { buildCodexArgs } from '../src/drivers/codex.ts';
 import { getDriver } from '../src/drivers/index.ts';
 import { X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS } from '../src/drivers/types.ts';
 import { buildCoordinatorPrompt, resolveRosterPath } from '../src/orchestrator/coordinator.ts';
@@ -46,9 +47,18 @@ test('verify mode and coordinator MCP bindings build exact CLI flags across agy,
   assert.ok(agySettings.permissions.deny.includes('edit_file(*)'));
 
   const codexVerify = getDriver('codex').buildArgs({ prompt: 'test', mode: 'verify', targetDir: wtDir, mcp });
-  assert.equal(codexVerify.args[codexVerify.args.indexOf('-s') + 1], 'read-only');
+  assert.ok(codexVerify.args.includes('--enable') && codexVerify.args.includes('network_proxy'));
+  assert.ok(codexVerify.args.includes('default_permissions="xswarm"'));
+  assert.ok(codexVerify.args.includes('permissions.xswarm.extends=":read-only"'));
+  assert.ok(codexVerify.args.includes('permissions.xswarm.network.enabled=true'));
+  assert.ok(codexVerify.args.includes('permissions.xswarm.network.allow_local_binding=true'));
+  assert.ok(codexVerify.args.includes('permissions.xswarm.network.mode="limited"'));
+  assert.ok(!codexVerify.args.includes('-s'));
   assert.ok(codexVerify.args.includes('approval_policy="never"'));
   assert.ok(!codexVerify.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+  const codexVerifyLegacy = buildCodexArgs({ prompt: 'test', mode: 'verify', targetDir: wtDir, mcp, sandboxCompat: 'legacy' });
+  assert.equal(codexVerifyLegacy.args[codexVerifyLegacy.args.indexOf('-s') + 1], 'read-only');
 
   // Coordinator MCP binding: exposes --coordinator and all coordinator tools
   const coordMcp = { ...mcp, memberId: 'coordinator', runtimeDir: join(root, '.x-swarm/runtime/coordinator'), coordinator: true };

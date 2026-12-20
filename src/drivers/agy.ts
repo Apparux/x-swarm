@@ -50,5 +50,8 @@ export const agyDriver: AgentDriver = {
     if (resumeSessionId) args.push('--conversation', resumeSessionId);
     return { args, spawnCwd: mcp.runtimeDir };
   },
-  run(req) { return runAgent(agyDriver, req, parseAgy); },
+  async run(req) {
+    const res = await runAgent(agyDriver, req, parseAgy);
+    return { ...res, timing: res.timing };
+  },
 };

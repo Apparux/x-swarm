@@ -59,6 +59,23 @@ export interface AgentRunRequest {
   onSessionId?: (sessionId: string) => void;
 }
 
+export interface DriverTiming {
+  driver_ms: number;
+  first_output_ms: number | null;
+  last_output_ms_ago: number | null;
+  timeout_ms: number;
+  stdout_bytes: number;
+  stderr_bytes: number;
+}
+
+export interface SpawnResult {
+  rawStdout: string;
+  rawStderr: string;
+  exitCode: number;
+  durationMs: number;
+  timing?: DriverTiming;
+}
+
 export interface AgentRunResult {
   driver: DriverName;
   sessionId: string;        // claude: session_id; codex: thread_id; agy: conversation_id
@@ -67,6 +84,7 @@ export interface AgentRunResult {
   rawStderr: string;
   exitCode: number;
   durationMs: number;
+  timing?: DriverTiming;
   workspaceModified?: boolean;
   boardEventId?: number;
   boardRecorded?: 'auto' | 'member';
@@ -106,9 +124,10 @@ export class DriverError extends Error {
   timedOut: boolean;
   stderr: string;
   stdoutSnippet: string;
+  timing?: DriverTiming;
 
   constructor(driver: string, args: string[], cwd: string, exitCode: number | null,
-              timedOut: boolean, stderr: string, stdout: string, cause?: unknown) {
+              timedOut: boolean, stderr: string, stdout: string, cause?: unknown, timing?: DriverTiming) {
     const boundary = args.indexOf('--');
     const safeArgs = args.map((arg, i) => {
       if (driver === 'agy' ? i === 1 : boundary >= 0 && i > boundary && i === args.length - 1) return '<redacted>';
@@ -129,5 +148,6 @@ export class DriverError extends Error {
     this.timedOut = timedOut;
     this.stderr = stderr;
     this.stdoutSnippet = stdout.slice(0, 1024);
+    if (timing !== undefined) this.timing = timing;
   }
 }
