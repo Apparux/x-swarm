@@ -986,7 +986,7 @@ async function coordinate(name: string, args: unknown) {
         const settledCache = new Map<string, Record<string, unknown>>();
 
         type InspectedMember =
-          | { state: 'settled'; entry: Record<string, unknown> }
+          | { state: 'settled'; entry: Record<string, unknown>; cacheable?: boolean }
           | { state: 'working'; source: 'local'; active: ManagedRun; snapshot: ReturnType<typeof buildWorkingSnapshot> }
           | { state: 'working'; source: 'external'; snapshot: ReturnType<typeof buildWorkingSnapshot> };
 
@@ -1026,19 +1026,24 @@ async function coordinate(name: string, args: unknown) {
               await delay(Math.min(150, Math.max(0, deadline - Date.now())));
               persisted = readLastRunRecord(root, swarmId, id);
             }
+            const isMidFlush = expectedExtRunId !== undefined
+              && (!persisted || (expectedExtRunId !== null && persisted.run_id !== expectedExtRunId));
+            const cacheable = !isMidFlush;
             if (latest && latest.settled && latest.outcome && (!persisted || persisted.run_id === latest.runId)) {
-              return { state: 'settled', entry: formatOutcomeForMultiWait(id, latest.runId, latest.outcome) };
+              return { state: 'settled', cacheable, entry: formatOutcomeForMultiWait(id, latest.runId, latest.outcome) };
             }
             if (persisted) {
               if (persisted.ok && persisted.result) {
                 return {
                   state: 'settled',
+                  cacheable,
                   entry: { member_id: id, run_id: persisted.run_id, ...persisted.result },
                 };
               }
               if (!persisted.ok && persisted.error) {
                 return {
                   state: 'settled',
+                  cacheable,
                   entry: {
                     member_id: id,
                     status: 'error',
@@ -1055,6 +1060,7 @@ async function coordinate(name: string, args: unknown) {
               : null;
             return {
               state: 'settled',
+              cacheable,
               entry: {
                 member_id: id,
                 status: current.status,
@@ -1113,7 +1119,7 @@ async function coordinate(name: string, args: unknown) {
             }
             const info = await inspectTarget(id);
             if (info.state === 'settled') {
-              settledCache.set(id, info.entry);
+              if (info.cacheable !== false) settledCache.set(id, info.entry);
               settled.push(info.entry);
             } else {
               stillWorking.push(info.snapshot);

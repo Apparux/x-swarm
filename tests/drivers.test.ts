@@ -685,6 +685,8 @@ test('Codex version-agnostic capability probe handles all feature states and fai
   assert.equal(isCodexV2RejectionError('Error: permissions profile `xswarm` cannot extend unsupported built-in profile `:workspace`'), true);
   assert.equal(isCodexV2RejectionError('Error loading config.toml: unknown variant `limited`, expected `full`\nin `permissions`'), true);
   assert.equal(isCodexV2RejectionError("error: unexpected argument '--enable' found"), true);
+  assert.equal(isCodexV2RejectionError('Error: file permissions invalid for /etc/shadow'), false);
+  assert.equal(isCodexV2RejectionError('Error: insufficient permissions: unknown user'), false);
   assert.equal(isCodexV2RejectionError('Error: 401 Unauthorized invalid API key'), false);
   assert.equal(isCodexV2RejectionError('Error: connection reset by peer'), false);
 

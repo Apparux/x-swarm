@@ -801,6 +801,97 @@ exec ${JSON.stringify(realGit)} "$@"
   });
 });
 
+test('Verifier Minor #3 regression: settledCache does not poison stale last-run.json when external flush exceeds 150ms grace in mode=all', { timeout: 20000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+
+  await withControlMcp(t, root, {}, async (call) => {
+    const init = await call('swarm_init', {
+      goal: 'mid-flush-settled-cache-regression',
+      dynamic: true,
+      members: [
+        { member_id: 'w_ext', role: 'verifier', driver: 'agy', mode: 'readonly' },
+        { member_id: 'w_slow', role: 'verifier', driver: 'agy', mode: 'readonly' },
+      ],
+    });
+    assert.equal(init.isError, false, JSON.stringify(init.body));
+    const swarmId = init.body.swarm_id as string;
+
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    t.after(() => { if (db.isOpen) db.close(); });
+    const extRt = join(root, '.x-swarm/runtime/w_ext');
+    const slowRt = join(root, '.x-swarm/runtime/w_slow');
+    mkdirSync(extRt, { recursive: true });
+    mkdirSync(slowRt, { recursive: true });
+
+    // Pre-populate stale prior run in w_ext last-run.json.
+    writeLastRunRecord(extRt, {
+      swarm_id: swarmId,
+      member_id: 'w_ext',
+      run_id: 'ext-run-1',
+      started_at: Date.now() - 5000,
+      finished_at: Date.now() - 4000,
+      timeout_ms: 30_000,
+      ok: true,
+      result: { status: 'completed', run_id: 'ext-run-1', member_id: 'w_ext', driver: 'agy', text: 'STALE_RUN_1', durationMs: 1000 },
+    });
+
+    // Mark both w_ext (new run ext-run-2) and w_slow (slow-run-1) externally working.
+    db.prepare("UPDATE members SET status = 'working' WHERE swarm_id = ? AND member_id IN ('w_ext', 'w_slow')").run(swarmId);
+    writeFileSync(join(extRt, 'run.pid'), JSON.stringify({
+      pid: process.pid, swarm_id: swarmId, run_id: 'ext-run-2', started_at: Date.now(), timeout_ms: 30_000,
+    }));
+    writeFileSync(join(slowRt, 'run.pid'), JSON.stringify({
+      pid: process.pid, swarm_id: swarmId, run_id: 'slow-run-1', started_at: Date.now(), timeout_ms: 30_000,
+    }));
+
+    // Flip w_ext DB status early (t=150ms), flush ext-run-2 late (t=550ms, past 150ms grace), finish w_slow at t=1100ms.
+    const timeline = (async () => {
+      await delay(150);
+      db.prepare("UPDATE members SET status = 'waiting' WHERE swarm_id = ? AND member_id = 'w_ext'").run(swarmId);
+      await delay(400);
+      writeLastRunRecord(extRt, {
+        swarm_id: swarmId,
+        member_id: 'w_ext',
+        run_id: 'ext-run-2',
+        started_at: Date.now() - 550,
+        finished_at: Date.now(),
+        timeout_ms: 30_000,
+        ok: true,
+        result: { status: 'completed', run_id: 'ext-run-2', member_id: 'w_ext', driver: 'agy', text: 'FRESH_RUN_2', durationMs: 550 },
+      });
+      await delay(550);
+      writeLastRunRecord(slowRt, {
+        swarm_id: swarmId,
+        member_id: 'w_slow',
+        run_id: 'slow-run-1',
+        started_at: Date.now() - 1100,
+        finished_at: Date.now(),
+        timeout_ms: 30_000,
+        ok: true,
+        result: { status: 'completed', run_id: 'slow-run-1', member_id: 'w_slow', driver: 'agy', text: 'SLOW_DONE', durationMs: 1100 },
+      });
+      db.prepare("UPDATE members SET status = 'waiting' WHERE swarm_id = ? AND member_id = 'w_slow'").run(swarmId);
+    })();
+
+    const waited = await call('swarm_wait', {
+      swarm_id: swarmId,
+      member_ids: ['w_ext', 'w_slow'],
+      mode: 'all',
+      timeout_ms: 5_000,
+    });
+    await timeline;
+    assert.equal(waited.isError, false, JSON.stringify(waited.body));
+    assert.equal(waited.body.status, 'completed');
+    const extEntry = waited.body.settled.find((s: any) => s.member_id === 'w_ext');
+    const slowEntry = waited.body.settled.find((s: any) => s.member_id === 'w_slow');
+    assert.equal(extEntry?.run_id, 'ext-run-2');
+    assert.equal(extEntry?.text, 'FRESH_RUN_2');
+    assert.equal(slowEntry?.run_id, 'slow-run-1');
+    assert.equal(slowEntry?.text, 'SLOW_DONE');
+  });
+});
+
 test('P1-2: transient effort/efforts override across dispatch, blind_round, resume_feedback, and timeout diagnostics', { timeout: 30000 }, async t => {
   const root = tmpRepo(t);
   await initRepo(root);

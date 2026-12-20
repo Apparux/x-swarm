@@ -28,7 +28,7 @@ export interface CodexFeatureEntry {
 const FEATURE_LINE_RE = /^([a-z0-9_.-]+)\s+(.+?)\s+(true|false)\s*$/;
 const UNKNOWN_NETWORK_PROXY_FLAG_RE = /Unknown feature flag:\s*network_proxy/i;
 const CODEX_V2_REJECTION_RE =
-  /Unknown feature flag:\s*network_proxy|unknown configuration field\s+[`'"]?(?:default_permissions|permissions\.)|\b(?:default_permissions|permissions(?:\.xswarm)?)\b.*(?:requires|unknown|unsupported|invalid|expected|unrecognized)|(?:Error loading config\.toml|failed to load (?:bootstrap )?configuration)[\s\S]*\b(?:permissions|default_permissions|network_proxy)\b|unexpected argument\s+'--enable'/i;
+  /Unknown feature flag:\s*network_proxy|unknown configuration field\s+[`'"]?(?:default_permissions|permissions\.)|\b(?:default_permissions|permissions(?:\.xswarm|\s+profile|\s+table))\b.*(?:requires|unknown|unsupported|invalid|expected|unrecognized)|(?:Error loading config\.toml|failed to load (?:bootstrap )?configuration)[\s\S]*\b(?:permissions|default_permissions|network_proxy)\b|unexpected argument\s+'--enable'/i;
 
 const PROBE_MAX_OUTPUT_BYTES = 512 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS = 3000;
