@@ -17,7 +17,7 @@
 
 ## 프로젝트 개요
 
-**X-Swarm**(`v0.9.3`)은 [Antigravity](https://antigravity.google)용 커스텀 플러그인 겸 네이티브 Sidecar 보드(`SIDECAR_UI_ENTRYPOINT_AUX_PANE`)입니다. **공유 SQLite WAL 추가 전용(append-only) 메시지 보드**와 **통합 stdio MCP 서버**를 통해 **Antigravity CLI(`agy`)**, **Claude Code(`claude`)**, **Codex CLI(`codex`)** 세 벤더의 에이전트를 하나의 엄격한 엔지니어링 협업 루프로 통합합니다.
+**X-Swarm**(`v0.10.0`)은 [Antigravity](https://antigravity.google)용 커스텀 플러그인 겸 네이티브 Sidecar 보드(`SIDECAR_UI_ENTRYPOINT_AUX_PANE`)입니다. **공유 SQLite WAL 추가 전용(append-only) 메시지 보드**와 **통합 stdio MCP 서버**를 통해 **Antigravity CLI(`agy`)**, **Claude Code(`claude`)**, **Codex CLI(`codex`)** 세 벤더의 에이전트를 하나의 엄격한 엔지니어링 협업 루프로 통합합니다.
 
 **Coordinator(총괄)**, **Worker(병렬 구현)**, **Verifier(적대적 검증)** 전 역할을 벤더에 구애받지 않고 자유롭게 배정하고 실시간 핫스왑할 수 있으며, 로컬 CLI 모델 및 추론 강도(reasoning effort) 자동 감지, SQL 수준 블라인드 격리, 독립 `git worktree` 격리, `@mention` 세션 재개 호출, 2단계 감사 Stop 훅 게이트를 제공합니다.
 
@@ -315,7 +315,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # Antigravity 플러그인 매니페스트 (v0.9.3)
+├── plugin.json                  # Antigravity 플러그인 매니페스트 (v0.10.0)
 ├── mcp_config.json              # Coordinator MCP 서버 설정
 ├── hooks.json                   # Stop 훅 등록 매니페스트
 ├── assets/

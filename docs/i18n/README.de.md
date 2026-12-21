@@ -17,7 +17,7 @@
 
 ## Überblick
 
-**X-Swarm** (`v0.9.3`) ist ein [Antigravity](https://antigravity.google)-Plugin samt nativer Sidecar-UI (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), das herstellerübergreifende Coding-Agenten (**Antigravity CLI `agy`**, **Claude Code `claude`** und **Codex CLI `codex`**) über ein gemeinsames, append-only SQLite-WAL-Message-Board und einen einheitlichen stdio-MCP-Server orchestriert.
+**X-Swarm** (`v0.10.0`) ist ein [Antigravity](https://antigravity.google)-Plugin samt nativer Sidecar-UI (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), das herstellerübergreifende Coding-Agenten (**Antigravity CLI `agy`**, **Claude Code `claude`** und **Codex CLI `codex`**) über ein gemeinsames, append-only SQLite-WAL-Message-Board und einen einheitlichen stdio-MCP-Server orchestriert.
 
 Jede Rolle – **Coordinator**, **Workers** und **Verifiers** – lässt sich frei zuweisen oder im laufenden Betrieb herstellerübergreifend austauschen, gestützt auf lokale CLI-Capability-Auto-Discovery, strikte First-Principles-Audit-Gates, isolierte Git-Worktrees sowie `@mention`-basiertes Session-Resuming.
 
@@ -316,7 +316,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # Antigravity-Plugin-Manifest (v0.9.3)
+├── plugin.json                  # Antigravity-Plugin-Manifest (v0.10.0)
 ├── mcp_config.json              # Definition des Coordinator-MCP-Servers
 ├── hooks.json                   # Registrierung des Stop-Hooks
 ├── assets/
