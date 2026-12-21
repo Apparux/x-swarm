@@ -587,6 +587,7 @@ function memberCoreSignature(m) {
   return [
     m.member_id, m.role, m.driver, m.model ?? '', m.effort ?? '', m.mode,
     m.status, m.session_id ?? '', m.worktree_path ?? '', m.branch_name ?? '', m.updated_at ?? '',
+    m.last_error?.finished_at ?? '', m.last_error?.summary ?? '',
   ].join('\0');
 }
 
@@ -2016,6 +2017,44 @@ function renderOverview() {
     }
     runCard.append(runList);
   }
+  const errorMembers = members.filter(m => m.status === 'error' && (!overviewMemberFilter || m.member_id === overviewMemberFilter));
+  if (errorMembers.length) {
+    const errList = styled('ul', 'o2-errlist');
+    for (const m of errorMembers) {
+      const col = beeColor(m.member_id);
+      const chip = styled('span', 'o2-wchip bee');
+      setVar(chip, '--bee', col);
+      if (beeApi?.createBeeSprite) chip.append(beeApi.createBeeSprite(m.member_id, beeApi.beePose('error')));
+      chip.append(el('span', m.member_id));
+      const errInfo = m.last_error;
+      const srcTag = styled('span', 'o2-merr-src', errInfo?.source_label || errInfo?.code || '执行异常');
+      const sumNode = styled('b', 'o2-errsum', errInfo?.summary || '执行异常中断（点击展开查看成员详情与重试建议）');
+      const tipNode = errInfo?.suggestion ? styled('p', 'o2-errtip', `建议：${errInfo.suggestion}`) : null;
+      const item = styled(
+        'li',
+        'o2-errrow clickable',
+        styled('span', 'o2-ti error'),
+        styled(
+          'div',
+          'o2-errmain',
+          styled('div', 'o2-errtop', chip, srcTag),
+          sumNode,
+          tipNode,
+        ),
+      );
+      setVar(item, '--bee', col);
+      setStyle(item, 'cursor', 'pointer');
+      item.onclick = () => openMember(m.member_id);
+      errList.append(item);
+    }
+    mainCol.append(styled(
+      'section',
+      'o2-errstrip',
+      styled('div', 'o2-errstrip-head', styled('span', 'o2-alert-dot'), el('b', `${errorMembers.length} 名成员执行异常 · 原因与恢复建议`)),
+      errList,
+    ));
+  }
+
   mainCol.append(runCard);
 
   // Compact expandable Audit Gate & Circuit Breaker card
@@ -2175,7 +2214,9 @@ function renderOverview() {
         styled('div', 'o2-lb-head', el('b', lead.member_id), styled('span', 'o2-lb-role', '主控')),
         el('p', leadAct
           ? createShimmerText(leadAct.text)
-          : `${formatAgentSummary(lead)} · ${lead.status}`),
+          : lead.status === 'error' && lead.last_error?.summary
+            ? lead.last_error.summary
+            : `${formatAgentSummary(lead)} · ${lead.status}`),
       ),
       styled('span', 'o2-lead-arrow', '›'),
     );
@@ -2221,7 +2262,9 @@ function renderOverview() {
       );
       setVar(item, '--bee', beeColor(m.member_id));
       item.type = 'button';
-      item.title = `${m.member_id} · 点击原地筛选，再次点击复位`;
+      item.title = m.status === 'error' && m.last_error?.summary
+        ? `${m.member_id} · 异常：${m.last_error.summary}（点击筛选）`
+        : `${m.member_id} · 点击原地筛选，再次点击复位`;
       item.setAttribute('aria-pressed', String(isOn));
       item.onclick = () => {
         overviewMemberFilter = isOn ? null : m.member_id;
@@ -2661,6 +2704,25 @@ function syncMemberToolButtons() {
 
 function buildMemberDrawer(m) {
   const drawer = styled('div', 'member-drawer');
+  if (m.status === 'error') {
+    const errInfo = m.last_error;
+    const rawBlock = errInfo?.raw_excerpt
+      ? el('details', el('summary', '查看原始错误摘要'), styled('pre', 'member-err-raw', errInfo.raw_excerpt))
+      : null;
+    drawer.append(styled(
+      'div',
+      'member-err-box',
+      styled(
+        'div',
+        'member-err-head',
+        styled('span', 'o2-merr-src', errInfo?.source_label || errInfo?.code || '执行异常'),
+        errInfo?.finished_at && small(`${errInfo.code} · ${shortTime(errInfo.finished_at)}`),
+      ),
+      styled('p', 'member-err-sum', errInfo?.summary || '该成员上一次执行异常中断，暂无持久化错误摘要。'),
+      errInfo?.suggestion && styled('p', 'member-err-tip', `恢复建议：${errInfo.suggestion}`),
+      rawBlock,
+    ));
+  }
   const reason = state.swarm.status !== 'ACTIVE'
     ? `Swarm ${state.swarm.status}`
     : m.status === 'working' ? '成员工作中' : '';
@@ -2839,6 +2901,22 @@ function renderMembers(leavingEl = null) {
       if (liveStep && m.activity?.text) {
         liveStep.title = `${liveAct.thinking ? 'Thinking' : 'Live action'}: ${m.activity.text}`;
       }
+      const errStep = m.status === 'error'
+        ? (m.last_error
+            ? styled(
+                'div',
+                'o2-merr',
+                styled(
+                  'div',
+                  'o2-merr-top',
+                  styled('span', 'o2-merr-src', m.last_error.source_label || m.last_error.code || '执行异常'),
+                  m.last_error.finished_at && small(shortTime(m.last_error.finished_at)),
+                ),
+                styled('div', 'o2-merr-sum', m.last_error.summary),
+                m.last_error.suggestion && styled('div', 'o2-merr-tip', `建议：${m.last_error.suggestion}`),
+              )
+            : styled('div', 'o2-merr', styled('div', 'o2-merr-sum', '执行异常中断（点击展开查看详情或重试）')))
+        : null;
       const tags = styled(
         'div',
         'o2-mtags',
@@ -2863,6 +2941,7 @@ function renderMembers(leavingEl = null) {
         ),
         taskDesc && styled('div', 'o2-mrole', taskDesc),
         liveStep,
+        errStep,
         tags,
       );
 

@@ -985,6 +985,67 @@ pre code { padding: 0; background: none; border: 0; color: inherit; }
 .o2-alert-body p { margin: 4px 0 0; font-size: var(--text-sm); color: var(--o2-fg); line-height: 1.55; }
 .o2-alert-body small { display: block; margin-top: 6px; font-size: var(--text-xs); color: var(--o2-muted); line-height: 1.5; }
 
+/* Friendly member error diagnostics strip & cards */
+.o2-errstrip {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 13px 15px; border-radius: var(--r-2xl);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--sw-error-bright) 11%, var(--sw-card)), var(--sw-card));
+  -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
+  border: 1px solid color-mix(in srgb, var(--sw-error-bright) 38%, transparent);
+  box-shadow: var(--sw-glass-shadow);
+}
+.o2-errstrip-head { display: flex; align-items: center; gap: 9px; font-size: var(--text-sm); color: var(--sw-error); }
+.o2-errstrip-head .o2-alert-dot { margin-top: 0; }
+.o2-errlist { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.o2-errrow {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 9px 11px; border-radius: var(--r-lg);
+  background: var(--sw-well-row); border: 1px solid color-mix(in srgb, var(--sw-error-bright) 24%, transparent);
+}
+.o2-errrow:hover { border-color: color-mix(in srgb, var(--sw-error-bright) 52%, transparent); }
+.o2-errmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.o2-errtop { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.o2-errsum { font-size: var(--text-sm); color: var(--sw-fg); line-height: 1.45; }
+.o2-errtip { margin: 0; font-size: var(--text-xs); color: var(--sw-fg-muted); line-height: 1.45; }
+
+.o2-merr {
+  margin-top: 6px; padding: 8px 10px; border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--sw-error-bright) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sw-error-bright) 26%, transparent);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.o2-merr-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.o2-merr-top small { font-family: var(--sw-mono); font-size: 11px; color: var(--sw-fg-faint); white-space: nowrap; }
+.o2-merr-src {
+  display: inline-flex; align-items: center;
+  font-size: 11px; font-weight: 700; line-height: 1.3;
+  color: var(--sw-error);
+  background: color-mix(in srgb, var(--sw-error-bright) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sw-error-bright) 32%, transparent);
+  padding: 1px 7px; border-radius: 6px;
+}
+.o2-merr-sum { font-size: var(--text-xs); font-weight: 600; color: var(--sw-fg); line-height: 1.45; }
+.o2-merr-tip { font-size: var(--text-xs); color: var(--sw-fg-muted); line-height: 1.45; }
+
+.member-err-box {
+  padding: 10px 12px; border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--sw-error-bright) 9%, var(--sw-card));
+  border: 1px solid color-mix(in srgb, var(--sw-error-bright) 30%, transparent);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.member-err-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.member-err-head small { font-family: var(--sw-mono); font-size: 11px; color: var(--sw-fg-faint); }
+.member-err-sum { margin: 0; font-size: var(--text-sm); font-weight: 650; color: var(--sw-fg); line-height: 1.5; }
+.member-err-tip { margin: 0; font-size: var(--text-xs); color: var(--sw-fg-muted); line-height: 1.5; }
+.member-err-box details summary { font-size: var(--text-xs); color: var(--sw-fg-muted); cursor: pointer; user-select: none; }
+.member-err-raw {
+  margin: 6px 0 0; padding: 8px 10px; border-radius: var(--r-md);
+  background: var(--sw-pre-bg); color: var(--sw-pre-fg);
+  border: 1px solid var(--sw-pre-border);
+  font-family: var(--sw-mono); font-size: 11px; line-height: 1.45;
+  white-space: pre-wrap; word-break: break-word; overflow-x: auto;
+}
+
 /* HERO MISSION DECK (Frosted Prism in Light / Aurora Glass in Dark) */
 .o2-mission {
   position: relative;

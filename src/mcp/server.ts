@@ -17,6 +17,7 @@ import {
   type EffortSource, type MemberRunMeta,
 } from '../drivers/activity.ts';
 import { discoverLocalCatalogSync, resolveEffectiveEffort, type CatalogSnapshot } from '../drivers/catalog.ts';
+import { diagnoseDriverError, formatDiagnosisHint } from '../drivers/diagnostics.ts';
 import {
   HIGH_TIMEOUT_EFFORTS, MCP_MAX_DISPATCH_TIMEOUT_MS, MCP_SAFE_WAIT_MS, resolveDefaultTimeoutMs, terminateActiveChildren,
 } from '../drivers/spawn.ts';
@@ -734,7 +735,7 @@ function formatOutcomeForMultiWait(memberId: string, runId: string | null, outco
 
 async function formatManagedFailure(
   db: DatabaseSync,
-  run: Pick<ManagedRun, 'swarmId' | 'memberId' | 'runId' | 'startedAt' | 'timeoutMs' | 'readonly' | 'targetMemberId' | 'stage' | 'round' | 'recordOnBoard' | 'driver' | 'model' | 'effectiveEffort' | 'effortSource' | 'setupMs' | 'lastActivity' | 'driverTiming'>,
+  run: Pick<ManagedRun, 'swarmId' | 'memberId' | 'runId' | 'startedAt' | 'timeoutMs' | 'blind' | 'readonly' | 'targetMemberId' | 'stage' | 'round' | 'recordOnBoard' | 'driver' | 'model' | 'effectiveEffort' | 'effortSource' | 'setupMs' | 'lastActivity' | 'driverTiming'>,
   error: unknown,
 ): Promise<{ code: string; message: string; details: Record<string, unknown> }> {
   const { swarmId, memberId, runId, startedAt } = run;
@@ -825,6 +826,21 @@ async function formatManagedFailure(
     if (timeoutNotes.length) {
       details.hint = details.hint ? `${details.hint} ${timeoutNotes.join(' ')}` : timeoutNotes.join(' ');
     }
+  }
+
+  if (error instanceof DriverError) {
+    const diagnosis = diagnoseDriverError(error, {
+      driver: typeof details.driver === 'string' ? details.driver : run.driver,
+      memberId,
+      timeoutMs: run.timeoutMs,
+      code,
+      redactStdout: run.blind,
+    });
+    details.diagnosis = diagnosis;
+    const diagHint = formatDiagnosisHint(diagnosis);
+    details.hint = typeof details.hint === 'string' && details.hint
+      ? `${diagHint} ${details.hint}`
+      : diagHint;
   }
 
   return { code, message, details };
@@ -1719,10 +1735,16 @@ startStdioMcpServer({
         : error instanceof DriverError ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
         : error instanceof z.ZodError ? 'INVALID_ARGUMENT'
         : 'TOOL_ERROR';
-      const details = error instanceof StructuredMcpError ? error.details
+      const baseDetails = error instanceof StructuredMcpError ? error.details
         : error instanceof BoardError ? error.details
         : error instanceof DriverError ? { driver: error.driver, exitCode: error.exitCode, timed_out: error.timedOut }
         : {};
+      const details = error instanceof DriverError
+        ? (() => {
+            const diagnosis = diagnoseDriverError(error, { driver: error.driver, code });
+            return { ...baseDetails, diagnosis, hint: formatDiagnosisHint(diagnosis) };
+          })()
+        : baseDetails;
       const message = error instanceof Error ? error.message : String(error);
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: message, code, details }) }] };
     }

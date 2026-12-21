@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { getMember, immediate, openBoardDb, requireActive, switchMember } from '../db/board.ts';
+import { diagnoseDriverError, formatFriendlyError } from '../drivers/diagnostics.ts';
 import { isEffortLevel, type DriverMode, type DriverName, type EffortLevel } from '../drivers/types.ts';
 import { getEnabledAgentPool, readRoleDefaults } from './defaults.ts';
 import { dispatchCoordinator, initSwarm } from './runner.ts';
@@ -187,7 +188,8 @@ if (import.meta.main) {
   }).then(res => {
     console.log(JSON.stringify(res, null, 2));
   }).catch(err => {
-    console.error(err instanceof Error ? err.message : String(err));
+    const diagnosis = diagnoseDriverError(err, { driver: driver ?? null, memberId: 'coordinator', timeoutMs: timeoutMs ?? null });
+    console.error(formatFriendlyError(diagnosis));
     process.exitCode = 1;
   });
 }

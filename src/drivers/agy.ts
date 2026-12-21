@@ -166,9 +166,30 @@ function extractAgyResult(stdout: string): Record<string, any> {
   return resultPayload;
 }
 
+export function extractAgyErrorMessage(err: unknown): string {
+  if (typeof err === 'string') return err.trim() || 'Unknown agy error';
+  if (err && typeof err === 'object' && !Array.isArray(err)) {
+    const rec = err as Record<string, unknown>;
+    for (const key of ['message', 'detail', 'error', 'reason'] as const) {
+      const v = rec[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (v && typeof v === 'object') {
+        const nested = extractAgyErrorMessage(v);
+        if (nested) return nested;
+      }
+    }
+  }
+  if (err == null) return 'Unknown agy error';
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
 export function parseAgy(stdout: string) {
   const result = extractAgyResult(stdout);
-  if (result.status !== 'SUCCESS') throw new Error(`agy ${result.status}: ${JSON.stringify(result.error)}`);
+  if (result.status !== 'SUCCESS') throw new Error(`agy ${result.status}: ${extractAgyErrorMessage(result.error)}`);
   return { sessionId: sessionId(result.conversation_id), text: typeof result.response === 'string' ? result.response.trimEnd() : '' };
 }
 

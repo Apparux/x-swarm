@@ -11,8 +11,9 @@ import {
   BLIND_ACTIVITY_TEXT, DRIVER_CLI_EFFORTS, DriverError, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
   type AgentRunResult, type DriverMode, type DriverName, type DriverTiming, type EffortLevel, type LiveActivity,
 } from '../drivers/types.ts';
-import { clearMemberActivity, writeMemberActivity, type EffortSource } from '../drivers/activity.ts';
+import { clearMemberActivity, writeLastRunRecord, writeMemberActivity, type EffortSource } from '../drivers/activity.ts';
 import { discoverLocalCatalogSync, resolveEffectiveEffort } from '../drivers/catalog.ts';
+import { diagnoseDriverError, formatDiagnosisHint } from '../drivers/diagnostics.ts';
 import { getDriver } from '../drivers/index.ts';
 import { resolveDefaultTimeoutMs, spawnCli } from '../drivers/spawn.ts';
 import { readRoleDefaults, recordRecentWorkspace, resolveCoordinatorAgent, resolveMemberAgent } from './defaults.ts';
@@ -322,6 +323,51 @@ function createActivityWriter(runtimeDir: string, swarmId: string, blind = false
   };
 }
 
+function persistFailureDiagnostics(
+  runtimeDir: string,
+  swarmId: string,
+  memberId: string,
+  driver: DriverName,
+  runId: string,
+  startedAt: number,
+  timeoutMs: number,
+  error: unknown,
+  redactStdout = false,
+) {
+  try {
+    const code = error instanceof DriverError
+      ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
+      : error instanceof BoardError ? error.code : 'TOOL_ERROR';
+    const diagnosis = diagnoseDriverError(error, {
+      driver,
+      memberId,
+      timeoutMs: timeoutMs > 0 ? timeoutMs : null,
+      code,
+      redactStdout,
+    });
+    writeLastRunRecord(runtimeDir, {
+      swarm_id: swarmId,
+      member_id: memberId,
+      run_id: runId,
+      started_at: startedAt,
+      finished_at: Date.now(),
+      timeout_ms: timeoutMs,
+      ok: false,
+      error: {
+        code,
+        message: error instanceof Error ? error.message : String(error),
+        details: {
+          driver,
+          exitCode: error instanceof DriverError ? error.exitCode : null,
+          timed_out: error instanceof DriverError ? error.timedOut : false,
+          diagnosis,
+          hint: formatDiagnosisHint(diagnosis),
+        },
+      },
+    });
+  } catch { /* Never mask original failure when persisting diagnostics. */ }
+}
+
 function runPidPath(repoRoot: string, memberId: string) {
   return join(repoRoot, '.x-swarm', 'runtime', memberId, 'run.pid');
 }
@@ -480,6 +526,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
   let verifyBefore: string | null = null;
   let verifyDir: string | null = null;
   let observedSessionId: string | null = null;
+  const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', memberId);
   let result: AgentRunResult | undefined;
   let runError: unknown;
   let cleanupError: unknown;
@@ -512,7 +559,6 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       verifyBefore = await snapshotWorktreeState(targetDir);
     }
     const driver = getDriver(member.driver);
-    const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', memberId);
     const writeActivity = createActivityWriter(runtimeDir, swarmId, Boolean(opts.blind));
     const onActivity = (activity: LiveActivity) => {
       telemetry.last_activity = opts.blind
@@ -597,6 +643,15 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       cleanupError = error;
     }
     const status = result && !cleanupError && !verifyError ? 'waiting' : 'error';
+    if (status === 'error') {
+      const primaryError = runError ?? verifyError ?? cleanupError;
+      if (primaryError != null) {
+        persistFailureDiagnostics(
+          runtimeDir, swarmId, memberId, member.driver, runId, startedAt, effectiveTimeoutMs,
+          primaryError, Boolean(opts.blind),
+        );
+      }
+    }
     const sessionToSave = result?.sessionId
       ?? (!opts.resume && runError instanceof DriverError && runError.timedOut ? observedSessionId : null);
     let statusError: unknown;
@@ -747,10 +802,20 @@ export async function dispatchCoordinator(
   const mode: DriverMode = opts.mode ?? 'verify';
   const runtimeDir = join(repoRoot, '.x-swarm', 'runtime', 'coordinator');
   const coordinatorRunToken = randomUUID();
+  const runId = randomUUID();
+  const startedAt = Date.now();
+  const effectiveTimeoutMs = opts.timeoutMs ?? 0;
   let result: AgentRunResult | undefined;
   let runError: unknown;
   try {
-    writeRunPid(repoRoot, swarmId, 'coordinator');
+    writeRunPid(repoRoot, swarmId, 'coordinator', {
+      runId,
+      startedAt,
+      timeoutMs: effectiveTimeoutMs,
+      driver: member.driver,
+      model: member.model,
+      effort: member.effort,
+    });
     writeCoordinatorRunToken(runtimeDir, swarmId, coordinatorRunToken);
     const driver = getDriver(member.driver);
     const onActivity = createActivityWriter(runtimeDir, swarmId);
@@ -788,6 +853,30 @@ export async function dispatchCoordinator(
     clearRunPid(repoRoot, swarmId, 'coordinator');
     clearMemberActivity(runtimeDir);
     const status = result ? 'waiting' : 'error';
+    if (result && runError == null) {
+      try {
+        writeLastRunRecord(runtimeDir, {
+          swarm_id: swarmId,
+          member_id: 'coordinator',
+          run_id: runId,
+          started_at: startedAt,
+          finished_at: Date.now(),
+          timeout_ms: effectiveTimeoutMs,
+          ok: true,
+          result: {
+            status: 'completed',
+            run_id: runId,
+            member_id: 'coordinator',
+            driver: result.driver,
+            durationMs: result.durationMs,
+          },
+        });
+      } catch { /* Non-fatal telemetry cache write. */ }
+    } else if (runError != null) {
+      persistFailureDiagnostics(
+        runtimeDir, swarmId, 'coordinator', member.driver, runId, startedAt, effectiveTimeoutMs, runError,
+      );
+    }
     try {
       db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
         WHERE swarm_id = ? AND member_id = ?`).run(status, result?.sessionId ?? null, ...ids);

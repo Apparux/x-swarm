@@ -232,6 +232,20 @@ export function statActivityRev(repoRoot: string, workingMemberIds: string[]): s
   return parts.length ? parts.join(',') : '0';
 }
 
+export function statLastRunRev(repoRoot: string, errorMemberIds: string[]): string {
+  if (!errorMemberIds.length) return '0';
+  const parts: string[] = [];
+  for (const id of errorMemberIds) {
+    try {
+      const info = lstatSync(join(repoRoot, '.x-swarm', 'runtime', id, 'last-run.json'), { throwIfNoEntry: false });
+      if (info?.isFile() && info.nlink === 1 && info.size <= MAX_LAST_RUN_BYTES) {
+        parts.push(`${id}=${Math.floor(info.mtimeMs)}.${info.size}`);
+      }
+    } catch { /* ignore */ }
+  }
+  return parts.length ? parts.join(',') : '0';
+}
+
 export type EffortSource = 'explicit' | 'embedded' | 'config' | 'model_default' | 'unknown';
 
 export type MemberRunMeta = {

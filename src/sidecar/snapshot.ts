@@ -4,7 +4,8 @@ import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from '../vendor/zod.mjs';
 import { addMember, appendEvent, BoardError, DEFAULT_BREAKER_LIMIT, extractMentions, getFinalAuditApprovalState, getMember, getSwarmBreakerLimits, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
-import { readMemberActivity, statActivityRev } from '../drivers/activity.ts';
+import { readLastRunRecord, readMemberActivity, statActivityRev, statLastRunRev } from '../drivers/activity.ts';
+import { diagnoseDriverError, formatFriendlyError, isErrorDiagnosis } from '../drivers/diagnostics.ts';
 import { schemas } from '../mcp/tools.ts';
 import { profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
@@ -17,13 +18,25 @@ const statSig = (info: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bi
   info ? `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` : '0';
 const invalid = (message: string) => new BoardError('INVALID_ARGUMENT', message);
 
+export type MemberLastError = {
+  code: string;
+  category: string;
+  source: string;
+  source_label: string;
+  summary: string;
+  suggestion: string;
+  retryable: boolean;
+  finished_at: string | null;
+  raw_excerpt: string;
+};
+
 type SnapshotView = {
   empty: false;
   reason: null;
   repo_root: string;
   version: string;
   swarm: Row;
-  members: Array<Row & { activity: ReturnType<typeof readMemberActivity> }>;
+  members: Array<Row & { activity: ReturnType<typeof readMemberActivity>; last_error: MemberLastError | null }>;
   plan: { status: string; error: string | null; updated_at: string | null; data: ReturnType<typeof planSchema.parse> | null };
   counts: Record<string, SQLOutputValue | number>;
   stage: { current: string; pre_audit_approved: boolean; final_audit_approved: boolean; open_worktrees: number };
@@ -39,12 +52,40 @@ type CachedProbe = {
   isLatest: boolean;
   prefix: string;
   workingIds: string[];
+  errorIds: string[];
   planFsSig: string;
   planRev: string;
   activityRev: string;
+  errorRev: string;
   version: string;
   snapshot: SnapshotView | null;
 };
+
+function readMemberLastError(repoRoot: string, swarmId: string, memberId: string, driver: string): MemberLastError | null {
+  const rec = readLastRunRecord(repoRoot, swarmId, memberId);
+  if (!rec || rec.ok || !rec.error) return null;
+  const persistedDiag = rec.error.details?.diagnosis;
+  const recordDriver = typeof rec.error.details?.driver === 'string' ? rec.error.details.driver : driver;
+  const diag = isErrorDiagnosis(persistedDiag)
+    ? persistedDiag
+    : diagnoseDriverError(rec.error.message, {
+        driver: recordDriver,
+        memberId,
+        code: rec.error.code,
+        timeoutMs: rec.timeout_ms > 0 ? rec.timeout_ms : null,
+      });
+  return {
+    code: rec.error.code,
+    category: diag.category,
+    source: diag.source,
+    source_label: diag.source_label,
+    summary: diag.summary,
+    suggestion: diag.suggestion,
+    retryable: diag.retryable,
+    finished_at: Number.isFinite(rec.finished_at) ? new Date(rec.finished_at).toISOString() : null,
+    raw_excerpt: diag.raw_excerpt,
+  };
+}
 const probeCache = new Map<string, CachedProbe>();
 
 function boardError(e: unknown) {
@@ -113,7 +154,9 @@ const revision = `SELECT id, repo_root, status, updated_at, (SELECT id FROM swar
   (SELECT group_concat(status || (worktree_path IS NOT NULL) || (branch_name IS NOT NULL), ',' ORDER BY rowid)
     FROM members WHERE swarm_id=s.id) bindings,
   (SELECT group_concat(member_id, ',' ORDER BY rowid)
-    FROM members WHERE swarm_id=s.id AND status='working') working_ids FROM swarms s`;
+    FROM members WHERE swarm_id=s.id AND status='working') working_ids,
+  (SELECT group_concat(member_id, ',' ORDER BY rowid)
+    FROM members WHERE swarm_id=s.id AND status='error') error_ids FROM swarms s`;
 
 export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'version' | 'messages' | 'raw' = 'snapshot',
                          params = new URLSearchParams()) {
@@ -137,15 +180,17 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
     const planInfo = cached.isLatest ? statBig(plan) : undefined;
     const planFsSig = statSig(planInfo);
     const activityRev = statActivityRev(repo_root!, cached.workingIds);
-    if (planFsSig === cached.planFsSig && activityRev === cached.activityRev) {
+    const errorRev = statLastRunRev(repo_root!, cached.errorIds);
+    if (planFsSig === cached.planFsSig && activityRev === cached.activityRev && errorRev === cached.errorRev) {
       if (view === 'version') return { empty: false, reason: null, repo_root, version: cached.version };
       if (cached.snapshot) return cached.snapshot;
     } else if (view === 'version') {
       const planRev = planInfo ? `${Number(planInfo.mtimeNs) / 1e6}:${planInfo.size}:${planInfo.ino}` : 'missing:0:0';
-      const version = `${cached.prefix}:${activityRev}:${planRev}`;
+      const version = `${cached.prefix}:${activityRev}:${errorRev}:${planRev}`;
       cached.planFsSig = planFsSig;
       cached.planRev = planRev;
       cached.activityRev = activityRev;
+      cached.errorRev = errorRev;
       cached.version = version;
       cached.snapshot = null;
       return { empty: false, reason: null, repo_root, version };
@@ -159,7 +204,7 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
       if (probeCache.size > 32) probeCache.clear();
       probeCache.set(cacheKey, {
         dbFsSig, empty: true, reason: 'NO_SWARM', repo_root: repo_root!, id: null, isLatest: false,
-        prefix: '', workingIds: [], planFsSig: '0', planRev: 'missing:0:0', activityRev: '0', version: 'empty', snapshot: null,
+        prefix: '', workingIds: [], errorIds: [], planFsSig: '0', planRev: 'missing:0:0', activityRev: '0', errorRev: '0', version: 'empty', snapshot: null,
       });
       return empty('NO_SWARM');
     }
@@ -175,13 +220,15 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
     } catch { planRev = 'invalid:0:0'; }
     const membersRev = [rev.updated_at, rev.locked, rev.members_rev, rev.bindings].join('/');
     const workingIds = typeof rev.working_ids === 'string' && rev.working_ids ? rev.working_ids.split(',') : [];
+    const errorIds = typeof rev.error_ids === 'string' && rev.error_ids ? rev.error_ids.split(',') : [];
     const activityRev = statActivityRev(repo_root!, workingIds);
+    const errorRev = statLastRunRev(repo_root!, errorIds);
     const prefix = [id, rev.status, rev.event_id ?? 0, rev.verdict_id ?? 0, membersRev].join(':');
-    const version = `${prefix}:${activityRev}:${planRev}`;
+    const version = `${prefix}:${activityRev}:${errorRev}:${planRev}`;
     const base = { empty: false as const, reason: null, repo_root: repo_root!, version };
     const entry: CachedProbe = {
       dbFsSig, empty: false, reason: null, repo_root: repo_root!, id, isLatest,
-      prefix, workingIds, planFsSig, planRev, activityRev, version,
+      prefix, workingIds, errorIds, planFsSig, planRev, activityRev, errorRev, version,
       snapshot: cached && cached.version === version ? cached.snapshot : null,
     };
     if (probeCache.size > 32) probeCache.clear();
@@ -203,7 +250,8 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
     const members = rawMembers.map(m => ({
       ...m,
       activity: m.status === 'working' ? readMemberActivity(repo_root!, id, String(m.member_id)) : null,
-    })) as Array<Row & { activity: ReturnType<typeof readMemberActivity> }>;
+      last_error: m.status === 'error' ? readMemberLastError(repo_root!, id, String(m.member_id), String(m.driver)) : null,
+    })) as Array<Row & { activity: ReturnType<typeof readMemberActivity>; last_error: MemberLastError | null }>;
     const counts = db.prepare(`SELECT (SELECT count(*) FROM board_events WHERE swarm_id=?) events,
       (SELECT count(*) FROM audit_verdicts WHERE swarm_id=?) verdicts`).get(id, id);
     const snap: SnapshotView = { ...base, repo_root: repo_root!, swarm, members, plan: overview,
@@ -598,10 +646,11 @@ export function postBoardMessage(input: unknown, onWakeUpdate?: (root: string) =
       } catch (error) {
         if (db?.isOpen) {
           try {
+            const diag = diagnoseDriverError(error, { memberId: 'coordinator' });
             immediate(db, () => {
               appendEvent({ db: db!, swarmId: result.swarm_id, callerId: 'system' }, 'message', {
-                content: `@mention 自动唤醒失败：${error instanceof Error ? error.message : String(error)}`,
-                metadata: { action: 'mention_wake_error', event_id: result.event_id },
+                content: `@mention 自动唤醒失败：\n${formatFriendlyError(diag)}`,
+                metadata: { action: 'mention_wake_error', event_id: result.event_id, diagnosis: diag },
               }, { stage: parsed.stage, round: parsed.round });
             });
           } catch { /* ignore */ }
@@ -703,10 +752,11 @@ export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string)
     } catch (error) {
       if (db?.isOpen) {
         try {
+          const diag = diagnoseDriverError(error, { driver: result.driver, memberId: 'coordinator' });
           immediate(db, () => {
             appendEvent({ db: db!, swarmId: result.swarm_id, callerId: 'coordinator' }, 'message', {
-              content: `主控（${result.driver}）执行失败：${error instanceof Error ? error.message : String(error)}`,
-              metadata: { action: 'coordinator_run_error', driver: result.driver },
+              content: `主控（${result.driver}）执行失败：\n${formatFriendlyError(diag)}`,
+              metadata: { action: 'coordinator_run_error', driver: result.driver, diagnosis: diag },
             });
           });
         } catch { /* ignore */ }
