@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve, sep } from 'node:path';
 import {
   DriverError, mcpEnv, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS,
-  type AgentDriver, type AgentRunRequest,
+  type AgentDriver, type AgentRunRequest, type AgentRunResult, type NonFatalToolError,
 } from './types.ts';
 import { runAgent, sessionId as requireId } from './spawn.ts';
 import { resolveWorktreeGitWritablePaths } from './worktree-git.ts';
@@ -318,20 +318,43 @@ export async function detectCodexSandboxCapability(
 export function parseCodex(stdout: string) {
   let sessionId: unknown;
   let last = '', final: string | undefined;
+  const nonFatalToolErrors: NonFatalToolError[] = [];
+  let hasUnrecoveredToolError = false;
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue;
     const ev = JSON.parse(line);
-    if (ev.type === 'error' || ev.type === 'turn.failed' ||
-        (ev.item?.type === 'mcp_tool_call' && ev.item.status === 'failed')) {
+    if (ev.type === 'error' || ev.type === 'turn.failed') {
       throw new Error(`Codex ${ev.type}: ${JSON.stringify(ev.error ?? ev.item?.error ?? ev.message ?? ev)}`);
+    }
+    if ((ev.type === 'item.completed' || ev.type === undefined) &&
+        ev.item?.type === 'mcp_tool_call' && ev.item.status === 'failed') {
+      hasUnrecoveredToolError = true;
+      final = undefined;
+      if (nonFatalToolErrors.length >= 20) continue;
+      const raw = ev.item.error;
+      const error = typeof raw === 'string' ? raw
+        : typeof raw?.message === 'string' ? raw.message
+        : raw != null ? JSON.stringify(raw) : 'mcp_tool_call failed';
+      const failure: NonFatalToolError = { error: error.slice(0, 500) };
+      const tool = typeof ev.item.tool === 'string' ? ev.item.tool : ev.item.name;
+      if (typeof tool === 'string') failure.tool = tool;
+      if (typeof ev.item.server === 'string') failure.server = ev.item.server;
+      nonFatalToolErrors.push(failure);
+      continue;
     }
     if (ev.type === 'thread.started' && sessionId === undefined) sessionId = ev.thread_id ?? null;
     if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') {
       last = typeof ev.item.text === 'string' ? ev.item.text : '';
       if (ev.item.phase === 'final_answer') final = last;
+      if (last.trim()) hasUnrecoveredToolError = false;
     }
   }
-  return { sessionId: requireId(sessionId), text: final ?? last };
+  const resolvedSessionId = requireId(sessionId);
+  const text = final ?? last;
+  if (nonFatalToolErrors.length > 0 && (!text.trim() || hasUnrecoveredToolError)) {
+    throw new Error(`Codex mcp_tool_call failed without recovery: ${nonFatalToolErrors.at(-1)!.error}`);
+  }
+  return { sessionId: resolvedSessionId, text, ...(nonFatalToolErrors.length > 0 ? { nonFatalToolErrors } : {}) };
 }
 
 export function buildCodexArgs(
@@ -444,6 +467,7 @@ export const codexDriver: AgentDriver = {
   name: 'codex',
   buildArgs(req) { return buildCodexArgs(req); },
   async run(req) {
+    let finalResult: AgentRunResult | undefined;
     let verifyTmpDir: string | undefined;
     if (req.mode === 'verify') {
       verifyTmpDir = canonicalPath(mkdtempSync(join(tmpdir(), 'xswarm-verify-')));
@@ -486,30 +510,32 @@ export const codexDriver: AgentDriver = {
       };
 
       try {
-        const res = await runWithCap(cap);
-        return { ...res, timing: res.timing };
+        finalResult = await runWithCap(cap);
       } catch (err) {
         if (
-          allowFallback &&
-          err instanceof DriverError &&
-          !err.timedOut &&
-          (err.exitCode === 1 || err.exitCode === 2) &&
-          (err.timing?.stdout_bytes ?? 0) === 0 &&
-          !err.stdoutSnippet.trim() &&
-          isCodexV2RejectionError(err.stderr)
-        ) {
-          const cacheKey = resolveBinaryCacheKey('codex');
-          if (codexCapCache.size > 32) codexCapCache.clear();
-          codexCapCache.set(cacheKey, { ...LEGACY_CAPABILITY });
-          const retryRes = await runWithCap(LEGACY_CAPABILITY);
-          return { ...retryRes, timing: retryRes.timing };
-        }
-        throw err;
+          !allowFallback ||
+          !(err instanceof DriverError) ||
+          err.timedOut ||
+          (err.exitCode !== 1 && err.exitCode !== 2) ||
+          (err.timing?.stdout_bytes ?? 0) !== 0 ||
+          err.stdoutSnippet.trim() ||
+          !isCodexV2RejectionError(err.stderr)
+        ) throw err;
+        const cacheKey = resolveBinaryCacheKey('codex');
+        if (codexCapCache.size > 32) codexCapCache.clear();
+        codexCapCache.set(cacheKey, { ...LEGACY_CAPABILITY });
+        finalResult = await runWithCap(LEGACY_CAPABILITY);
       }
     } finally {
       if (verifyTmpDir) {
-        try { rmSync(verifyTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        try {
+          rmSync(verifyTmpDir, { recursive: true, force: true });
+          if (finalResult) finalResult.verifyTmpDirCleaned = !existsSync(verifyTmpDir);
+        } catch {
+          if (finalResult) finalResult.verifyTmpDirCleaned = false;
+        }
       }
     }
+    return finalResult!;
   },
 };

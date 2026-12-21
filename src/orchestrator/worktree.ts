@@ -92,10 +92,12 @@ export async function summarizeWorktreeDirtyState(
   worktreePath: string,
   branchName: string | null = null,
   baseCommit?: string,
+  opts?: { maxDirtyFiles?: number; timeoutMs?: number },
 ): Promise<WorktreeDirtySummary | null> {
   if (!existsSync(worktreePath)) return null;
+  const { maxDirtyFiles = 20, timeoutMs = 5000 } = opts ?? {};
   try {
-    const status = await git(worktreePath, ['status', '--porcelain', '--untracked-files=all', '-z'], { detached: false, timeoutMs: 5000 });
+    const status = await git(worktreePath, ['status', '--porcelain', '--untracked-files=all', '-z'], { detached: false, timeoutMs });
     const entries = status.split('\0');
     let staged = 0, modified = 0, untracked = 0;
     const dirtyFiles: string[] = [];
@@ -116,7 +118,7 @@ export async function summarizeWorktreeDirtyState(
     let commitsAhead: number | null = null;
     if (baseCommit) {
       try {
-        const countRaw = await git(worktreePath, ['rev-list', '--count', `${baseCommit}..HEAD`], { detached: false, timeoutMs: 5000 });
+        const countRaw = await git(worktreePath, ['rev-list', '--count', `${baseCommit}..HEAD`], { detached: false, timeoutMs });
         const parsed = Number.parseInt(countRaw.trim(), 10);
         if (Number.isInteger(parsed) && parsed >= 0) commitsAhead = parsed;
       } catch { /* ignore */ }
@@ -129,7 +131,7 @@ export async function summarizeWorktreeDirtyState(
       modified,
       untracked,
       total_dirty_files: dirtyFiles.length,
-      dirty_files: dirtyFiles.slice(0, 20),
+      dirty_files: dirtyFiles.slice(0, maxDirtyFiles),
       commits_ahead: commitsAhead,
     };
   } catch {

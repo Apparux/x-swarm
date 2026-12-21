@@ -9,7 +9,7 @@ import {
 } from '../src/db/board.ts';
 import { parseCodex } from '../src/drivers/codex.ts';
 import { getDriver } from '../src/drivers/index.ts';
-import { capRawOutput, MCP_DISPATCH_TIMEOUT_MS, RAW_STDOUT_LIMIT, spawnCli } from '../src/drivers/spawn.ts';
+import { capRawOutput, MCP_DISPATCH_TIMEOUT_MS, RAW_STDOUT_LIMIT, resolveDefaultTimeoutMs, spawnCli } from '../src/drivers/spawn.ts';
 import { DriverError } from '../src/drivers/types.ts';
 import { callTool } from '../src/mcp/tools.ts';
 import { runCoordinatorCli } from '../src/orchestrator/coordinator.ts';
@@ -426,6 +426,44 @@ await writeChunk(JSON.stringify({ type: 'result', subtype: 'success', is_error: 
     run.rawStdout.length <= RAW_STDOUT_LIMIT * 1.25 + 65536,
     `expected rawStdout <= ${RAW_STDOUT_LIMIT * 1.25 + 65536}, got ${run.rawStdout.length}`,
   );
+});
+
+test('dispatch timeout tiers use the effective mode and effort, including blind write workers', () => {
+  for (const mode of ['write', 'readonly', 'verify'] as const) {
+    for (const isBlind of [false, true]) {
+      const write = mode === 'write' && !isBlind;
+      for (const effectiveEffort of ['xhigh', 'max', 'ultra', 'persistent'] as const) {
+        assert.equal(resolveDefaultTimeoutMs({ mode, isBlind, effectiveEffort }), write ? 600_000 : 300_000);
+      }
+      for (const effectiveEffort of [null, 'none', 'minimal', 'low', 'medium', 'high'] as const) {
+        assert.equal(resolveDefaultTimeoutMs({ mode, isBlind, effectiveEffort }), write ? 300_000 : 150_000);
+      }
+    }
+  }
+});
+
+test('direct dispatch defaults and coordinator mention use the target effort and pass explicit timeouts through', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  t.after(() => db.close());
+  const swarmId = await initSwarm(db, root, 'mention timeout', {
+    members: [{ member_id: 'v1', role: 'verifier', mode: 'readonly', driver: 'claude', effort: 'high' }],
+  });
+  await callTool({ db, swarmId, callerId: 'coordinator' }, 'switch_member', {
+    member_id: 'coordinator', driver: 'claude', effort: 'max',
+  });
+  prependPath(t, makeFakeBin(t, 'claude', `#!${process.execPath}
+console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: 's1', result: 'ok' }));
+`));
+  const direct = await dispatchMember(db, swarmId, 'v1', 'review');
+  assert.equal(direct.timing?.timeout_ms, 150_000);
+  const post = appendEvent({ db, swarmId, callerId: 'v1' }, 'message', { content: '@coordinator ready' });
+  for (const timeoutMs of [undefined, 12_345]) {
+    const [woken] = await wakeMentionedMembers(db, swarmId, Number(post.event_id), { includeCoordinator: true, timeoutMs });
+    assert.equal(woken.member_id, 'coordinator');
+    assert.equal(woken.result.timing?.timeout_ms, timeoutMs ?? 300_000);
+  }
 });
 
 test('P1 #6: MCP dispatch tools expose bounded timeout_ms and return structured DRIVER_TIMEOUT', { timeout: 30000 }, async t => {

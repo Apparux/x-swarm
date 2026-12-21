@@ -8,7 +8,7 @@ import { getDriver } from '../src/drivers/index.ts';
 import { DriverError, type AgentRunRequest } from '../src/drivers/types.ts';
 import {
   BLIND_REVEAL_MD_THRESHOLD_BYTES, castVerdict, createSwarm, DEFAULT_BREAKER_LIMIT, getBreakerLimitForStage,
-  getMember, getSwarm, getSwarmBreakerLimits, MAX_BREAKER_LIMIT, openBoardDb, serializeSwarmConfig,
+  getMember, getSwarm, getSwarmBreakerLimits, MAX_BREAKER_LIMIT, openBoardDb, reveal, serializeSwarmConfig,
 } from '../src/db/board.ts';
 import { callTool } from '../src/mcp/tools.ts';
 import { loadPreset } from '../src/orchestrator/preset.ts';
@@ -421,17 +421,17 @@ test('blind_reveal unpacks content & metadata, omits .md below 4 KiB, exports >=
   await call(a, 'blind_submit', { blind_group: weirdGroup, stage: 'DESIGN_BLIND', round: 2, content: shortContent, metadata: shortMeta });
   await call(b, 'blind_submit', { blind_group: weirdGroup, stage: 'DESIGN_BLIND', round: 2, content: longContent });
 
-  const revealed = await call(leader, 'blind_reveal', { blind_group: weirdGroup, expected_members: [a, b] }) as {
-    revealed: boolean;
-    blind_group: string;
-    unlocked_count: number;
-    revealed_events: Array<Record<string, unknown>>;
-  };
+  const revealed = await call(leader, 'blind_reveal', {
+    blind_group: weirdGroup, expected_members: [b, a],
+  }) as ReturnType<typeof reveal>;
+  assert.equal(Object.keys(revealed)[0], 'files');
   assert.equal(revealed.revealed, true);
   assert.equal(revealed.unlocked_count, 2);
   assert.equal(revealed.revealed_events.length, 2);
 
   const [evA, evB] = revealed.revealed_events;
+  assert.deepEqual(Object.keys(evA).slice(0, 6), ['id', 'sender_id', 'stage', 'round', 'blind_group', 'content_bytes']);
+  assert.equal(evA.content_bytes, 4095);
   assert.equal(evA.sender_id, a);
   assert.equal(JSON.parse(String(evA.payload_json)).content, shortContent);
   assert.equal(evA.content, shortContent);
@@ -440,12 +440,21 @@ test('blind_reveal unpacks content & metadata, omits .md below 4 KiB, exports >=
   assert.equal('content_md_rel_path' in evA, false);
 
   assert.equal(evB.sender_id, b);
-  assert.equal(JSON.parse(String(evB.payload_json)).content, longContent);
+  assert.deepEqual(Object.keys(evB), [
+    'id', 'sender_id', 'stage', 'round', 'blind_group', 'content_bytes', 'content_md_path', 'content_md_rel_path',
+    'swarm_id', 'target_id', 'event_type', 'blind_locked', 'created_at', 'content',
+  ]);
+  assert.equal(evB.content_bytes, 4096);
+  assert.equal('payload_json' in evB, false);
   assert.equal(evB.content, longContent);
   assert.equal('metadata' in evB, false);
 
   const expectedRel = `.x-swarm/runtime/blind/___weird_group/${evB.id}-${b}.md`;
   const expectedFull = join(root, expectedRel);
+  assert.deepEqual(revealed.files, [
+    { event_id: evA.id, sender_id: a, content_bytes: 4095, content_md_path: null, content_md_rel_path: null },
+    { event_id: evB.id, sender_id: b, content_bytes: 4096, content_md_path: expectedFull, content_md_rel_path: expectedRel },
+  ]);
   assert.equal(evB.content_md_rel_path, expectedRel);
   assert.equal(evB.content_md_path, expectedFull);
   assert.ok(existsSync(expectedFull));
@@ -462,10 +471,40 @@ test('blind_reveal unpacks content & metadata, omits .md below 4 KiB, exports >=
 
   await call(a, 'blind_submit', { blind_group: 'sym-group', content: longContent });
   await call(b, 'blind_submit', { blind_group: 'sym-group', content: shortContent });
-  const symRevealed = await call(leader, 'blind_reveal', { blind_group: 'sym-group', expected_members: [a, b] }) as {
-    revealed_events: Array<Record<string, unknown>>;
-  };
+  const symRevealed = await call(leader, 'blind_reveal', {
+    blind_group: 'sym-group', expected_members: [a, b],
+  }) as ReturnType<typeof reveal>;
   assert.equal(symRevealed.revealed_events[0].content, longContent);
+  assert.equal(JSON.parse(String(symRevealed.revealed_events[0].payload_json)).content, longContent);
+  assert.equal(symRevealed.files[0].content_md_path, null);
+  assert.equal(symRevealed.files[0].content_md_rel_path, null);
   assert.equal('content_md_path' in symRevealed.revealed_events[0], false);
+  assert.equal('content_md_rel_path' in symRevealed.revealed_events[0], false);
   assert.equal(existsSync(join(outsideDir, `${symRevealed.revealed_events[0].id}-${a}.md`)), false);
+});
+
+test('blind_reveal halves the serialized size of a large code draft without changing board data', async t => {
+  const { db, swarmId, call, read } = await setup(t);
+  const blind_group = 'code';
+  const content = 'const config = { "mode": "verify", "member": "v2" };\n'.repeat(1000);
+  const metadata = { language: 'ts' };
+  await call(a, 'blind_submit', { blind_group, content, metadata });
+  const result = await call(leader, 'blind_reveal', { blind_group, expected_members: [a] }) as ReturnType<typeof reveal>;
+  const [draft] = result.revealed_events;
+  assert.equal(draft.content, content);
+  assert.deepEqual(draft.metadata, metadata);
+  assert.equal('payload_json' in draft, false);
+  const [row] = await read(leader, { event_type: 'blind_draft', max_bytes: 262144 });
+  assert.deepEqual(JSON.parse(String(row.payload_json)), { content, metadata });
+  const previous = {
+    revealed: true, blind_group, unlocked_count: 1,
+    revealed_events: [{ ...row, content, metadata, content_md_path: draft.content_md_path, content_md_rel_path: draft.content_md_rel_path }],
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) * 2 < Buffer.byteLength(JSON.stringify(previous)));
+
+  db.prepare("UPDATE board_events SET payload_json = '{}' WHERE swarm_id = ? AND id = ?").run(swarmId, draft.id);
+  const missing = reveal({ db, swarmId, callerId: leader }, blind_group, [a]);
+  assert.equal(missing.files[0].content_bytes, 0);
+  assert.equal(missing.revealed_events[0].content, null);
+  assert.equal(missing.revealed_events[0].payload_json, '{}');
 });

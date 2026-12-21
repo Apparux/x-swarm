@@ -20,7 +20,7 @@ const message = {
 export const schemas = {
   board_read: z.object({
     after_id: z.int().min(0).default(0), limit: z.int().min(1).max(200).default(20),
-    max_bytes: z.int().min(1024).max(262144).default(32768),
+    max_bytes: z.int().min(1).max(262144).default(32768).transform(v => Math.max(1024, v)),
     stage: z.string().optional(), event_type: z.string().optional(),
   }),
   board_post: z.object({ ...message, stage: z.string().default('default'), target_id: z.string().optional() }),

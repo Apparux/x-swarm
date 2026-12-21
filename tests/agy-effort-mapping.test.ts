@@ -373,6 +373,7 @@ test('Item #3 & policy anchor: gatekeeper.md and SKILL.md enforce V1 redline, R2
   assert.match(skill, /5000–900000 ms/);
   assert.match(skill, /`write` 模式默认 300000 ms/);
   assert.match(skill, /`readonly`\/`verify` 模式默认 150000 ms/);
+  assert.match(skill, /effective_effort.*xhigh.*600000 ms.*300000 ms/);
   assert.match(skill, /## 2 · PRE_AUDIT[\s\S]*?<textarea>[\s\S]*?R2\+ 范围收敛[\s\S]*?## 3 · EXECUTION/);
   assert.match(skill, /## 4 · FINAL_AUDIT[\s\S]*?<textarea>[\s\S]*?R2\+ 范围收敛[\s\S]*?## 合入与清理红线/);
 });

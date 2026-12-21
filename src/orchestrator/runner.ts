@@ -8,13 +8,13 @@ import {
   type Member, type SwarmConfig,
 } from '../db/board.ts';
 import {
-  DRIVER_CLI_EFFORTS, DriverError, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
+  BLIND_ACTIVITY_TEXT, DRIVER_CLI_EFFORTS, DriverError, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
   type AgentRunResult, type DriverMode, type DriverName, type DriverTiming, type EffortLevel, type LiveActivity,
 } from '../drivers/types.ts';
 import { clearMemberActivity, writeMemberActivity, type EffortSource } from '../drivers/activity.ts';
 import { discoverLocalCatalogSync, resolveEffectiveEffort } from '../drivers/catalog.ts';
 import { getDriver } from '../drivers/index.ts';
-import { spawnCli } from '../drivers/spawn.ts';
+import { resolveDefaultTimeoutMs, spawnCli } from '../drivers/spawn.ts';
 import { readRoleDefaults, recordRecentWorkspace, resolveCoordinatorAgent, resolveMemberAgent } from './defaults.ts';
 import { loadPreset, memberIdPattern } from './preset.ts';
 import { cleanupWorktree, createWorktree, resolveMemberTargetDir, snapshotWorktreeState } from './worktree.ts';
@@ -165,6 +165,7 @@ type Options = {
 export type MultiDispatchOptions = Options;
 
 export type DispatchOptions = Options & {
+  explicitTimeoutMs?: number;
   readonly?: boolean;
   blind?: boolean;
   resume?: boolean;
@@ -253,6 +254,8 @@ function recordDispatchReplyOnBoard(
     if (opts.model !== undefined) metadata.model = opts.model;
     if (opts.effectiveEffort !== undefined) metadata.effective_effort = opts.effectiveEffort;
     if (opts.effortSource !== undefined) metadata.effort_source = opts.effortSource;
+    if (typeof result.workspaceModified === 'boolean') metadata.workspace_modified = result.workspaceModified;
+    if (typeof result.verifyTmpDirCleaned === 'boolean') metadata.verify_tmpdir_cleaned = result.verifyTmpDirCleaned;
     if (opts.targetMemberId) metadata.target_member_id = opts.targetMemberId;
     if (truncated) {
       metadata.truncated = true;
@@ -296,7 +299,7 @@ function createActivityWriter(runtimeDir: string, swarmId: string, blind = false
   clearMemberActivity(runtimeDir);
   if (blind) {
     lastWrite = Date.now();
-    lastText = 'Working on blind draft…';
+    lastText = BLIND_ACTIVITY_TEXT;
     writeMemberActivity(runtimeDir, swarmId, {
       text: lastText,
       kind: 'thinking',
@@ -305,7 +308,7 @@ function createActivityWriter(runtimeDir: string, swarmId: string, blind = false
   }
   return (activity: LiveActivity) => {
     const safe: LiveActivity = blind
-      ? { text: 'Working on blind draft…', kind: 'thinking', updated_at: activity.updated_at }
+      ? { text: BLIND_ACTIVITY_TEXT, kind: 'thinking', updated_at: activity.updated_at }
       : activity;
     const t = Date.now();
     if (safe.text === lastText && t - lastWrite < 1500) return;
@@ -449,6 +452,9 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     { driver: member.driver, model: member.model, effort: member.effort },
     discoverLocalCatalogSync().drivers[member.driver],
   );
+  const effectiveTimeoutMs = opts.timeoutMs ?? resolveDefaultTimeoutMs({
+    mode, isBlind: Boolean(opts.blind), effectiveEffort: effortInfo.effective_effort,
+  });
   const telemetry: DispatchTelemetry = {
     driver: member.driver,
     model: member.model,
@@ -457,7 +463,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     effort_source: effortInfo.effort_source,
     setup_ms: null,
     last_activity: opts.blind
-      ? { text: 'Working on blind draft…', kind: 'thinking', updated_at: new Date().toISOString() }
+      ? { text: BLIND_ACTIVITY_TEXT, kind: 'thinking', updated_at: new Date().toISOString() }
       : null,
     driver_timing: null,
   };
@@ -476,7 +482,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     writeRunPid(repoRoot, swarmId, memberId, {
       runId,
       startedAt,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
       driver: member.driver,
       model: member.model,
       effort: member.effort,
@@ -505,7 +511,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     const writeActivity = createActivityWriter(runtimeDir, swarmId, Boolean(opts.blind));
     const onActivity = (activity: LiveActivity) => {
       telemetry.last_activity = opts.blind
-        ? { text: 'Working on blind draft…', kind: 'thinking', updated_at: activity.updated_at }
+        ? { text: BLIND_ACTIVITY_TEXT, kind: 'thinking', updated_at: activity.updated_at }
         : activity;
       emitTelemetry();
       writeActivity(activity);
@@ -526,7 +532,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
         model: member.model,
         effort: member.effort,
         resumeSessionId,
-        timeoutMs: opts.timeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         onActivity,
         onSessionId: sid => { observedSessionId ??= sid; },
         mcp: {
@@ -551,8 +557,9 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     let verifyError: unknown;
     if (verifyBefore !== null && verifyDir) {
       try {
-        if (await snapshotWorktreeState(verifyDir) !== verifyBefore) {
-          if (result) result.workspaceModified = true;
+        const modified = await snapshotWorktreeState(verifyDir) !== verifyBefore;
+        if (result) result.workspaceModified = modified;
+        if (modified) {
           try {
             immediate(db, () => {
               appendEvent({ db, swarmId, callerId: memberId }, 'message', {
@@ -603,7 +610,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     for (const row of posted) {
       if (getSwarm(db, swarmId).status !== 'ACTIVE') break;
       await wakeMentionedMembers(db, swarmId, Number(row.id), {
-        timeoutMs: opts.timeoutMs,
+        timeoutMs: opts.explicitTimeoutMs,
         keepWorktree: opts.keepWorktree ?? true,
         wakeMentions: true,
         maxMentionHops: maxHops,
@@ -670,16 +677,22 @@ export async function wakeMentionedMembers(
     try {
       const m = getMember(db, swarmId, id);
       const hasSession = Boolean(m.session_id?.trim());
+      const forceReadonly = m.mode === 'write' && !preApproved;
+      const timeoutMs = opts.timeoutMs ?? resolveDefaultTimeoutMs({
+        mode: m.role === 'coordinator' ? 'verify' : forceReadonly ? 'readonly' : m.mode,
+        isBlind: false,
+        effectiveEffort: resolveEffectiveEffort(m, discoverLocalCatalogSync().drivers[m.driver]).effective_effort,
+      });
       if (m.role === 'coordinator') {
         const result = await dispatchCoordinator(db, swarmId, prompt, {
           resume: hasSession,
-          timeoutMs: opts.timeoutMs,
+          timeoutMs,
         });
         return { member_id: id, resumed: hasSession, result };
       }
-      const forceReadonly = m.mode === 'write' && !preApproved;
       const result = await dispatchMember(db, swarmId, id, prompt, {
-        timeoutMs: opts.timeoutMs,
+        timeoutMs,
+        explicitTimeoutMs: opts.timeoutMs,
         keepWorktree: opts.keepWorktree ?? true,
         readonly: forceReadonly,
         resume: hasSession,

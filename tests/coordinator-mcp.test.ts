@@ -148,7 +148,15 @@ test('UTF-8 message caps, default page, event-boundary continuations and oversiz
     assert.equal(oversized, 2);
     assert.deepEqual(seen, ids);
     assert.equal((await call('board_read', { after_id: ids[20], max_bytes: 262144 })).truncated, false);
-    await call('board_read', { max_bytes: 1023 }, 'INVALID_ARGUMENT');
+    const preview = await call('board_read', { after_id: ids[21], max_bytes: 1024 });
+    assert.equal(preview.truncated, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(preview.events)) <= 1024);
+    for (const max_bytes of [1, 1000, 1023]) {
+      assert.deepEqual(await call('board_read', { after_id: ids[21], max_bytes }), preview);
+    }
+    for (const max_bytes of [-1, 0, 1.5, 1024.5, 262145]) {
+      await call('board_read', { max_bytes }, 'INVALID_ARGUMENT');
+    }
   }));
 
 for (const integrate of ['merge', 'cherry-pick']) {
@@ -598,6 +606,7 @@ test('Item #5 & #6: multi-worker FINAL_AUDIT gate, swarm_finish closing summary,
       assert.match(finishDesc, /FINAL_AUDIT APPROVE.*missing_members/i);
       assert.match(finishDesc, /summary/i);
       assert.match(revealDesc, /content.*content_md_path/i);
+      assert.match(revealDesc, /files.*payload_json/i);
     } finally {
       await descClient.client.close();
     }

@@ -17,9 +17,11 @@ import {
   type EffortSource, type MemberRunMeta,
 } from '../drivers/activity.ts';
 import { discoverLocalCatalogSync, resolveEffectiveEffort, type CatalogSnapshot } from '../drivers/catalog.ts';
-import { MCP_DISPATCH_TIMEOUT_MS, MCP_SAFE_WAIT_MS, terminateActiveChildren } from '../drivers/spawn.ts';
 import {
-  DRIVER_CLI_EFFORTS, DriverError, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver, X_SWARM_TOOLS,
+  HIGH_TIMEOUT_EFFORTS, MCP_MAX_DISPATCH_TIMEOUT_MS, MCP_SAFE_WAIT_MS, resolveDefaultTimeoutMs, terminateActiveChildren,
+} from '../drivers/spawn.ts';
+import {
+  BLIND_ACTIVITY_TEXT, DRIVER_CLI_EFFORTS, DriverError, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver, X_SWARM_TOOLS,
   type AgentRunResult, type DriverName, type DriverTiming, type EffortLevel, type LiveActivity,
 } from '../drivers/types.ts';
 import { getEnabledAgentPool, profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
@@ -43,8 +45,6 @@ const guard = '仅限用户显式触发 /xswarm（或 /x-swarm:xswarm）或 repo
 const XSWARM_UI_URL = 'sidecar://x-swarm/xswarm_panel/';
 const XSWARM_UI_LINK = `[Open the X-Swarm UI](${XSWARM_UI_URL})`;
 const XSWARM_UI_HINT = '在 Antigravity Desktop App / Mobile 中，请在启动后的首条进度消息中单独一行输出 ui_link（一次即可，不重复刷屏）；纯终端 CLI 勿输出。';
-const MCP_WRITE_DISPATCH_TIMEOUT_MS = 300_000;
-const MCP_MAX_DISPATCH_TIMEOUT_MS = 900_000;
 const text = z.string().trim().min(1);
 const timeoutMs = z.int().min(5_000).max(MCP_MAX_DISPATCH_TIMEOUT_MS).optional();
 const waitMsSchema = z.int().min(1_000).max(MCP_SAFE_WAIT_MS).optional();
@@ -148,11 +148,12 @@ const control = {
   }),
   swarm_finish: z.object({}),
 };
+const dispatchTimeoutDescription = 'timeout_ms 5000–900000; write default 300000, readonly/verify/blind default 150000. For effective_effort xhigh/max/ultra/persistent, defaults are 600000 and 300000 respectively.';
 const descriptions = {
-  board_read: 'Read visible events after a cursor; reread from zero after blind reveal.',
+  board_read: 'Read visible events after a cursor; reread from zero after blind reveal. max_bytes accepts 1–262144 (default 32768); values below 1024 round up to 1024.',
   board_post: 'Append a message to the shared board.',
   blind_submit: 'Submit one private draft per group, hidden from others until reveal.',
-  blind_reveal: 'Coordinator: reveal a group when all expected members have submitted. Unpacks top-level content and metadata alongside payload_json on each revealed event, and writes >= 4 KiB drafts to readable .md files returning content_md_path and content_md_rel_path.',
+  blind_reveal: 'Coordinator: reveal a group when all expected members have submitted. The files index lists event_id, sender_id, content_bytes, content_md_path and content_md_rel_path (null if not exported). Each revealed_events entry keeps content and metadata; drafts >= 4 KiB exported to .md omit duplicate payload_json. Other entries keep payload_json and omit paths.',
   cast_verdict: 'Verifier or coordinator: record a review verdict with a reason. In PRE_AUDIT, target_member_id may be "coordinator" or the design owner; in FINAL_AUDIT, the coordinator must cast APPROVE individually for each write worker with a bound worktree or branch (target_member_id=<worker_id>).',
   get_worktree_diff: 'Inspect one member’s diff and untracked paths relative to the swarm base.',
   switch_member: 'Coordinator: change an idle member’s agent profile (profile_id) or driver/model/effort settings. Prefer profile_id from agent_pool; never downgrade a member’s configured effort unless explicitly requested by the user.',
@@ -160,11 +161,11 @@ const descriptions = {
   swarm_status: 'Inspect swarm, active members (including live activity, elapsed_ms, effective_effort, and run_id while working), breaker_limits, and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
   add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode). Prefer profile_id from agent_pool so the user’s configured driver/model/effort stay strictly locked (profile_id cannot be combined with conflicting overrides), or specify driver/model/effort directly only when requested by the user.',
   remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
-  swarm_dispatch: 'Dispatch one member strictly using its locked configured effort (per-dispatch effort override is disabled). Supports target_member_id for verifiers, wake_mentions, async:true or bounded wait_ms (1000–120000, default 120000) so long runs (timeout_ms 5000–900000; write default 300000, readonly/verify default 150000) return status="working"+run_id before MCP 180s timeout (continue via swarm_wait). Defaults record_on_board=true (with optional stage/round) to auto-post the reply and return event_id for cast_verdict.finding_ref. Prefer resume=true only for same-stage, same-directory follow-ups; use a fresh session when switching stages (e.g. PRE_AUDIT -> FINAL_AUDIT) or changing target_member_id.',
-  swarm_wait: 'Coordinator: wait up to timeout_ms (1000–120000, default 120000) for one member (member_id, optional run_id) OR multiple members in a single call (member_ids with mode="any"|"all", default "any" to wake immediately on first settled member without serial blocking). Returns final result(s) + live snapshots of still-running members.',
-  swarm_blind_round: 'Dispatch readonly blind drafts keyed by member ID, strictly using each member’s configured effort (per-dispatch effort override is disabled). Reveal separately (timeout_ms 5000–900000; readonly/verify default 150000, swarm_dispatch write default 300000; single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working).',
-  swarm_resume_feedback: 'Resume members with a summary and verbatim user feedback, strictly using each member’s configured effort (per-dispatch effort override is disabled; timeout_ms 5000–900000, default 150000; swarm_dispatch write default 300000 / readonly/verify 150000; single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working).',
-  swarm_wake_mentions: 'Wake members @mentioned in a board message event, resuming their saved session_id automatically (timeout_ms 5000–900000, default 150000; swarm_dispatch write default 300000 / readonly/verify 150000; single-call wait_ms <= 120000; continue via swarm_wait(member_ids=[...]) if multiple members remain working).',
+  swarm_dispatch: `Dispatch one member strictly using its locked configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Supports target_member_id for verifiers, wake_mentions, async:true or bounded wait_ms (1000–120000, default 120000) so long runs return status="working"+run_id before MCP 180s timeout (continue via swarm_wait). Defaults record_on_board=true (with optional stage/round) to auto-post the reply and return event_id for cast_verdict.finding_ref. Prefer resume=true only for same-stage, same-directory follow-ups; use a fresh session when switching stages (e.g. PRE_AUDIT -> FINAL_AUDIT) or changing target_member_id. Verify reports workspace_modified and Codex verify_tmpdir_cleaned. Recovered Codex tool failures appear in non_fatal_tool_errors.`,
+  swarm_wait: 'Coordinator: wait up to timeout_ms (1000–120000, default 120000) for one member (member_id, optional run_id) OR multiple members in a single call (member_ids with mode="any"|"all", default "any" to wake immediately on first settled member without serial blocking). Returns final results and live snapshots, including worktree_summary for running non-blind write members when available.',
+  swarm_blind_round: `Dispatch readonly blind drafts keyed by member ID, strictly using each member’s configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Check submitted_members and missing_members even on errors. Reveal separately (single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working).`,
+  swarm_resume_feedback: `Resume members with a summary and verbatim user feedback, strictly using each member’s configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working.`,
+  swarm_wake_mentions: `Wake members @mentioned in a board message event, resuming their saved session_id automatically. ${dispatchTimeoutDescription} Single-call wait_ms <= 120000; continue via swarm_wait(member_ids=[...]) if multiple members remain working.`,
   swarm_finish: 'Verify PRE_AUDIT and per-write-worker FINAL_AUDIT APPROVE (rejects with AUDIT_REQUIRED and details.missing_members when any write worker with a worktree/branch lacks a post-PRE_AUDIT coordinator FINAL_AUDIT APPROVE), verify branch integration, remove clean worktrees, mark COMPLETED, and return closing summary.',
 };
 const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
@@ -493,8 +494,6 @@ function getAnnotatedAgentPool(catalog = discoverLocalCatalogSync()) {
   return getEnabledAgentPool(readRoleDefaults().defaults).map(p => enrichAgentEffort(p, catalog));
 }
 
-const HIGH_TIMEOUT_EFFORTS = new Set<EffortLevel>(['xhigh', 'max', 'ultra', 'persistent']);
-
 function validateEffortForMember(driver: DriverName, model: string | null, effort: EffortLevel | null) {
   if (!isEffortSupportedByDriver(driver, effort)) {
     throw new BoardError(
@@ -564,7 +563,9 @@ function formatDispatchResult(
   } else if (res.timing) {
     out.timing = res.timing;
   }
-  if (res.workspaceModified) out.workspace_modified = true;
+  if (res.nonFatalToolErrors?.length) out.non_fatal_tool_errors = res.nonFatalToolErrors;
+  if (typeof res.workspaceModified === 'boolean') out.workspace_modified = res.workspaceModified;
+  if (typeof res.verifyTmpDirCleaned === 'boolean') out.verify_tmpdir_cleaned = res.verifyTmpDirCleaned;
   if (res.boardEventId !== undefined) out.event_id = res.boardEventId;
   if (res.boardRecorded) out.board_recorded = res.boardRecorded;
   if (res.boardTruncated) out.board_truncated = true;
@@ -658,6 +659,35 @@ function buildWorkingResponse(
     ...snap,
     in_progress: true,
     hint: `Member ${memberId} is still running in the background. Call swarm_wait(${waitArgs}) to continue waiting (up to ${Math.round(MCP_SAFE_WAIT_MS / 1000)}s per call) without hitting MCP client timeout.`,
+  };
+}
+
+async function attachLiveWorktreeSummary(
+  snapshot: ReturnType<typeof buildWorkingSnapshot>,
+  memberRow: Member,
+  baseCommit: string,
+  active?: ManagedRun,
+) {
+  const blind = active?.blind ?? (snapshot.activity?.text === BLIND_ACTIVITY_TEXT);
+  if (blind || memberRow.mode !== 'write' || !memberRow.worktree_path) return snapshot;
+  const summary = await summarizeWorktreeDirtyState(memberRow.worktree_path, memberRow.branch_name, baseCommit, {
+    maxDirtyFiles: 10, timeoutMs: 2000,
+  });
+  return summary ? { ...snapshot, worktree_summary: summary } : snapshot;
+}
+
+function getBlindSubmissionStatus(db: DatabaseSync, swarmId: string, blindGroup: string, expectedIds: string[]) {
+  const rows = db.prepare(`SELECT sender_id FROM board_events
+    WHERE swarm_id = ? AND blind_group = ? AND event_type = 'blind_draft'
+    GROUP BY sender_id ORDER BY MIN(id) ASC`).all(swarmId, blindGroup);
+  const submitted = new Set(rows.map(row => String(row.sender_id)));
+  const expected = new Set(expectedIds);
+  return {
+    submitted_members: [
+      ...expectedIds.filter(id => submitted.has(id)),
+      ...[...submitted].filter(id => !expected.has(id)),
+    ],
+    missing_members: expectedIds.filter(id => !submitted.has(id)),
   };
 }
 
@@ -782,16 +812,21 @@ async function startManagedDispatch(params: {
   root: string;
   dbPath: string;
   swarmId: string;
-  memberId: string;
+  targetMember: Member;
   prompt: string;
-  dispatchOpts: DispatchOptions;
+  dispatchOpts: Omit<DispatchOptions, 'timeoutMs'>;
 }): Promise<ManagedRun> {
-  const { root, dbPath, swarmId, memberId, prompt, dispatchOpts } = params;
+  const { root, dbPath, swarmId, targetMember, prompt, dispatchOpts } = params;
+  const memberId = targetMember.member_id;
   const runner = await import('../orchestrator/runner.ts');
   const runId = dispatchOpts.runId ?? randomUUID();
   const startedAt = Date.now();
-  const timeoutMs = dispatchOpts.timeoutMs ?? MCP_DISPATCH_TIMEOUT_MS;
   const blind = Boolean(dispatchOpts.blind);
+  const timeoutMs = dispatchOpts.explicitTimeoutMs ?? resolveDefaultTimeoutMs({
+    mode: dispatchOpts.readonly ? 'readonly' : targetMember.mode,
+    isBlind: blind,
+    effectiveEffort: resolveEffectiveEffort(targetMember, discoverLocalCatalogSync().drivers[targetMember.driver]).effective_effort,
+  });
   const key = runKey(root, swarmId, memberId);
   const runtimeDir = join(root, '.x-swarm', 'runtime', memberId);
 
@@ -831,7 +866,6 @@ async function startManagedDispatch(params: {
   }
 
   const snap = latestTelemetry as DispatchTelemetry | null;
-  const fallbackMember = snap ? null : getMember(jobDb, swarmId, memberId);
   const run: ManagedRun = {
     key,
     root,
@@ -841,9 +875,9 @@ async function startManagedDispatch(params: {
     startedAt,
     timeoutMs,
     blind,
-    driver: snap?.driver ?? fallbackMember!.driver,
-    model: snap ? snap.model : fallbackMember!.model,
-    effort: snap ? snap.effort : fallbackMember!.effort,
+    driver: snap?.driver ?? targetMember.driver,
+    model: snap ? snap.model : targetMember.model,
+    effort: snap ? snap.effort : targetMember.effort,
     effectiveEffort: snap ? snap.effective_effort : null,
     effortSource: snap?.effort_source ?? 'unknown',
     setupMs: snap?.setup_ms ?? null,
@@ -1192,6 +1226,10 @@ async function coordinate(name: string, args: unknown) {
           const timedOut = !allSettled && !anySatisfied && remaining <= 0;
 
           if (allSettled || anySatisfied || timedOut) {
+            const liveSnapshots = await Promise.all(stillWorking.map(snapshot => attachLiveWorktreeSummary(
+              snapshot, getMember(db, swarmId, snapshot.member_id), swarm.base_commit,
+              activeRuns.get(runKey(root, swarmId, snapshot.member_id)),
+            )));
             const status = allSettled ? 'completed' : settled.length > 0 ? 'partial' : 'working';
             let hint: string;
             if (allSettled) {
@@ -1217,7 +1255,7 @@ async function coordinate(name: string, args: unknown) {
               waited_ms: Math.max(0, Date.now() - waitStartedAt),
               timeout_ms: waitMs,
               settled,
-              still_working: stillWorking,
+              still_working: liveSnapshots,
               hint,
             };
           }
@@ -1256,7 +1294,9 @@ async function coordinate(name: string, args: unknown) {
         }
         const raced = await raceWithTimeout(active.done, waitMs);
         if (raced === TIMED_OUT_WAIT) {
-          return buildWorkingResponse(root, swarmId, targetMemberId, resolveWorkingMeta(memberRow, active, null, catalog));
+          const latest = getMember(db, swarmId, targetMemberId);
+          const response = buildWorkingResponse(root, swarmId, targetMemberId, resolveWorkingMeta(latest, active, null, catalog));
+          return attachLiveWorktreeSummary(response, latest, swarm.base_commit, active);
         }
         return unwrapOutcome(raced);
       }
@@ -1341,11 +1381,13 @@ async function coordinate(name: string, args: unknown) {
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
+          const latest = getMember(db, swarmId, targetMemberId);
           const rawUpdated = db.prepare('SELECT updated_at FROM members WHERE swarm_id = ? AND member_id = ?').get(swarmId, targetMemberId)?.updated_at;
-          return buildWorkingResponse(
+          const response = buildWorkingResponse(
             root, swarmId, targetMemberId,
-            resolveWorkingMeta(current, undefined, runMeta, catalog, rawUpdated),
+            resolveWorkingMeta(latest, undefined, runMeta, catalog, rawUpdated),
           );
+          return attachLiveWorktreeSummary(response, latest, swarm.base_commit);
         }
         await delay(Math.min(300, remaining));
       }
@@ -1428,17 +1470,15 @@ async function coordinate(name: string, args: unknown) {
       } = control.swarm_dispatch.parse(args);
       const targetMember = check(member_id, options.readonly);
       validateEffortForMember(targetMember.driver, targetMember.model, targetMember.effort);
-      const isWriteDispatch = !options.readonly && targetMember.mode === 'write';
-      const effectiveTimeoutMs = timeout_ms ?? (isWriteDispatch ? MCP_WRITE_DISPATCH_TIMEOUT_MS : MCP_DISPATCH_TIMEOUT_MS);
       const run = await startManagedDispatch({
         root,
         dbPath: path,
         swarmId,
-        memberId: member_id,
+        targetMember,
         prompt,
         dispatchOpts: {
           ...options,
-          timeoutMs: effectiveTimeoutMs,
+          explicitTimeoutMs: timeout_ms,
           targetMemberId: target_member_id,
           wakeMentions: wake_mentions,
           recordOnBoard: record_on_board,
@@ -1464,7 +1504,7 @@ async function coordinate(name: string, args: unknown) {
         try {
           const woken = await runner.wakeMentionedMembers(jobDb, swarmId, event_id, {
             keepWorktree: true,
-            timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+            timeoutMs: timeout_ms,
             wakeMentions: wake_mentions,
           });
           return {
@@ -1511,27 +1551,29 @@ async function coordinate(name: string, args: unknown) {
       const { blind_group, prompts, timeout_ms, wait_ms } = control.swarm_blind_round.parse(args);
       const ids = Object.keys(prompts);
       if (ids.length < 2) throw new BoardError('INVALID_ARGUMENT', 'Blind round requires at least two members');
-      for (const id of ids) {
+      const targets = ids.map(id => {
         const m = check(id, true);
         precheckMemberIdle(db, root, id);
         validateEffortForMember(m.driver, m.model, m.effort);
-      }
-      const runs = await Promise.all(ids.map(id => startManagedDispatch({
+        return m;
+      });
+      const runs = await Promise.all(targets.map(targetMember => startManagedDispatch({
         root,
         dbPath: path,
         swarmId,
-        memberId: id,
-        prompt: `${prompts[id]}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(blind_group)}, then call board_read.`,
+        targetMember,
+        prompt: `${prompts[targetMember.member_id]}\nUse x_swarm blind_submit with blind_group=${JSON.stringify(blind_group)}, then call board_read.`,
         dispatchOpts: {
           readonly: true,
           blind: true,
           keepWorktree: true,
           recordOnBoard: false,
-          timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+          explicitTimeoutMs: timeout_ms,
         },
       })));
       const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);
       const raced = await raceWithTimeout(Promise.all(runs.map(r => r.done)), waitBudget);
+      const submissions = getBlindSubmissionStatus(db, swarmId, blind_group, ids);
       if (raced === TIMED_OUT_WAIT) {
         const workingIds = runs.filter(r => !r.settled).map(r => r.memberId);
         const hint = workingIds.length > 1
@@ -1541,6 +1583,7 @@ async function coordinate(name: string, args: unknown) {
           status: 'working',
           in_progress: true,
           blind_group,
+          ...submissions,
           members: runs.map(r => r.settled
             ? { member_id: r.memberId, run_id: r.runId, status: r.outcome?.ok ? 'completed' : 'error' }
             : buildWorkingResponse(root, swarmId, r.memberId, runWorkingMeta(r))),
@@ -1548,26 +1591,30 @@ async function coordinate(name: string, args: unknown) {
         };
       }
       const failures = raced.filter((o): o is Extract<ManagedOutcome, { ok: false }> => !o.ok);
-      if (failures.length === 1) throw new StructuredMcpError(failures[0].error.code, failures[0].error.message, failures[0].error.details);
+      if (failures.length === 1) {
+        const { error } = failures[0];
+        throw new StructuredMcpError(error.code, error.message, { ...error.details, blind_group, ...submissions });
+      }
       if (failures.length > 1) {
         throw new StructuredMcpError(failures[0].error.code, failures.map(f => f.error.message).join('; '), {
+          blind_group,
+          ...submissions,
           failures: failures.map(f => f.error),
         });
       }
-      return raced.map(o => (o as Extract<ManagedOutcome, { ok: true }>).payload);
+      return { blind_group, status: 'completed', ...submissions, results: raced.map(unwrapOutcome) };
     }
     assertNoDispatchEffortOverride(args, name);
     const { member_ids, summary, user_verbatim, timeout_ms, wait_ms } = control.swarm_resume_feedback.parse(args);
     if (new Set(member_ids).size !== member_ids.length) {
       throw new BoardError('INVALID_ARGUMENT', 'Duplicate member_ids');
     }
-    for (const id of member_ids) check(id);
-    immediate(db, () => {
+    const targets = immediate(db, () => {
       requireActive(db, swarmId);
-      for (const id of member_ids) {
-        precheckMemberIdle(db, root, id);
-        const m = getMember(db, swarmId, id);
-        if (!m.session_id?.trim()) throw new BoardError('NO_SESSION', `No session to resume for ${id}`);
+      const members = member_ids.map(id => check(id));
+      for (const m of members) {
+        precheckMemberIdle(db, root, m.member_id);
+        if (!m.session_id?.trim()) throw new BoardError('NO_SESSION', `No session to resume for ${m.member_id}`);
         validateEffortForMember(m.driver, m.model, m.effort);
       }
       appendEvent({ db, swarmId, callerId: 'user' }, 'user_feedback', {
@@ -1575,19 +1622,20 @@ async function coordinate(name: string, args: unknown) {
         user_verbatim,
         target_members: member_ids,
       });
+      return members;
     });
     const feedbackPrompt = `【上轮汇总结论】\n${summary}\n\n【用户原话（请逐字核对响应）】\n${user_verbatim}`;
-    const runs = await Promise.all(member_ids.map(id => startManagedDispatch({
+    const runs = await Promise.all(targets.map(targetMember => startManagedDispatch({
       root,
       dbPath: path,
       swarmId,
-      memberId: id,
+      targetMember,
       prompt: feedbackPrompt,
       dispatchOpts: {
         resume: true,
         keepWorktree: true,
         recordOnBoard: false,
-        timeoutMs: timeout_ms ?? MCP_DISPATCH_TIMEOUT_MS,
+        explicitTimeoutMs: timeout_ms,
       },
     })));
     const waitBudget = Math.min(wait_ms ?? MCP_SAFE_WAIT_MS, MCP_SAFE_WAIT_MS);

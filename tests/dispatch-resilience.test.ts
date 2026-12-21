@@ -8,6 +8,7 @@ import { assertClean, createMcpClient, git, initRepo, trackChildren } from './he
 import { getMember, openBoardDb } from '../src/db/board.ts';
 import { writeLastRunRecord } from '../src/drivers/activity.ts';
 import { MCP_SAFE_WAIT_MS } from '../src/drivers/spawn.ts';
+import { callTool } from '../src/mcp/tools.ts';
 import { cleanupSwarmWorktrees } from '../src/orchestrator/runner.ts';
 import { createWorktree } from '../src/orchestrator/worktree.ts';
 
@@ -370,6 +371,9 @@ setTimeout(() => {
     assert.equal(partial.body.status, 'working');
     assert.equal(partial.body.in_progress, true);
     assert.equal(partial.body.blind_group, 'design-r1');
+    assert.deepEqual(partial.body.submitted_members, []);
+    assert.deepEqual(partial.body.missing_members, ['w1', 'w2']);
+    assert.equal(partial.body.members[0].timeout_ms, 20_000);
 
     for (const id of ['w1', 'w2']) {
       const done = await call('swarm_wait', { swarm_id: swarmId, member_id: id, timeout_ms: 10_000 });
@@ -381,6 +385,102 @@ setTimeout(() => {
 
     const board = await call('board_read', { swarm_id: swarmId });
     assert.equal(board.body.events.length, 0, 'blind round must never auto-post replies to public board');
+  });
+});
+
+test('blind rounds distinguish actual submissions from driver outcomes and keep cached failures member-specific', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const binDir = makeFakeBin(t, 'codex', `#!${process.execPath}
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'draft' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', status: 'failed', tool: 'board_read', error: 'invalid size' } }));
+if (!process.argv.at(-1).startsWith('FAIL')) {
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } }));
+}
+`);
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH}`, XSWARM_CODEX_SANDBOX_COMPAT: 'v2' }, async call => {
+    const init = await call('swarm_init', {
+      goal: 'blind submissions', dynamic: true,
+      members: ['w1', 'w2', 'extra1', 'extra2'].map(member_id => ({ member_id, role: 'worker', driver: 'codex' })),
+    });
+    const swarmId = init.body.swarm_id;
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    t.after(() => db.close());
+    const submit = (callerId: string, blind_group: string) => callTool({ db, swarmId, callerId }, 'blind_submit', {
+      blind_group, content: 'private draft',
+    });
+    for (const id of ['extra2', 'w2', 'extra1', 'w1']) await submit(id, 'done');
+    const success = await call('swarm_blind_round', { blind_group: 'done', prompts: { w1: 'a', w2: 'b' } });
+    assert.equal(success.isError, false, JSON.stringify(success.body));
+    assert.equal(success.body.status, 'completed');
+    assert.equal(success.body.blind_group, 'done');
+    assert.deepEqual(success.body.submitted_members, ['w1', 'w2', 'extra2', 'extra1']);
+    assert.deepEqual(success.body.missing_members, []);
+    assert.equal(success.body.results.length, 2);
+    assert.deepEqual(success.body.results[0].non_fatal_tool_errors, [{ tool: 'board_read', error: 'invalid size' }]);
+    assert.equal((await call('board_read')).body.events.length, 0);
+
+    await submit('w2', 'partial');
+    const partial = await call('swarm_blind_round', { blind_group: 'partial', prompts: { w1: 'ok', w2: 'FAIL' } });
+    assert.equal(partial.body.code, 'DRIVER_ERROR');
+    assert.equal(partial.body.details.member_id, 'w2');
+    assert.equal(partial.body.details.blind_group, 'partial');
+    assert.deepEqual(partial.body.details.submitted_members, ['w2']);
+    assert.deepEqual(partial.body.details.missing_members, ['w1']);
+    const cached = await call('swarm_wait', { member_id: 'w2', run_id: partial.body.details.run_id });
+    assert.equal(cached.body.code, 'DRIVER_ERROR');
+    for (const key of ['blind_group', 'submitted_members', 'missing_members']) assert.ok(!(key in cached.body.details));
+
+    const failed = await call('swarm_blind_round', { blind_group: 'none', prompts: { w2: 'FAIL', w1: 'FAIL' } });
+    assert.equal(failed.body.details.failures.length, 2);
+    assert.equal(failed.body.details.blind_group, 'none');
+    assert.deepEqual(failed.body.details.submitted_members, []);
+    assert.deepEqual(failed.body.details.missing_members, ['w2', 'w1']);
+  });
+});
+
+test('Codex verify flags survive dispatch, wait, last-run and auto-recording only for verify runs', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const binDir = makeFakeBin(t, 'codex', `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+if (process.argv.at(-1).endsWith('DIRTY')) writeFileSync('leak.txt', 'leak');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'verify' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'report' } }));
+`);
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH}`, XSWARM_CODEX_SANDBOX_COMPAT: 'v2' }, async call => {
+    await call('swarm_init', {
+      goal: 'verify flags', dynamic: true,
+      members: [
+        { member_id: 'writer', role: 'worker', driver: 'codex', mode: 'write' },
+        { member_id: 'tester', role: 'verifier', driver: 'codex', mode: 'verify', effort: 'xhigh' },
+      ],
+    });
+    await call('cast_verdict', {
+      stage: 'PRE_AUDIT', round: 1, target_member_id: 'writer', verdict: 'APPROVE', reason: 'ready', finding_ref: 'pre',
+    });
+    for (const [member_id, prompt, modified] of [
+      ['writer', 'WRITE', undefined], ['tester', 'READ', undefined], ['tester', 'CLEAN', false], ['tester', 'DIRTY', true],
+    ] as const) {
+      const dispatched = await call('swarm_dispatch', {
+        member_id, prompt, readonly: prompt === 'READ', target_member_id: member_id === 'tester' ? 'writer' : undefined,
+      });
+      assert.equal(dispatched.isError, false, JSON.stringify(dispatched.body));
+      assert.equal(dispatched.body.board_recorded, 'auto');
+      assert.equal('non_fatal_tool_errors' in dispatched.body, false);
+      const waited = await call('swarm_wait', { member_id, run_id: dispatched.body.run_id });
+      const persisted = JSON.parse(readFileSync(join(root, '.x-swarm/runtime', member_id, 'last-run.json'), 'utf8'));
+      const board = await call('board_read', { after_id: dispatched.body.event_id - 1 });
+      const { metadata } = JSON.parse(board.body.events[0].payload_json);
+      assert.equal(metadata.run_id, dispatched.body.run_id);
+      for (const result of [dispatched.body, waited.body, persisted.result, metadata]) {
+        assert.equal(result.workspace_modified, modified);
+        assert.equal(result.verify_tmpdir_cleaned, modified === undefined ? undefined : true);
+      }
+      if (modified !== undefined) assert.equal(dispatched.body.timing.timeout_ms, 300_000);
+    }
+    const events = (await call('board_read', { event_type: 'message' })).body.events;
+    assert.equal(events.filter((e: { payload_json: string }) => e.payload_json.includes('[verify-guard]')).length, 1);
   });
 });
 
@@ -720,6 +820,78 @@ if (prompt.includes('SLOW')) {
   });
 });
 
+test('swarm_wait attaches bounded live worktree summaries on single and multi-member returns only', { timeout: 20000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const release = join(root, '.x-swarm/release');
+  const binDir = makeFakeBin(t, 'claude', `#!${process.execPath}
+import { existsSync, writeFileSync } from 'node:fs';
+for (let i = 0; i < 12; i++) writeFileSync('file-' + i, 'work');
+const timer = setInterval(() => {
+  if (!existsSync(${JSON.stringify(release)})) return;
+  clearInterval(timer);
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'live', result: 'done' }));
+}, 50);
+`);
+  const gitLog = join(root, '.x-swarm/status.log');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  writeFileSync(join(binDir, 'git'), `#!/bin/sh
+if [ "$3" = status ]; then echo "$2" >> ${JSON.stringify(gitLog)}; fi
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH}` }, async call => {
+    const init = await call('swarm_init', {
+      goal: 'live worktrees', dynamic: true,
+      members: [
+        ...['writer', 'clean', 'broken', 'blind'].map(member_id => ({ member_id, role: 'worker', driver: 'claude', mode: 'write' })),
+        { member_id: 'reader', role: 'verifier', driver: 'claude', mode: 'readonly' },
+      ],
+    });
+    const swarmId = init.body.swarm_id;
+    await call('cast_verdict', {
+      stage: 'PRE_AUDIT', round: 1, target_member_id: 'writer', verdict: 'APPROVE', reason: 'ready', finding_ref: 'pre',
+    });
+    const run = await call('swarm_dispatch', { member_id: 'writer', prompt: 'work', async: true, timeout_ms: 15_000 });
+    const single = await call('swarm_wait', { member_id: 'writer', run_id: run.body.run_id, timeout_ms: 1000 });
+    assert.equal(single.body.status, 'working');
+    assert.equal(single.body.worktree_summary.total_dirty_files, 12);
+    assert.equal(single.body.worktree_summary.dirty_files.length, 10);
+    assert.equal(single.body.worktree_summary.commits_ahead, 0);
+
+    const db = openBoardDb(join(root, '.x-swarm/board.db'));
+    t.after(() => db.close());
+    const clean = await createWorktree(root, swarmId, 'clean', 'HEAD');
+    const broken = tmpRepo(t);
+    for (const id of ['clean', 'reader', 'broken', 'blind']) {
+      const runtime = join(root, '.x-swarm/runtime', id);
+      mkdirSync(runtime, { recursive: true });
+      writeFileSync(join(runtime, 'run.pid'), JSON.stringify({ pid: process.pid, swarm_id: swarmId, run_id: id }));
+      db.prepare("UPDATE members SET status = 'working', worktree_path = ? WHERE swarm_id = ? AND member_id = ?")
+        .run(id === 'broken' ? broken : clean.worktreePath, swarmId, id);
+    }
+    writeFileSync(join(root, '.x-swarm/runtime/blind/activity.json'), JSON.stringify({
+      swarm_id: swarmId, text: 'Working on blind draft…', kind: 'thinking',
+    }));
+    writeFileSync(gitLog, '');
+    const multi = await call('swarm_wait', {
+      member_ids: ['writer', 'clean', 'reader', 'broken', 'blind'], mode: 'all', timeout_ms: 1000,
+    });
+    assert.equal(multi.body.timed_out, true);
+    const [writer, external, reader, failedGit, blind] = multi.body.still_working;
+    assert.deepEqual(writer.worktree_summary, single.body.worktree_summary);
+    assert.equal(external.worktree_summary.clean, true);
+    assert.deepEqual(external.worktree_summary.dirty_files, []);
+    for (const entry of [reader, failedGit, blind]) assert.ok(!('worktree_summary' in entry));
+    assert.deepEqual(readFileSync(gitLog, 'utf8').trim().split('\n').sort(),
+      [writer.worktree_summary.worktree_path, clean.worktreePath, broken].sort());
+
+    const crossProcess = await call('swarm_wait', { member_id: 'clean', timeout_ms: 1000 });
+    assert.deepEqual(crossProcess.body.worktree_summary, external.worktree_summary);
+    writeFileSync(release, 'done');
+    assert.equal((await call('swarm_wait', { member_id: 'writer' })).body.status, 'completed');
+  });
+});
+
 test('Verifier Minor #3: swarm_wait mode=all caches settled entries across 300ms external polls without redundant git spawns', { timeout: 20000 }, async t => {
   const root = tmpRepo(t);
   await initRepo(root);
@@ -1008,6 +1180,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1',
     assert.equal(dAgy.isError, false, JSON.stringify(dAgy.body));
     assert.equal(dAgy.body.effective_effort, 'xhigh');
     assert.equal(dAgy.body.effort_source, 'embedded');
+    assert.equal(dAgy.body.timing.timeout_ms, 300_000);
     assert.equal(dAgy.body.effort_override, undefined);
     const agyArgv = readLogs().at(-1)!.argv;
     assert.equal(agyArgv[agyArgv.indexOf('--model') + 1], 'gemini-4-neon-xhigh');
@@ -1073,6 +1246,8 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1',
       prompts: { codex_w: 'a', claude_w: 'b', agy_w: 'c' },
     });
     assert.equal(okBlind.isError, false, JSON.stringify(okBlind.body));
+    assert.deepEqual(okBlind.body.results.map((r: { timing: { timeout_ms: number } }) => r.timing.timeout_ms), [300_000, 150_000, 300_000]);
+    assert.deepEqual(okBlind.body.missing_members, ['codex_w', 'claude_w', 'agy_w']);
     const blindLogs = readLogs().slice(logsBeforeBlind);
     const blindCodex = blindLogs.find(e => e.bin === 'codex')!;
     const blindClaude = blindLogs.find(e => e.bin === 'claude')!;
@@ -1090,6 +1265,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'ag-1',
       user_verbatim: 'verbatim',
     });
     assert.equal(okFb.isError, false, JSON.stringify(okFb.body));
+    assert.deepEqual(okFb.body.map((r: { timing: { timeout_ms: number } }) => r.timing.timeout_ms), [300_000, 150_000, 300_000]);
     const fbLogs = readLogs().slice(logsBeforeFb);
     const fbCodex = fbLogs.find(e => e.bin === 'codex')!;
     const fbClaude = fbLogs.find(e => e.bin === 'claude')!;
@@ -1192,7 +1368,58 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
   });
 });
 
-test('Item #4b: timeout_ms supports 5000-900000, write defaults to 300000 vs readonly 150000, and DRIVER_TIMEOUT returns recommended_resume', { timeout: 30000 }, async t => {
+test('swarm_wake_mentions uses the approved mode; recursive dispatch propagates only explicit timeout_ms', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const budgetLog = join(root, '.x-swarm/writer-budget');
+  const binDir = makeFakeBin(t, 'claude', `#!${process.execPath}
+import { readFileSync, writeFileSync } from 'node:fs';
+import { openBoardDb } from '${new URL('../src/db/board.ts', import.meta.url).href}';
+import { callTool } from '${new URL('../src/mcp/tools.ts', import.meta.url).href}';
+const config = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1], 'utf8'));
+const env = config.mcpServers.x_swarm.env;
+const callerId = env.X_SWARM_MEMBER_ID;
+if (callerId === 'sender') {
+  const db = openBoardDb(env.X_SWARM_DB_PATH);
+  await callTool({ db, swarmId: env.X_SWARM_SWARM_ID, callerId }, 'board_post', { content: '@writer review' });
+  db.close();
+}
+if (callerId === 'writer') {
+  const meta = JSON.parse(readFileSync(env.X_SWARM_REPO_ROOT + '/.x-swarm/runtime/writer/run.pid', 'utf8'));
+  writeFileSync(${JSON.stringify(budgetLog)}, JSON.stringify(meta));
+}
+console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: callerId, result: 'ok' }));
+`);
+  await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH}` }, async call => {
+    await call('swarm_init', {
+      goal: 'mention budgets', dynamic: true,
+      members: [
+        { member_id: 'sender', role: 'verifier', driver: 'claude', mode: 'readonly', effort: 'high' },
+        { member_id: 'writer', role: 'worker', driver: 'claude', mode: 'write', effort: 'xhigh' },
+      ],
+    });
+    const post = await call('board_post', { content: '@writer review' });
+    const event_id = post.body.event_id;
+    const pre = await call('swarm_wake_mentions', { event_id });
+    assert.equal(pre.isError, false, JSON.stringify(pre.body));
+    assert.equal(pre.body.woken[0].timing.timeout_ms, 300_000);
+    await call('cast_verdict', {
+      stage: 'PRE_AUDIT', round: 1, target_member_id: 'writer', verdict: 'APPROVE', reason: 'ready', finding_ref: 'pre',
+    });
+    for (const timeout_ms of [undefined, 23_456]) {
+      const woken = await call('swarm_wake_mentions', { event_id, timeout_ms });
+      assert.equal(woken.body.woken[0].timing.timeout_ms, timeout_ms ?? 600_000);
+      rmSync(budgetLog);
+      const sent = await call('swarm_dispatch', { member_id: 'sender', prompt: 'post', wake_mentions: true, timeout_ms });
+      assert.equal(sent.body.timing.timeout_ms, timeout_ms ?? 150_000);
+      const writer = JSON.parse(readFileSync(budgetLog, 'utf8'));
+      assert.equal(writer.timeout_ms, timeout_ms ?? 600_000);
+      assert.equal(writer.effective_effort, 'xhigh');
+    }
+  });
+});
+
+test('Item #4b: timeout_ms supports 5000-900000, defaults by effort and mode, and DRIVER_TIMEOUT returns recommended_resume', { timeout: 30000 }, async t => {
   const root = tmpRepo(t);
   await initRepo(root);
 
@@ -1218,7 +1445,7 @@ if (prompt.includes('HANG_WRITE')) {
   const binDir = makeFakeBin(t, 'codex', fakeCodex);
 
   await withControlMcp(t, root, { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }, async (call, listTools) => {
-    // 1. Schemas & descriptions expose 5000–900000 and defaults (write 300000, readonly/verify 150000), with no effort/efforts.
+    // 1. Schemas & descriptions expose 5000–900000 and both timeout tiers.
     const tools = await listTools();
     for (const toolName of ['swarm_dispatch', 'swarm_blind_round', 'swarm_resume_feedback', 'swarm_wake_mentions']) {
       const tool = tools.find(item => item.name === toolName);
@@ -1228,6 +1455,7 @@ if (prompt.includes('HANG_WRITE')) {
       assert.match(tool.description, /5000.*900000/);
       assert.match(tool.description, /300000/);
       assert.match(tool.description, /150000/);
+      assert.match(tool.description, /xhigh.*600000.*300000/);
     }
 
     const init = await call('swarm_init', {
@@ -1235,6 +1463,7 @@ if (prompt.includes('HANG_WRITE')) {
       dynamic: true,
       members: [
         { member_id: 'w_write', role: 'worker', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh', mode: 'write' },
+        { member_id: 'w_high', role: 'worker', driver: 'codex', effort: 'high', mode: 'write' },
         { member_id: 'v_ro', role: 'verifier', driver: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh', mode: 'readonly' },
       ],
     });
@@ -1259,24 +1488,35 @@ if (prompt.includes('HANG_WRITE')) {
     assert.equal(atMax.isError, false, JSON.stringify(atMax.body));
     assert.equal(atMax.body.timing.timeout_ms, 900_000);
 
-    // 3. Default timeout_ms: write-mode dispatch defaults to 300_000; readonly dispatch defaults to 150_000.
+    // 3. xhigh doubles the default for both write and readonly, including readonly overrides.
     const writeDefault = await call('swarm_dispatch', {
       swarm_id: swarmId, member_id: 'w_write', prompt: 'default write timeout',
     });
     assert.equal(writeDefault.isError, false, JSON.stringify(writeDefault.body));
-    assert.equal(writeDefault.body.timing.timeout_ms, 300_000);
+    assert.equal(writeDefault.body.timing.timeout_ms, 600_000);
 
     const writeAsReadonly = await call('swarm_dispatch', {
       swarm_id: swarmId, member_id: 'w_write', prompt: 'readonly on write worker', readonly: true,
     });
     assert.equal(writeAsReadonly.isError, false, JSON.stringify(writeAsReadonly.body));
-    assert.equal(writeAsReadonly.body.timing.timeout_ms, 150_000);
+    assert.equal(writeAsReadonly.body.timing.timeout_ms, 300_000);
 
     const roDefault = await call('swarm_dispatch', {
       swarm_id: swarmId, member_id: 'v_ro', prompt: 'default ro timeout', readonly: true,
     });
     assert.equal(roDefault.isError, false, JSON.stringify(roDefault.body));
-    assert.equal(roDefault.body.timing.timeout_ms, 150_000);
+    assert.equal(roDefault.body.timing.timeout_ms, 300_000);
+    for (const readonly of [true, false]) {
+      const high = await call('swarm_dispatch', { member_id: 'w_high', prompt: 'default high', readonly });
+      assert.equal(high.body.timing.timeout_ms, readonly ? 150_000 : 300_000);
+    }
+    for (const timeout_ms of [undefined, 12_345]) {
+      const feedback = await call('swarm_resume_feedback', {
+        member_ids: ['w_write', 'w_high'], summary: 'review', user_verbatim: 'continue', timeout_ms,
+      });
+      assert.equal(feedback.body[0].timing.timeout_ms, timeout_ms ?? 600_000);
+      assert.equal(feedback.body[1].timing.timeout_ms, timeout_ms ?? 300_000);
+    }
 
     // 4. Write-mode DRIVER_TIMEOUT includes worktree_summary, non-downgrade xhigh hint, and recommended_resume.
     const timedOutWrite = await call('swarm_dispatch', {

@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DriverError, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS, mcpEnv } from './types.ts';
-import type { AgentDriver, AgentRunRequest, AgentRunResult, DriverTiming, McpBinding, SpawnResult } from './types.ts';
+import type {
+  AgentDriver, AgentRunRequest, AgentRunResult, DriverMode, DriverTiming, EffortLevel, McpBinding, NonFatalToolError, SpawnResult,
+} from './types.ts';
 import { extractActivityFromLine, extractSessionIdFromLine } from './activity.ts';
 
 export type { SpawnResult };
@@ -54,7 +56,24 @@ export const RAW_STDERR_LIMIT = 1024 * 1024;
 export const RAW_STDERR_HEAD = 64 * 1024;
 export const EXIT_CLOSE_GRACE_MS = 1000;
 export const MCP_DISPATCH_TIMEOUT_MS = 150_000;
+export const MCP_WRITE_DISPATCH_TIMEOUT_MS = 300_000;
+export const MCP_XHIGH_DISPATCH_TIMEOUT_MS = 300_000;
+export const MCP_XHIGH_WRITE_DISPATCH_TIMEOUT_MS = 600_000;
+export const MCP_MAX_DISPATCH_TIMEOUT_MS = 900_000;
 export const MCP_SAFE_WAIT_MS = 120_000;
+export const HIGH_TIMEOUT_EFFORTS = new Set<EffortLevel>(['xhigh', 'max', 'ultra', 'persistent']);
+
+export function resolveDefaultTimeoutMs({ mode, isBlind, effectiveEffort }: {
+  mode: DriverMode;
+  isBlind: boolean;
+  effectiveEffort: EffortLevel | null;
+}) {
+  const highEffort = effectiveEffort !== null && HIGH_TIMEOUT_EFFORTS.has(effectiveEffort);
+  if (mode === 'write' && !isBlind) {
+    return highEffort ? MCP_XHIGH_WRITE_DISPATCH_TIMEOUT_MS : MCP_WRITE_DISPATCH_TIMEOUT_MS;
+  }
+  return highEffort ? MCP_XHIGH_DISPATCH_TIMEOUT_MS : MCP_DISPATCH_TIMEOUT_MS;
+}
 
 export function capRawOutput(text: string, limit: number, head: number): string {
   if (text.length <= limit) return text;
@@ -198,7 +217,7 @@ export function sessionId(value: unknown) {
 }
 
 export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
-  parse: (stdout: string) => { sessionId: string; text: string },
+  parse: (stdout: string) => { sessionId: string; text: string; nonFatalToolErrors?: NonFatalToolError[] },
   env: NodeJS.ProcessEnv = process.env): Promise<AgentRunResult> {
   const { args, spawnCwd } = driver.buildArgs(req);
   let reportedSession = false;

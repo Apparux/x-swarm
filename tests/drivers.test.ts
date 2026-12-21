@@ -207,6 +207,39 @@ test('Codex first thread, last final answer, fallback and explicit event failure
   assert.throws(() => parseCodex('{"type":"thread.started"}\n' + begin), /session/);
 });
 
+test('Codex reports only recovered MCP failures and requires a nonblank message after the last failure', () => {
+  const begin = '{"type":"thread.started","thread_id":"thread"}\n';
+  const message = (text: string, phase?: string) => JSON.stringify({
+    type: 'item.completed', item: { type: 'agent_message', text, phase },
+  }) + '\n';
+  const failure = (fields: object = {}, type = 'item.completed') => JSON.stringify({
+    type, item: { type: 'mcp_tool_call', status: 'failed', ...fields },
+  }) + '\n';
+  const failed = failure({ tool: 'board_read', name: 'other', server: 'x_swarm', error: { message: 'bad input' } });
+  const legacy = '{"item":{"type":"mcp_tool_call","status":"failed"}}\n';
+  const stream = begin + message('stale', 'final_answer') + failure({}, 'item.updated') + failed
+    + failure({ tool: 4, name: 'retry', server: 1, error: 'x'.repeat(501) })
+    + failure({ name: false, error: { message: 42 } }) + legacy;
+  assert.deepEqual(parseCodex(stream + message('recovered')), {
+    sessionId: 'thread', text: 'recovered',
+    nonFatalToolErrors: [
+      { tool: 'board_read', server: 'x_swarm', error: 'bad input' },
+      { tool: 'retry', error: 'x'.repeat(500) },
+      { error: '{"message":42}' },
+      { error: 'mcp_tool_call failed' },
+    ],
+  });
+  const recovered = begin + failed.repeat(21) + message('done', 'final_answer') + message('trailing');
+  assert.equal(parseCodex(recovered).text, 'done');
+  assert.equal(parseCodex(recovered).nonFatalToolErrors?.length, 20);
+  for (const events of [failed, failed + message('  '), message('before', 'commentary') + failed, recovered + legacy]) {
+    assert.throws(() => parseCodex(begin + events), /mcp_tool_call failed/);
+  }
+  for (const type of ['turn.failed', 'error']) {
+    assert.throws(() => parseCodex(stream + JSON.stringify({ type }) + '\n' + message('later')), { message: `Codex ${type}: {"type":"${type}"}` });
+  }
+});
+
 test('spawn separates diagnostics, preserves exit code and redacts positional data', async () => {
   const cwd = process.cwd();
   const code = 'console.log("out");console.error("first\\nsecond")';
@@ -1254,6 +1287,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
   // 1. Success path: creates xswarm-verify-* outside targetDir, passes in filesystem & env, cleans up after completion
   const okRes = await codexDriver.run({ prompt: 'PASS_RUN', mode: 'verify', targetDir, mcp, timeoutMs: 10_000 });
   assert.equal(okRes.text, 'VERIFY_OK');
+  assert.equal(okRes.verifyTmpDirCleaned, true);
 
   // 2. Failure path: still cleans up created xswarm-verify-* directory in finally
   await assert.rejects(
@@ -1264,6 +1298,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
   // 3. Reactive legacy retry path: preserves same verifyTmpDir across retry and cleans it up in finally
   const retryRes = await codexDriver.run({ prompt: 'RETRY_LEGACY', mode: 'verify', targetDir, mcp, timeoutMs: 10_000 });
   assert.equal(retryRes.text, 'VERIFY_OK');
+  assert.equal(retryRes.verifyTmpDirCleaned, true);
 
   const runs = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l) as {
     argv: string[]; TMPDIR: string; TEMP: string; TMP: string; existsDuringRun: boolean;

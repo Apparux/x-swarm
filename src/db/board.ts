@@ -389,14 +389,10 @@ export function reveal(ctx: ToolContext, blind_group: string, expected: string[]
     .all(swarmId, blind_group) as Array<Record<string, unknown>>;
   const revealed_events = rows.map(row => {
     const parsed = parseBlindDraftPayload(row.payload_json);
-    const entry: Record<string, unknown> = {
-      ...row,
-      content: parsed.content,
-      ...('metadata' in parsed ? { metadata: parsed.metadata } : {}),
-    };
+    const content_bytes = parsed.content === null ? 0 : Buffer.byteLength(parsed.content, 'utf8');
+    let paths: { content_md_path: string; content_md_rel_path: string } | undefined;
     if (
-      typeof parsed.content === 'string'
-      && Buffer.byteLength(parsed.content, 'utf8') >= BLIND_REVEAL_MD_THRESHOLD_BYTES
+      content_bytes >= BLIND_REVEAL_MD_THRESHOLD_BYTES
       && swarm.repo_root
       && existsSync(swarm.repo_root)
     ) {
@@ -410,17 +406,41 @@ export function reveal(ctx: ToolContext, blind_group: string, expected: string[]
           if (!fileInfo || (!fileInfo.isSymbolicLink() && fileInfo.isFile() && fileInfo.nlink === 1)) {
             const md = `# Blind Draft · ${blind_group} · ${row.sender_id} (event #${row.id}, ${row.stage} R${row.round})\n\n${parsed.content}`;
             writeFileSync(fullPath, md, { mode: 0o600 });
-            entry.content_md_path = fullPath;
-            entry.content_md_rel_path = `.x-swarm/runtime/blind/${safeGroup}/${fileName}`;
+            paths = {
+              content_md_path: fullPath,
+              content_md_rel_path: `.x-swarm/runtime/blind/${safeGroup}/${fileName}`,
+            };
           }
         }
       } catch {
         // Best-effort fail-safe export: never abort reveal() on filesystem write issues.
       }
     }
-    return entry;
+    return {
+      id: Number(row.id),
+      sender_id: String(row.sender_id),
+      stage: row.stage,
+      round: row.round,
+      blind_group: row.blind_group,
+      content_bytes,
+      ...paths,
+      swarm_id: row.swarm_id,
+      target_id: row.target_id,
+      event_type: row.event_type,
+      blind_locked: row.blind_locked,
+      created_at: row.created_at,
+      ...(paths ? {} : { payload_json: row.payload_json }),
+      ...parsed,
+    };
   });
-  return { revealed: true, blind_group, unlocked_count: changes, revealed_events };
+  const files = revealed_events.map(event => ({
+    event_id: event.id,
+    sender_id: event.sender_id,
+    content_bytes: event.content_bytes,
+    content_md_path: event.content_md_path ?? null,
+    content_md_rel_path: event.content_md_rel_path ?? null,
+  }));
+  return { files, revealed: true, blind_group, unlocked_count: changes, revealed_events };
 }
 
 type Verdict = {

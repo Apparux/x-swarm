@@ -40,6 +40,8 @@ export interface McpBinding {
   coordinatorRunToken?: string; // dispatchCoordinator 一次性令牌，允许当前主控回合内自收尾
 }
 
+export const BLIND_ACTIVITY_TEXT = 'Working on blind draft…';
+
 export interface LiveActivity {
   text: string;
   kind: 'tool' | 'thinking';
@@ -76,6 +78,12 @@ export interface SpawnResult {
   timing?: DriverTiming;
 }
 
+export interface NonFatalToolError {
+  tool?: string;
+  server?: string;
+  error: string;
+}
+
 export interface AgentRunResult {
   driver: DriverName;
   sessionId: string;        // claude: session_id; codex: thread_id; agy: conversation_id
@@ -85,7 +93,9 @@ export interface AgentRunResult {
   exitCode: number;
   durationMs: number;
   timing?: DriverTiming;
+  nonFatalToolErrors?: NonFatalToolError[];
   workspaceModified?: boolean;
+  verifyTmpDirCleaned?: boolean;
   boardEventId?: number;
   boardRecorded?: 'auto' | 'member';
   boardTruncated?: boolean;
