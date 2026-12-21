@@ -34,7 +34,12 @@ export const schemas = {
     verdict: z.enum(['ACCEPT_FIX', 'REJECT_OVERENGINEERING', 'DEFER', 'APPROVE']),
     reason: z.string().trim().min(1), finding_ref: z.string().optional(),
   }),
-  get_worktree_diff: z.object({ member_id: nonempty, max_bytes: z.int().min(1024).max(262144).default(65536) }),
+  get_worktree_diff: z.object({
+    member_id: nonempty,
+    max_bytes: z.int().min(1024).max(262144).default(65536),
+    paths: z.array(nonempty.refine(p => !p.includes('\0') && !p.startsWith('-'), 'Invalid path')).min(1).max(100).optional(),
+    stat_only: z.boolean().optional(),
+  }),
   switch_member: z.object({
     member_id: nonempty, driver: driverSchema, model: z.string().nullish(), effort: effortSchema.nullish(),
   }).superRefine(refineDriverEffort),
@@ -45,13 +50,24 @@ export async function callTool(ctx: ToolContext, name: string, args: unknown) {
   const caller = getMember(db, swarmId, callerId);
   if (name === 'board_read') return readBoard(ctx, schemas.board_read.parse(args));
   if (name === 'get_worktree_diff') {
-    const { member_id, max_bytes } = schemas.get_worktree_diff.parse(args);
+    const { member_id, max_bytes, paths, stat_only } = schemas.get_worktree_diff.parse(args);
     const member = getMember(db, swarmId, member_id);
     if (!member.worktree_path || !member.branch_name) throw new BoardError('NO_WORKTREE', 'No bound worktree');
     const { base_commit } = getSwarm(db, swarmId);
-    const { diff, untrackedFiles, truncated, totalBytes } = await getWorktreeDiff(member.worktree_path, base_commit, max_bytes);
-    return { member_id, branch_name: member.branch_name, base_commit, diff,
-      untracked_files: untrackedFiles, truncated, total_bytes: totalBytes };
+    const {
+      diff, changedFiles, untrackedFiles, commitsAhead, truncated, totalBytes,
+    } = await getWorktreeDiff(member.worktree_path, base_commit, max_bytes, { paths, statOnly: stat_only });
+    return {
+      member_id,
+      branch_name: member.branch_name,
+      base_commit,
+      truncated,
+      total_bytes: totalBytes,
+      commits_ahead: commitsAhead,
+      changed_files: changedFiles,
+      untracked_files: untrackedFiles,
+      diff,
+    };
   }
 
   return immediate(db, () => {

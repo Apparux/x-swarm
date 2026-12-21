@@ -320,6 +320,7 @@ export function parseCodex(stdout: string) {
   let last = '', final: string | undefined;
   const nonFatalToolErrors: NonFatalToolError[] = [];
   let hasUnrecoveredToolError = false;
+  let lastToolError = '';
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue;
     const ev = JSON.parse(line);
@@ -328,14 +329,16 @@ export function parseCodex(stdout: string) {
     }
     if ((ev.type === 'item.completed' || ev.type === undefined) &&
         ev.item?.type === 'mcp_tool_call' && ev.item.status === 'failed') {
+      const raw = ev.item.error;
+      const rawMsg = typeof raw === 'string' ? raw
+        : typeof raw?.message === 'string' ? raw.message
+        : raw != null ? JSON.stringify(raw) : '';
+      const error = (rawMsg.trim() ? rawMsg : 'mcp_tool_call failed').slice(0, 500);
+      lastToolError = error;
       hasUnrecoveredToolError = true;
       final = undefined;
       if (nonFatalToolErrors.length >= 20) continue;
-      const raw = ev.item.error;
-      const error = typeof raw === 'string' ? raw
-        : typeof raw?.message === 'string' ? raw.message
-        : raw != null ? JSON.stringify(raw) : 'mcp_tool_call failed';
-      const failure: NonFatalToolError = { error: error.slice(0, 500) };
+      const failure: NonFatalToolError = { error };
       const tool = typeof ev.item.tool === 'string' ? ev.item.tool : ev.item.name;
       if (typeof tool === 'string') failure.tool = tool;
       if (typeof ev.item.server === 'string') failure.server = ev.item.server;
@@ -352,7 +355,7 @@ export function parseCodex(stdout: string) {
   const resolvedSessionId = requireId(sessionId);
   const text = final ?? last;
   if (nonFatalToolErrors.length > 0 && (!text.trim() || hasUnrecoveredToolError)) {
-    throw new Error(`Codex mcp_tool_call failed without recovery: ${nonFatalToolErrors.at(-1)!.error}`);
+    throw new Error(`Codex mcp_tool_call failed without recovery: ${lastToolError || 'mcp_tool_call failed'}`);
   }
   return { sessionId: resolvedSessionId, text, ...(nonFatalToolErrors.length > 0 ? { nonFatalToolErrors } : {}) };
 }

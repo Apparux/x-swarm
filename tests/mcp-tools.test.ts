@@ -52,9 +52,24 @@ test('three real stdio MCP servers: bound identities, seven tools, shared WAL an
     await b.call('get_worktree_diff', { member_id: ids[1] }, 'NO_WORKTREE');
     const diffArgs = { member_id: ids[0], max_bytes: 1024 };
     const diff = await c.call('get_worktree_diff', diffArgs);
+    assert.deepEqual(Object.keys(diff), [
+      'member_id', 'branch_name', 'base_commit', 'truncated', 'total_bytes',
+      'commits_ahead', 'changed_files', 'untracked_files', 'diff',
+    ]);
+    assert.deepEqual(diff.changed_files, ['base.txt']);
+    assert.equal(diff.commits_ahead, 0);
     assert.deepEqual(diff.untracked_files, ['alpha.txt']);
     assert.equal(diff.base_commit, base_commit);
     assert.ok(diff.truncated && diff.total_bytes > 1024 && Buffer.byteLength(diff.diff) <= 1024);
+    const statDiff = await c.call('get_worktree_diff', { member_id: ids[0], stat_only: true });
+    assert.equal(statDiff.diff, '');
+    assert.equal(statDiff.truncated, false);
+    assert.deepEqual(statDiff.changed_files, ['base.txt']);
+    assert.deepEqual(statDiff.untracked_files, ['alpha.txt']);
+    const pathDiff = await c.call('get_worktree_diff', { member_id: ids[0], paths: ['missing.txt'] });
+    assert.equal(pathDiff.diff, '');
+    assert.deepEqual(pathDiff.changed_files, []);
+    await c.call('get_worktree_diff', { member_id: ids[0], paths: ['-bad'] }, 'INVALID_ARGUMENT');
     const review = { stage: 'm1', target_member_id: ids[0], reason: 'fix', verdict: 'ACCEPT_FIX' };
     for (const round of [1, 2, 3]) {
       const verdict = await c.call('cast_verdict', { ...review, round });

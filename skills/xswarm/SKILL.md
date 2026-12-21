@@ -52,7 +52,7 @@ disable-model-invocation: true
 
 ## 4 · FINAL_AUDIT
 
-逐一用 `get_worktree_diff(member_id=...)` 核对相对基线的改动与未跟踪文件（右侧栏 `Diff` 页亦实时追踪）；有截断时补读真实 Diff。严格区分两类验证器职责：
+逐一用 `get_worktree_diff(member_id=...)` 核对相对基线的改动与未跟踪文件（返回体将 `truncated`、`total_bytes`、`commits_ahead`、`changed_files` 与 `untracked_files` 置前，大 Diff 时支持 `stat_only=true` 或 `paths=[...]` 分段查阅；右侧栏 `Diff` 页亦实时追踪）。严格区分两类验证器职责：
 - **V1（`readonly` 静态红队）**：证伪生产代码缺陷、契约/API 违约、安全/并发/数据损坏与真实外部/非信任攻击面越权，附精确文件、行号与复现逻辑；禁执行命令、禁写文件。**严重度红线**：`Critical`/`Blocking` 必须指向可复现的生产功能失效、契约/API 违约、数据损坏或真实外部/非信任面越权；**严禁**将浏览器/OS/语言/标准库规范行为（例如 HTML5 `<textarea>` 将 CRLF 归一化为 LF）、需非原生黑客手段越过正常用户路径才能触发的理论边界，或需多重本地可信运维/管理员误操作叠加的理论组合标为 `Critical`/`Blocking`（一律标 `Suggestion`/`Minor`，主控判 `DEFER` 或 `REJECT_OVERENGINEERING`，不得判 `ACCEPT_FIX`）。**R2+ 范围收敛**：R2 及以后复审轮次仅允许对①上一轮 `ACCEPT_FIX` 未闭环或修复不完整、②本次修复新引入的回归缺陷标 `Critical`/`Blocking`，严禁对已闭环旧问题继续“剥洋葱”消耗熔断额度（新发现边缘加固项一律标 `Suggestion`/`Minor` 走 `DEFER`）。
 - **V2（`verify` 测试回归验证）**：传 `target_member_id=<worker>` 瞄准该 Worker Worktree 执行真实测试/构建/类型检查，核验零工作区污染（`workspace_modified` 须为 `false`，为 `true` 时检查 `[verify-guard]` 告警）。Codex 另以 `verify_tmpdir_cleaned` 报告独立临时目录是否已清理。派单结果、`swarm_wait`、`last-run.json` 和自动入板 `metadata` 均保留这些布尔值；非验证模式不返回。**硬性边界**：当生产代码零确认缺陷且测试全过时，纯测试加固、变异或边界覆盖率建议必须标为 `Suggestion`/`Minor`，**不得阻塞 `APPROVE`**（主控一律判 `DEFER` 或 `REJECT_OVERENGINEERING`，禁止判 `ACCEPT_FIX`）。
 

@@ -90,21 +90,28 @@ export function capRawOutput(text: string, limit: number, head: number): string 
 
 export function spawnCli(cmd: string, args: string[], cwd: string, timeoutMs = 180_000,
                          env: NodeJS.ProcessEnv = process.env, detached = true,
-                         onStdoutLine?: (line: string) => void): Promise<SpawnResult> {
+                         onStdoutLine?: (line: string) => void,
+                         onProgress?: (progress: { stdoutBytes: number; lastOutputAt: number }) => void): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const child = spawn(cmd, args, { shell: false, detached, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let rawStdout = '', rawStderr = '', lineBuf = '';
     let firstStdoutAt: number | null = null;
     let lastStdoutAt: number | null = null;
+    let lastProgressAt = 0;
     let stdoutBytes = 0;
     let stderrBytes = 0;
     child.stdout.setEncoding('utf8').on('data', chunk => {
       if (chunk.length > 0) {
         const nowMs = Date.now();
-        if (firstStdoutAt === null) firstStdoutAt = nowMs;
+        const isFirstChunk = firstStdoutAt === null;
+        if (isFirstChunk) firstStdoutAt = nowMs;
         lastStdoutAt = nowMs;
         stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+        if (onProgress && (isFirstChunk || nowMs - lastProgressAt >= 250)) {
+          lastProgressAt = nowMs;
+          try { onProgress({ stdoutBytes, lastOutputAt: nowMs }); } catch { /* Non-fatal live progress callback. */ }
+        }
       }
       rawStdout += chunk;
       if (rawStdout.length > RAW_STDOUT_LIMIT * 1.25) {
@@ -236,7 +243,7 @@ export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
         }
       }
     : undefined;
-  const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs, env, true, onLine);
+  const output = await spawnCli(driver.name, args, spawnCwd, req.timeoutMs, env, true, onLine, req.onProgress);
   try {
     const parsed = parse(output.rawStdout);
     if (req.resumeSessionId && parsed.sessionId !== req.resumeSessionId) {

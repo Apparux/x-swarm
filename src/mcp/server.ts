@@ -155,14 +155,14 @@ const descriptions = {
   blind_submit: 'Submit one private draft per group, hidden from others until reveal.',
   blind_reveal: 'Coordinator: reveal a group when all expected members have submitted. The files index lists event_id, sender_id, content_bytes, content_md_path and content_md_rel_path (null if not exported). Each revealed_events entry keeps content and metadata; drafts >= 4 KiB exported to .md omit duplicate payload_json. Other entries keep payload_json and omit paths.',
   cast_verdict: 'Verifier or coordinator: record a review verdict with a reason. In PRE_AUDIT, target_member_id may be "coordinator" or the design owner; in FINAL_AUDIT, the coordinator must cast APPROVE individually for each write worker with a bound worktree or branch (target_member_id=<worker_id>).',
-  get_worktree_diff: 'Inspect one member’s diff and untracked paths relative to the swarm base.',
+  get_worktree_diff: 'Inspect one member’s diff, changed_files, commits_ahead, and untracked_files relative to the swarm base (metadata precedes diff; supports stat_only=true and paths=[...] filter).',
   switch_member: 'Coordinator: change an idle member’s agent profile (profile_id) or driver/model/effort settings. Prefer profile_id from agent_pool; never downgrade a member’s configured effort unless explicitly requested by the user.',
   swarm_init: 'Create a swarm dynamically by default (coordinator-only, returning configured candidate agent_pool for flexible on-demand dispatch) or from an explicit preset_path / repo roster.yaml. Supports optional per-stage breaker limits pre_audit_max_rounds and final_audit_max_rounds (1–10, default 3).',
   swarm_status: 'Inspect swarm, active members (including live activity, elapsed_ms, effective_effort, and run_id while working), breaker_limits, and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
   add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode). Prefer profile_id from agent_pool so the user’s configured driver/model/effort stay strictly locked (profile_id cannot be combined with conflicting overrides), or specify driver/model/effort directly only when requested by the user.',
   remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
   swarm_dispatch: `Dispatch one member strictly using its locked configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Supports target_member_id for verifiers, wake_mentions, async:true or bounded wait_ms (1000–120000, default 120000) so long runs return status="working"+run_id before MCP 180s timeout (continue via swarm_wait). Defaults record_on_board=true (with optional stage/round) to auto-post the reply and return event_id for cast_verdict.finding_ref. Prefer resume=true only for same-stage, same-directory follow-ups; use a fresh session when switching stages (e.g. PRE_AUDIT -> FINAL_AUDIT) or changing target_member_id. Verify reports workspace_modified and Codex verify_tmpdir_cleaned. Recovered Codex tool failures appear in non_fatal_tool_errors.`,
-  swarm_wait: 'Coordinator: wait up to timeout_ms (1000–120000, default 120000) for one member (member_id, optional run_id) OR multiple members in a single call (member_ids with mode="any"|"all", default "any" to wake immediately on first settled member without serial blocking). Returns final results and live snapshots, including worktree_summary for running non-blind write members when available.',
+  swarm_wait: 'Coordinator: wait up to timeout_ms (1000–120000, default 120000) for one member (member_id, optional run_id) OR multiple members in a single call (member_ids with mode="any"|"all", default "any" to wake immediately on first settled member without serial blocking). Returns final results and live snapshots (activity, stdout_bytes, last_output_ms_ago, plus worktree_summary for running non-blind write members when available).',
   swarm_blind_round: `Dispatch readonly blind drafts keyed by member ID, strictly using each member’s configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Check submitted_members and missing_members even on errors. Reveal separately (single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working).`,
   swarm_resume_feedback: `Resume members with a summary and verbatim user feedback, strictly using each member’s configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working.`,
   swarm_wake_mentions: `Wake members @mentioned in a board message event, resuming their saved session_id automatically. ${dispatchTimeoutDescription} Single-call wait_ms <= 120000; continue via swarm_wait(member_ids=[...]) if multiple members remain working.`,
@@ -370,12 +370,19 @@ type ManagedRun = {
   startedAt: number;
   timeoutMs: number;
   blind: boolean;
+  readonly: boolean;
+  targetMemberId: string | null;
+  stage: string | null;
+  round: number | null;
+  recordOnBoard: boolean;
   driver: DriverName;
   model: string | null;
   effort: EffortLevel | null;
   effectiveEffort: EffortLevel | null;
   effortSource: EffortSource;
   setupMs: number | null;
+  stdoutBytes: number;
+  lastOutputAt: number | null;
   lastActivity: LiveActivity | null;
   driverTiming: DriverTiming | null;
   settled: boolean;
@@ -581,6 +588,8 @@ type WorkingMeta = {
   model?: string | null;
   effectiveEffort?: EffortLevel | null;
   effortSource?: EffortSource | null;
+  stdoutBytes?: number;
+  lastOutputAt?: number | null;
 };
 
 function resolveWorkingMeta(
@@ -599,6 +608,8 @@ function resolveWorkingMeta(
       model: active.model,
       effectiveEffort: active.effectiveEffort,
       effortSource: active.effortSource,
+      stdoutBytes: active.stdoutBytes,
+      lastOutputAt: active.lastOutputAt,
     };
   }
   const driver = runMeta?.driver ?? memberRow.driver;
@@ -630,6 +641,11 @@ function buildWorkingSnapshot(
   const remaining_timeout_ms = meta.timeoutMs !== null && elapsed_ms !== null
     ? Math.max(0, meta.timeoutMs - elapsed_ms)
     : null;
+  const last_output_ms_ago = meta.stdoutBytes !== undefined
+    ? (meta.lastOutputAt !== null && meta.lastOutputAt !== undefined
+      ? Math.max(0, Date.now() - meta.lastOutputAt)
+      : null)
+    : undefined;
   return {
     member_id: memberId,
     status: 'working' as const,
@@ -641,6 +657,7 @@ function buildWorkingSnapshot(
     elapsed_ms,
     timeout_ms: meta.timeoutMs,
     remaining_timeout_ms,
+    ...(meta.stdoutBytes !== undefined ? { stdout_bytes: meta.stdoutBytes, last_output_ms_ago } : {}),
     activity,
   };
 }
@@ -717,7 +734,7 @@ function formatOutcomeForMultiWait(memberId: string, runId: string | null, outco
 
 async function formatManagedFailure(
   db: DatabaseSync,
-  run: Pick<ManagedRun, 'swarmId' | 'memberId' | 'runId' | 'startedAt' | 'timeoutMs' | 'driver' | 'model' | 'effectiveEffort' | 'effortSource' | 'setupMs' | 'lastActivity' | 'driverTiming'>,
+  run: Pick<ManagedRun, 'swarmId' | 'memberId' | 'runId' | 'startedAt' | 'timeoutMs' | 'readonly' | 'targetMemberId' | 'stage' | 'round' | 'recordOnBoard' | 'driver' | 'model' | 'effectiveEffort' | 'effortSource' | 'setupMs' | 'lastActivity' | 'driverTiming'>,
   error: unknown,
 ): Promise<{ code: string; message: string; details: Record<string, unknown> }> {
   const { swarmId, memberId, runId, startedAt } = run;
@@ -788,7 +805,12 @@ async function formatManagedFailure(
         swarm_id: swarmId,
         member_id: memberId,
         ...(canResume ? { resume: true } : {}),
-        ...(hasWorktree ? { keepWorktree: true } : {}),
+        ...(run.readonly ? { readonly: true } : {}),
+        ...(run.targetMemberId ? { target_member_id: run.targetMemberId } : {}),
+        ...(run.stage ? { stage: run.stage } : {}),
+        ...(run.stage && run.round !== null ? { round: run.round } : {}),
+        ...(run.recordOnBoard === false ? { record_on_board: false } : {}),
+        ...(!run.readonly && hasWorktree ? { keepWorktree: true } : {}),
         timeout_ms: nextTimeoutMs,
       },
       effort_locked: true,
@@ -838,6 +860,8 @@ async function startManagedDispatch(params: {
     latestTelemetry = t;
     if (runRef) {
       runRef.setupMs = t.setup_ms;
+      runRef.stdoutBytes = t.stdout_bytes;
+      runRef.lastOutputAt = t.last_output_at;
       runRef.lastActivity = t.last_activity;
       runRef.driverTiming = t.driver_timing;
     }
@@ -875,12 +899,19 @@ async function startManagedDispatch(params: {
     startedAt,
     timeoutMs,
     blind,
+    readonly: Boolean(dispatchOpts.readonly),
+    targetMemberId: dispatchOpts.targetMemberId ?? null,
+    stage: dispatchOpts.stage ?? null,
+    round: dispatchOpts.round ?? null,
+    recordOnBoard: dispatchOpts.recordOnBoard !== false,
     driver: snap?.driver ?? targetMember.driver,
     model: snap ? snap.model : targetMember.model,
     effort: snap ? snap.effort : targetMember.effort,
     effectiveEffort: snap ? snap.effective_effort : null,
     effortSource: snap?.effort_source ?? 'unknown',
     setupMs: snap?.setup_ms ?? null,
+    stdoutBytes: snap?.stdout_bytes ?? 0,
+    lastOutputAt: snap?.last_output_at ?? null,
     lastActivity: snap?.last_activity ?? null,
     driverTiming: snap?.driver_timing ?? null,
     settled: false,
@@ -1052,6 +1083,10 @@ async function coordinate(name: string, args: unknown) {
           ...(effortInfo.effort_warning ? { effort_warning: effortInfo.effort_warning } : {}),
           activity,
           elapsed_ms,
+          ...(isWorking && active ? {
+            stdout_bytes: active.stdoutBytes,
+            last_output_ms_ago: active.lastOutputAt !== null ? Math.max(0, Date.now() - active.lastOutputAt) : null,
+          } : {}),
           run_id,
         };
       });
@@ -1100,6 +1135,8 @@ async function coordinate(name: string, args: unknown) {
                   model: active.model,
                   effectiveEffort: active.effectiveEffort,
                   effortSource: active.effortSource,
+                  stdoutBytes: active.stdoutBytes,
+                  lastOutputAt: active.lastOutputAt,
                 }),
               };
             }
@@ -1461,6 +1498,8 @@ async function coordinate(name: string, args: unknown) {
       model: r.model,
       effectiveEffort: r.effectiveEffort,
       effortSource: r.effortSource,
+      stdoutBytes: r.stdoutBytes,
+      lastOutputAt: r.lastOutputAt,
     });
     if (name === 'swarm_dispatch') {
       assertNoDispatchEffortOverride(args, name);

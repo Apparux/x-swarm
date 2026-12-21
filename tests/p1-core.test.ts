@@ -466,6 +466,45 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: 's1
   }
 });
 
+test('direct dispatchMember API propagates explicit timeoutMs to wakeMentions while defaulting when omitted', async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  t.after(() => db.close());
+  const swarmId = await initSwarm(db, root, 'direct api mention timeout', {
+    members: [
+      { member_id: 'sender', role: 'verifier', mode: 'readonly', driver: 'claude', effort: 'high' },
+      { member_id: 'target', role: 'verifier', mode: 'readonly', driver: 'claude', effort: 'max' },
+    ],
+  });
+  const targetLog = join(root, '.x-swarm/direct-mention-timeouts.jsonl');
+  const binDir = makeFakeBin(t, 'claude', `#!${process.execPath}
+import { appendFileSync, readFileSync } from 'node:fs';
+import { openBoardDb } from '${new URL('../src/db/board.ts', import.meta.url).href}';
+import { callTool } from '${new URL('../src/mcp/tools.ts', import.meta.url).href}';
+const cfg = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1], 'utf8'));
+const env = cfg.mcpServers.x_swarm.env;
+if (env.X_SWARM_MEMBER_ID === 'sender') {
+  const bdb = openBoardDb(env.X_SWARM_DB_PATH);
+  await callTool({ db: bdb, swarmId: env.X_SWARM_SWARM_ID, callerId: 'sender' }, 'board_post', { content: '@target ping' });
+  bdb.close();
+} else if (env.X_SWARM_MEMBER_ID === 'target') {
+  const meta = JSON.parse(readFileSync(env.X_SWARM_REPO_ROOT + '/.x-swarm/runtime/target/run.pid', 'utf8'));
+  appendFileSync(${JSON.stringify(targetLog)}, JSON.stringify(meta) + '\\n');
+}
+console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: env.X_SWARM_MEMBER_ID, result: 'ok' }));
+`);
+  prependPath(t, binDir);
+
+  const r1 = await dispatchMember(db, swarmId, 'sender', 'first', { readonly: true, wakeMentions: true, timeoutMs: 25_000 });
+  assert.equal(r1.timing?.timeout_ms, 25_000);
+  const r2 = await dispatchMember(db, swarmId, 'sender', 'second', { readonly: true, wakeMentions: true });
+  assert.equal(r2.timing?.timeout_ms, 150_000);
+
+  const targetRuns = readFileSync(targetLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { timeout_ms: number });
+  assert.deepEqual(targetRuns.map(r => r.timeout_ms), [25_000, 300_000]);
+});
+
 test('P1 #6: MCP dispatch tools expose bounded timeout_ms and return structured DRIVER_TIMEOUT', { timeout: 30000 }, async t => {
   assert.equal(MCP_DISPATCH_TIMEOUT_MS, 150_000);
 

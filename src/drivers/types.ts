@@ -58,6 +58,7 @@ export interface AgentRunRequest {
   timeoutMs?: number;       // 默认 180_000 ms
   mcp: McpBinding;
   onActivity?: (activity: LiveActivity) => void;
+  onProgress?: (progress: { stdoutBytes: number; lastOutputAt: number }) => void;
   onSessionId?: (sessionId: string) => void;
 }
 

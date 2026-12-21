@@ -66,6 +66,12 @@ export function extractActivityFromLine(driver: DriverName, line: string): LiveA
   try { ev = JSON.parse(trimmed); } catch { return null; }
 
   if (driver === 'codex') {
+    if (ev.type === 'thread.started') {
+      return { text: 'Starting session…', kind: 'thinking', updated_at: new Date().toISOString() };
+    }
+    if (ev.type === 'turn.started') {
+      return { text: 'Thinking…', kind: 'thinking', updated_at: new Date().toISOString() };
+    }
     if ((ev.type === 'item.started' || ev.type === 'item.completed') && ev.item && typeof ev.item === 'object') {
       const item = ev.item;
       if (item.type === 'command_execution') {
@@ -90,6 +96,9 @@ export function extractActivityFromLine(driver: DriverName, line: string): LiveA
   }
 
   if (driver === 'claude') {
+    if (ev.type === 'system' && ev.subtype === 'init') {
+      return { text: 'Starting session…', kind: 'thinking', updated_at: new Date().toISOString() };
+    }
     if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
       for (let i = ev.message.content.length - 1; i >= 0; i--) {
         const block = ev.message.content[i];
@@ -106,6 +115,9 @@ export function extractActivityFromLine(driver: DriverName, line: string): LiveA
   }
 
   if (driver === 'agy') {
+    if (ev.event === 'init') {
+      return { text: 'Starting session…', kind: 'thinking', updated_at: new Date().toISOString() };
+    }
     if (ev.event === 'step_update' && ev.step_update && typeof ev.step_update === 'object') {
       const step = ev.step_update;
       if (step.step_type === 'tool') {
@@ -123,6 +135,14 @@ export function extractActivityFromLine(driver: DriverName, line: string): LiveA
       if (step.step_type === 'agent_response' && step.state === 'ACTIVE') {
         const summary = firstLine(step.text_delta);
         return { text: summary || 'Writing response…', kind: 'thinking', updated_at: new Date().toISOString() };
+      }
+      if (
+        step.step_type === 'thinking' || step.step_type === 'reasoning' || step.step_type === 'thought' ||
+        step.thinking != null || step.thought != null || step.reasoning != null ||
+        step.state === 'ACTIVE'
+      ) {
+        const summary = firstLine(step.thinking ?? step.thought ?? step.reasoning ?? step.text_delta ?? step.summary);
+        return { text: summary || 'Thinking…', kind: 'thinking', updated_at: new Date().toISOString() };
       }
     }
     return null;

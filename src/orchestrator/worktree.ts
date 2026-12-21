@@ -139,8 +139,29 @@ export async function summarizeWorktreeDirtyState(
   }
 }
 
-export async function getWorktreeDiff(worktreePath: string, baseCommit: string, maxBytes = 65536) {
-  const bytes = Buffer.from(await git(worktreePath, ['diff', baseCommit], { detached: false }));
+export async function getWorktreeDiff(
+  worktreePath: string,
+  baseCommit: string,
+  maxBytes = 65536,
+  opts?: { paths?: string[]; statOnly?: boolean },
+) {
+  const pathFilter = opts?.paths?.length ? opts.paths : undefined;
+  if (pathFilter) {
+    for (const p of pathFilter) {
+      if (!p || p.includes('\0') || p.startsWith('-')) {
+        throw new Error(`Invalid diff path: ${p}`);
+      }
+    }
+  }
+  const pathArgs = pathFilter ? ['--', ...pathFilter] : [];
+  const changedRaw = await git(worktreePath, ['--literal-pathspecs', 'diff', '--no-renames', '--name-only', '-z', baseCommit, ...pathArgs], { detached: false });
+  const changedFiles = changedRaw.split('\0').filter(Boolean);
+  let commitsAhead: number | null = null;
+  try {
+    const countRaw = await git(worktreePath, ['rev-list', '--count', `${baseCommit}..HEAD`], { detached: false });
+    const parsed = Number.parseInt(countRaw.trim(), 10);
+    if (Number.isInteger(parsed) && parsed >= 0) commitsAhead = parsed;
+  } catch { /* ignore */ }
   // NUL delimiters preserve spaces, non-ASCII names and literal newlines without Git quoting.
   const status = await git(worktreePath, ['status', '--porcelain', '--untracked-files=all', '-z'], { detached: false });
   const untrackedFiles: string[] = [];
@@ -150,10 +171,14 @@ export async function getWorktreeDiff(worktreePath: string, baseCommit: string, 
     if (entry.startsWith('?? ')) untrackedFiles.push(entry.slice(3));
     if (/[RC]/.test(entry.slice(0, 2))) i++; // rename/copy has a second, unprefixed pathname
   }
+  if (opts?.statOnly) {
+    return { diff: '', changedFiles, untrackedFiles, commitsAhead, truncated: false, totalBytes: 0 };
+  }
+  const bytes = Buffer.from(await git(worktreePath, ['--literal-pathspecs', 'diff', baseCommit, ...pathArgs], { detached: false }));
   const truncated = bytes.length > maxBytes;
   let end = Math.min(bytes.length, maxBytes);
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-  return { diff: bytes.toString('utf8', 0, end), untrackedFiles, truncated, totalBytes: bytes.length };
+  return { diff: bytes.toString('utf8', 0, end), changedFiles, untrackedFiles, commitsAhead, truncated, totalBytes: bytes.length };
 }
 
 export async function cleanupWorktree(repoRoot: string, worktreePath: string, branchName: string) {

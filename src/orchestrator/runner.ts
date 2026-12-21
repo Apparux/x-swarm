@@ -109,6 +109,8 @@ export type DispatchTelemetry = {
   effective_effort: EffortLevel | null;
   effort_source: EffortSource;
   setup_ms: number | null;
+  stdout_bytes: number;
+  last_output_at: number | null;
   last_activity: LiveActivity | null;
   driver_timing: DriverTiming | null;
 };
@@ -134,6 +136,7 @@ export function buildVerifierContractPreamble(mode: DriverMode, round = 1): stri
     const lines = [
       '[x-swarm verifier contract · V1 readonly]',
       '- Scope: falsify production code/plan defects, contract/API violations, and security/concurrency/data-loss bugs with exact file, line, and reproduction evidence.',
+      '- Scope discipline: start from the scoped plan or get_worktree_diff (use stat_only/changed_files/paths on large diffs) and inspect only changed files and their direct callers/tests; avoid reading vendored/minified/generated or unrelated directories (e.g., vendor/, node_modules/, dist/) unless directly affected.',
       '- Severity redline: tag every finding as `Critical/Blocking` or `Suggestion/Minor`. A `Critical/Blocking` finding MUST be a reproducible production failure, contract/API violation, data corruption, or real external/untrusted-surface privilege escalation. NEVER tag browser/OS/language standard spec behavior (e.g., HTML5 `<textarea>` CRLF→LF normalization), non-native bypasses outside normal user paths, or stacked local trusted-ops misconfigurations as `Critical/Blocking` (tag `Suggestion/Minor`).',
       '- R2+ convergence rule: in re-audit round R2+, ONLY unclosed prior ACCEPT_FIX items or newly introduced regressions may be tagged `Critical/Blocking`; tag newly discovered edge hardening `Suggestion/Minor`.',
       '- Constraints: read-only inspection only — do NOT run shell commands, modify files, or call `cast_verdict` (coordinator casts verdicts).',
@@ -462,6 +465,8 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     effective_effort: effortInfo.effective_effort,
     effort_source: effortInfo.effort_source,
     setup_ms: null,
+    stdout_bytes: 0,
+    last_output_at: null,
     last_activity: opts.blind
       ? { text: BLIND_ACTIVITY_TEXT, kind: 'thinking', updated_at: new Date().toISOString() }
       : null,
@@ -534,6 +539,11 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
         resumeSessionId,
         timeoutMs: effectiveTimeoutMs,
         onActivity,
+        onProgress: ({ stdoutBytes, lastOutputAt }) => {
+          telemetry.stdout_bytes = stdoutBytes;
+          telemetry.last_output_at = lastOutputAt;
+          emitTelemetry();
+        },
         onSessionId: sid => { observedSessionId ??= sid; },
         mcp: {
           serverScriptPath: fileURLToPath(new URL('../mcp/server.ts', import.meta.url)),
@@ -610,7 +620,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     for (const row of posted) {
       if (getSwarm(db, swarmId).status !== 'ACTIVE') break;
       await wakeMentionedMembers(db, swarmId, Number(row.id), {
-        timeoutMs: opts.explicitTimeoutMs,
+        timeoutMs: 'explicitTimeoutMs' in opts ? opts.explicitTimeoutMs : opts.timeoutMs,
         keepWorktree: opts.keepWorktree ?? true,
         wakeMentions: true,
         maxMentionHops: maxHops,

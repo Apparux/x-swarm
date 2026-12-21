@@ -174,6 +174,19 @@ test('live activity extractors parse agy, claude, codex NDJSON and stream callba
   assert.equal(extractSessionIdFromLine('agy', JSON.stringify({ event: 'init', conversation_id: 'ag-1' })), 'ag-1');
   assert.equal(extractSessionIdFromLine('codex', 'not-json'), null);
 
+  assert.equal(extractActivityFromLine('codex', JSON.stringify({ type: 'thread.started', thread_id: 'th-1' }))?.text, 'Starting session…');
+  assert.equal(extractActivityFromLine('codex', JSON.stringify({ type: 'turn.started' }))?.text, 'Thinking…');
+  assert.equal(extractActivityFromLine('claude', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-1' }))?.text, 'Starting session…');
+  assert.equal(extractActivityFromLine('agy', JSON.stringify({ event: 'init', conversation_id: 'ag-1' }))?.text, 'Starting session…');
+  assert.equal(extractActivityFromLine('agy', JSON.stringify({
+    event: 'step_update',
+    step_update: { step_type: 'thinking', state: 'ACTIVE', thinking: '**规划边界校验**\n细节' },
+  }))?.text, '规划边界校验');
+  assert.equal(extractActivityFromLine('agy', JSON.stringify({
+    event: 'step_update',
+    step_update: { step_type: 'planner_response', state: 'ACTIVE' },
+  }))?.text, 'Thinking…');
+
   // Verify live stdout line streaming & activity file persistence
   const root = realpathSync(mkdtempSync('/tmp/x-swarm-act-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -234,6 +247,14 @@ test('Codex reports only recovered MCP failures and requires a nonblank message 
   assert.equal(parseCodex(recovered).nonFatalToolErrors?.length, 20);
   for (const events of [failed, failed + message('  '), message('before', 'commentary') + failed, recovered + legacy]) {
     assert.throws(() => parseCodex(begin + events), /mcp_tool_call failed/);
+  }
+  const twentyFirstErr = begin + failure({ error: 'old-err' }).repeat(20) + failure({ error: 'final-21st-err' });
+  assert.throws(() => parseCodex(twentyFirstErr), /final-21st-err/);
+  for (const blankErr of ['', { message: '   ' }]) {
+    assert.throws(
+      () => parseCodex(begin + failure({ error: blankErr })),
+      /Codex mcp_tool_call failed without recovery: mcp_tool_call failed$/,
+    );
   }
   for (const type of ['turn.failed', 'error']) {
     assert.throws(() => parseCodex(stream + JSON.stringify({ type }) + '\n' + message('later')), { message: `Codex ${type}: {"type":"${type}"}` });
@@ -539,7 +560,10 @@ test('spawnCli and runAgent populate DriverTiming on success, silent output, non
 function hasCodexSandboxSupport(): boolean {
   if (process.platform !== 'darwin') return false;
   const res = spawnSync('codex', ['sandbox', '--help'], { encoding: 'utf8', timeout: 5000 });
-  return res.status === 0 && (res.stdout || '').includes('--permission-profile');
+  if (res.status !== 0 || !(res.stdout || '').includes('--permission-profile')) return false;
+  // Probe whether macOS Seatbelt itself can start (an outer sandbox blocks nested sandbox_init).
+  const probe = spawnSync('codex', ['sandbox', '--', '/usr/bin/true'], { encoding: 'utf8', timeout: 5000 });
+  return probe.status === 0;
 }
 
 function extractCodexSandboxFlags(builtArgs: string[]): string[] {
@@ -1319,6 +1343,60 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
     }
     assert.equal(existsSync(run.TMPDIR), false, `verify temp dir ${run.TMPDIR} must be deleted after run`);
   }
+});
+
+test('codexDriver.run reports verifyTmpDirCleaned=false when verify TMPDIR cleanup fails', async t => {
+  const dir = realpathSync(mkdtempSync('/tmp/x-swarm-codex-verify-uncleaned-'));
+  const targetDir = join(dir, 'repo');
+  mkdirSync(targetDir, { recursive: true });
+  const prevPath = process.env.PATH ?? '';
+  const prevCompat = process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+  let trappedTmpDir: string | null = null;
+  t.after(() => {
+    process.env.PATH = prevPath;
+    if (prevCompat === undefined) delete process.env.XSWARM_CODEX_SANDBOX_COMPAT;
+    else process.env.XSWARM_CODEX_SANDBOX_COMPAT = prevCompat;
+    clearCodexCapabilityCache();
+    if (trappedTmpDir && existsSync(trappedTmpDir)) {
+      try { chmodSync(trappedTmpDir, 0o755); } catch { /* ignore */ }
+      try { rmSync(trappedTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.XSWARM_CODEX_SANDBOX_COMPAT = 'legacy';
+  clearCodexCapabilityCache();
+
+  const tmpRecord = join(dir, 'tmp.txt');
+  writeFakeExe(dir, 'codex', `#!${process.execPath}
+import { chmodSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const tmp = process.env.TMPDIR;
+writeFileSync(${JSON.stringify(tmpRecord)}, tmp);
+writeFileSync(join(tmp, 'locked.tmp'), 'stay');
+chmodSync(tmp, 0o555);
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-unclean-1' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'VERIFY_UNCLEAN' } }));
+`);
+  process.env.PATH = `${dir}${delimiter}${prevPath}`;
+
+  const res = await codexDriver.run({
+    prompt: 'TRAP_TMP',
+    mode: 'verify',
+    targetDir,
+    timeoutMs: 10_000,
+    mcp: {
+      runtimeDir: join(dir, 'rt'),
+      serverScriptPath: join(dir, 'server.ts'),
+      dbPath: join(dir, 'board.db'),
+      repoRoot: targetDir,
+      memberId: 'v2',
+      swarmId: 's1',
+    },
+  });
+  trappedTmpDir = readFileSync(tmpRecord, 'utf8').trim();
+  assert.equal(res.text, 'VERIFY_UNCLEAN');
+  assert.equal(res.verifyTmpDirCleaned, false);
+  assert.equal(existsSync(trappedTmpDir), true);
 });
 
 test('buildCodexWriteGitEnv & codexDriver.run write mode disable auto-GC/maintenance cleanly', async t => {

@@ -713,6 +713,12 @@ if (prompt.includes('SLOW')) {
     assert.equal(anyRes.body.still_working[0].activity?.text, 'Reading …/src/slow.ts');
     assert.ok(typeof anyRes.body.still_working[0].elapsed_ms === 'number');
     assert.ok(typeof anyRes.body.still_working[0].remaining_timeout_ms === 'number');
+    assert.ok(typeof anyRes.body.still_working[0].stdout_bytes === 'number' && anyRes.body.still_working[0].stdout_bytes > 0);
+    assert.ok(typeof anyRes.body.still_working[0].last_output_ms_ago === 'number' && anyRes.body.still_working[0].last_output_ms_ago >= 0);
+    const liveWaitStatus = await call('swarm_status', { swarm_id: swarmId });
+    const liveSlow = liveWaitStatus.body.members.find((m: any) => m.member_id === 'w_slow');
+    assert.ok(typeof liveSlow.stdout_bytes === 'number' && liveSlow.stdout_bytes > 0);
+    assert.ok(typeof liveSlow.last_output_ms_ago === 'number' && liveSlow.last_output_ms_ago >= 0);
     assert.match(anyRes.body.hint, /swarm_wait\(member_id="w_slow"/);
 
     // Wait for w_slow to settle via mode='all'.
@@ -1546,12 +1552,16 @@ if (prompt.includes('HANG_WRITE')) {
     assert.match(wDet.hint, /effective_effort="xhigh".*timeout_ms.*do not downgrade/i);
     assert.doesNotMatch(wDet.hint, /"medium"|lower per-dispatch effort/i);
 
-    // 5. Readonly DRIVER_TIMEOUT without worktree omits keepWorktree in recommended_resume.
+    // 5. Readonly DRIVER_TIMEOUT preserves readonly, stage, round, target_member_id, record_on_board and omits keepWorktree in recommended_resume.
     const timedOutRo = await call('swarm_dispatch', {
       swarm_id: swarmId,
       member_id: 'v_ro',
       prompt: 'HANG_RO',
       readonly: true,
+      target_member_id: 'w_write',
+      stage: 'FINAL_AUDIT',
+      round: 2,
+      record_on_board: false,
       timeout_ms: 5_000,
     });
     assert.equal(timedOutRo.isError, true);
@@ -1562,6 +1572,33 @@ if (prompt.includes('HANG_WRITE')) {
         swarm_id: swarmId,
         member_id: 'v_ro',
         resume: true,
+        readonly: true,
+        target_member_id: 'w_write',
+        stage: 'FINAL_AUDIT',
+        round: 2,
+        record_on_board: false,
+        timeout_ms: 125_000,
+      },
+      effort_locked: true,
+    });
+
+    // 6. Write member dispatched with readonly: true also preserves readonly and omits keepWorktree even though a worktree exists.
+    const timedOutWriteRo = await call('swarm_dispatch', {
+      swarm_id: swarmId,
+      member_id: 'w_write',
+      prompt: 'HANG_RO',
+      readonly: true,
+      timeout_ms: 5_000,
+    });
+    assert.equal(timedOutWriteRo.isError, true);
+    assert.equal(timedOutWriteRo.body.code, 'DRIVER_TIMEOUT');
+    assert.deepEqual(timedOutWriteRo.body.details.recommended_resume, {
+      tool: 'swarm_dispatch',
+      arguments: {
+        swarm_id: swarmId,
+        member_id: 'w_write',
+        resume: true,
+        readonly: true,
         timeout_ms: 125_000,
       },
       effort_locked: true,

@@ -315,6 +315,7 @@ test('Item #3: buildVerifierContractPreamble enforces V1 redline & R2+ convergen
   const v1R1 = buildVerifierContractPreamble('readonly', 1);
   assert.ok(v1R1);
   assert.match(v1R1, /^\[x-swarm verifier contract · V1 readonly\]/);
+  assert.match(v1R1, /Scope discipline:.*get_worktree_diff.*stat_only.*changed_files.*paths.*vendor\//);
   assert.match(v1R1, /Critical\/Blocking/);
   assert.match(v1R1, /reproducible production failure/);
   assert.match(v1R1, /contract\/API violation/);
