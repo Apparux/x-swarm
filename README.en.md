@@ -336,12 +336,17 @@ x-swarm/
 │   └── screenshots/             # Sidecar UI panel screenshots
 ├── skills/xswarm/SKILL.md       # /xswarm coordinator workflow instructions
 ├── rules/gatekeeper.md          # First-principles audit & gatekeeper rules
-├── hooks/stop-audit-check.mjs   # Stop-hook audit & worktree completion gate
+├── hooks/
+│   ├── stop-audit-check.mjs     # Stop-hook audit & worktree completion gate (auto-wake aware)
+│   └── pre-tool-guard.mjs       # PreToolUse coordinator edit & worktree owned_paths guard
 ├── presets/                     # Built-in YAML presets (default, default-ultra, full-roster)
 ├── sidecars/xswarm_panel/       # Sidecar AUX_PANE manifest
 ├── scripts/
 │   ├── install-plugin.mjs       # Safe sync/symlink global & workspace installer
+│   ├── verify-mcp.mjs           # Standalone stdio MCP handshake & annotation check
+│   ├── smoke-sidecar-ui.mjs     # Sidecar HTTP/SSE/CSP/security-guard smoke check
 │   └── smoke-test.ts            # Live end-to-end 3-vendor CLI smoke test
+├── .github/workflows/ci.yml     # Read-only CI (typecheck / test / verify:mcp / smoke:ui)
 ├── src/
 │   ├── db/                      # SQLite WAL schema & board transactions
 │   ├── drivers/                 # agy, claude, codex drivers, catalog discovery & live activity parser
@@ -367,11 +372,24 @@ npm test
 # Validate Antigravity plugin manifest strictly
 agy plugin validate . --strict --json
 
+# Standalone stdio MCP handshake & Sidecar security/routes smoke checks
+npm run verify:mcp
+npm run smoke:ui
+
 # Optional: run live cross-vendor smoke test (invokes real agy / claude / codex CLIs)
 npm run smoke
 ```
 
 ## Security & Safety Boundaries
+
+- **Explicit Trust Boundaries**:
+  - **OS-level enforcement**: Codex v2 Seatbelt/Landlock + `network_proxy` and Claude Code OS sandboxing enforce real filesystem/network isolation (falling back fail-closed to `legacy` when `network_proxy` cannot be positively verified).
+  - **Host-assisted workflow guardrails**: the `PreToolUse` coordinator/write-scope guard ([hooks/pre-tool-guard.mjs](hooks/pre-tool-guard.mjs)) and `Stop` audit gate enforce workflow discipline at the host layer (`force_ask` defers final approval to the user).
+  - **Out of scope**: this plugin does not defend against same-account local processes that already hold arbitrary shell or disk-write privileges tampering with plugin files or SQLite state.
+- **Diagnostics, Merge Safety, Wake & Observability**:
+  - `swarm_doctor` / header **体检** checks Node/Git, manifests, CLI/Codex sandbox mode, SQLite `quick_check`, worktree residue, and wake readiness with allowlisted safe fixes only; `worktree_preflight` uses non-destructive `git merge-tree --write-tree` with confirmation-token-bound Squash/Merge and receipt-based safe GC.
+  - Optional `agentapi` Lead auto-wake (`swarm_bind_lead` / `lead_conversation_id`) batches settled member notifications when the Sidecar wake consumer is healthy; otherwise `swarm_wait` remains the automatic fallback.
+  - Tracks Token / prompt cache hit rate / estimated cost (with optional budget alerts), redacted structured member transcripts (strictly redacted while blind-locked) with a double-`Esc` maximized reader, optional `plan.json` `task_meta` (`blocked_by`, `owned_paths`, `artifact_paths`) and `board_post` `artifact_paths`, muted-alert persistence, and Swarm archiving/cleanup.
 
 - **Loopback-only Sidecar**: binds strictly to `127.0.0.1`, validates loopback `Host`/`Origin` headers, enforces `X-Sidecar-Token` on all mutating `POST` routes, caps request payloads, and ships a strict CSP with zero `innerHTML` sinks.
 - **No Credential Leakage**: local catalog discovery only reads whitelisted model/effort fields and never extracts or exposes API keys, auth tokens, or custom base URLs.

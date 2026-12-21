@@ -70,6 +70,7 @@ function loadBackend(): Promise<Backend> {
 const statuses: Record<string, number> = { INVALID_ARGUMENT: 400, UNKNOWN_SWARM: 404, UNKNOWN_MEMBER: 404,
   FORBIDDEN_ROLE: 403, FORBIDDEN_REPO: 403, MEMBER_BUSY: 409, DUPLICATE_MEMBER: 409, MEMBER_ID_REUSED: 409,
   BLIND_PENDING: 409, BLIND_ALREADY_REVEALED: 409, UNMERGED_WORKTREE: 409, SWARM_HALTED: 409, SWARM_INACTIVE: 409,
+  SWARM_ACTIVE: 409, NO_WORKTREE: 409,
   TOO_LARGE: 413, DATABASE_BUSY: 503 };
 function canonicalDir(path: string, allowRelative = false): string | null {
   const trimmed = path.trim();
@@ -128,6 +129,8 @@ export async function createSidecarServer(options: {
   token?: string;
   catalogOptions?: CatalogOptions;
   lazyBackend?: boolean;
+  enableWake?: boolean;
+  wakeDir?: string;
 } = {}) {
   const env = process.env;
   const port = options.port ?? Number(env.ANTIGRAVITY_SIDECAR_WEB_PORT || env.X_SWARM_SIDECAR_PORT || 0);
@@ -242,6 +245,52 @@ export async function createSidecarServer(options: {
             hub.notify(root, 'coordinator_run');
             return json(res, 202, result);
           }
+          if (pathname === '/api/swarm/doctor/fix') {
+            const payload = await body(req, board.BoardError);
+            const fixId = typeof payload?.fix_id === 'string' ? payload.fix_id : '';
+            if (payload && typeof payload === 'object' && 'repo_root' in payload && restrictRepoRoot) {
+              assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            }
+            const targetRepo = typeof payload?.repo_root === 'string' ? payload.repo_root : repoRoot;
+            const { applyDoctorFix } = await import('../orchestrator/doctor.ts');
+            const out = await applyDoctorFix(fixId, { repoRoot: targetRepo, catalogOptions: options.catalogOptions, wakeDir: options.wakeDir });
+            if (targetRepo) hub.notify(targetRepo, 'doctor_fix');
+            return json(res, 200, out);
+          }
+          if (pathname === '/api/swarm/worktree/preflight') {
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { result } = await snapshot.preflightSwarmWorktree(payload);
+            return json(res, 200, result);
+          }
+          if (pathname === '/api/swarm/worktree/merge') {
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { root, result } = await snapshot.mergeSwarmWorktree(payload);
+            hub.notify(root, 'worktree_merged');
+            return json(res, result.outcome === 'merged' ? 200 : 409, result);
+          }
+          if (pathname === '/api/swarm/worktree/gc') {
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { root, result } = await snapshot.gcSwarmWorktrees(payload);
+            hub.notify(root, 'worktree_gc');
+            return json(res, 200, result);
+          }
+          if (pathname === '/api/swarm/archive') {
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { root, result } = snapshot.archiveRepoSwarm(payload);
+            hub.notify(root, 'swarm_archived');
+            return json(res, 200, result);
+          }
+          if (pathname === '/api/swarm/cleanup') {
+            const payload = await body(req, board.BoardError);
+            if (restrictRepoRoot) assertAllowedRepoRoot(payload, repoRoot, board.BoardError);
+            const { root, result } = await snapshot.cleanupRepoSwarms(payload);
+            hub.notify(root, 'swarm_cleaned');
+            return json(res, 200, result);
+          }
           const action = pathname === '/api/swarm/member' ? { fn: snapshot.switchSwarmMember, reason: 'member_switched' }
             : pathname === '/api/swarm/member/add' ? { fn: snapshot.addSwarmMember, reason: 'member_added' }
             : pathname === '/api/swarm/member/remove' ? { fn: snapshot.removeSwarmMember, reason: 'member_removed' } : null;
@@ -269,6 +318,19 @@ export async function createSidecarServer(options: {
           const selection = { roots, swarmId: q.get('swarm_id') ?? undefined };
           if (pathname === '/api/swarm/events') { hub.subscribe(req, res, selection, snapshot.readView); return; }
           if (pathname === '/api/swarm/diffs') return json(res, 200, await snapshot.readDiffs(selection, q));
+          if (pathname === '/api/swarm/transcript') return json(res, 200, snapshot.readTranscriptView(selection, q));
+          if (pathname === '/api/swarm/list') return json(res, 200, snapshot.listRepoSwarms(selection, q.get('include_archived') === '1'));
+          if (pathname === '/api/swarm/doctor') {
+            if (restrictRepoRoot && q.has('repo_root')) {
+              assertAllowedRepoRoot({ repo_root: q.get('repo_root') }, repoRoot, board.BoardError);
+            }
+            const { runSwarmDoctor } = await import('../orchestrator/doctor.ts');
+            return json(res, 200, await runSwarmDoctor({
+              repoRoot: restrictRepoRoot ? (repoRoot ?? null) : (roots[0] ?? repoRoot ?? null),
+              catalogOptions: options.catalogOptions,
+              wakeDir: options.wakeDir,
+            }));
+          }
           const view = routes.get(pathname);
           if (view) {
             const data = snapshot.readView(selection, view, q);
@@ -295,10 +357,22 @@ export async function createSidecarServer(options: {
   });
   // Warm up SQLite/snapshot modules asynchronously right after TCP port is accepting connections.
   if (options.lazyBackend) void loadBackend().catch(() => {});
+  const shouldWake = options.enableWake ?? Boolean(env.ANTIGRAVITY_LS_ADDRESS || env.X_SWARM_WAKE_ENABLED === '1');
+  let wakeConsumer: ReturnType<typeof import('./wake.ts').createWakeConsumer> | null = null;
+  if (shouldWake) {
+    try {
+      const { createWakeConsumer } = await import('./wake.ts');
+      wakeConsumer = createWakeConsumer({ wakeDir: options.wakeDir });
+      wakeConsumer.start();
+    } catch {
+      wakeConsumer = null;
+    }
+  }
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing TCP address');
   async function close() {
     hub.close();
+    if (wakeConsumer) await wakeConsumer.stop().catch(() => undefined);
     if (loadedBackend) await loadedBackend.snapshot.shutdownBackgroundTasks(1200);
     return new Promise<void>(resolve => {
       server.close(() => resolve());

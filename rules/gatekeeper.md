@@ -45,3 +45,9 @@ Coordinator 只负责只读调研、拆解需求、维护消息板、派单与�
 ## 收尾
 
 缺任一 `PRE_AUDIT` / `FINAL_AUDIT` 的 `APPROVE`，不得报完成。Stop Hook 要求补项时，按缺项补做真实审查、裁决、合入核对或 `swarm_finish`；禁止伪造证据、空泛放行或重复停止消耗拦截次数。Hook 熔断放行不代表验收成功。Swarm 为 `HALTED` 时立即停单，只读汇报并交还用户。
+
+## 宿主守卫与信任边界
+
+- `PreToolUse` 守卫（`hooks/pre-tool-guard.mjs`）会在仓库存在 `ACTIVE` Swarm 时拦截主控直改业务文件以及 Worktree 内超出 `plan.json` `task_meta.owned_paths` 的写入（返回 `force_ask`）；`.x-swarm/plan.json`、`artifacts/`、`runtime/`、`wake/` 照常放行。
+- 仅当 `wake_health.ready === true` 时才允许结束回合等待 `agentapi` 自动唤醒；否则必须回退 `swarm_wait`。
+- 明确区分边界：Codex v2 / Claude OS 沙箱属于操作系统级隔离；`PreToolUse` / `Stop` Hook 属于宿主流程护栏（不防本机同账号已有任意 Shell/写权限的恶意进程篡改）。

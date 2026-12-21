@@ -335,12 +335,17 @@ x-swarm/
 │   └── screenshots/             # Sidecar 6 大核心面板实拍图
 ├── skills/xswarm/SKILL.md       # /xswarm 主控工作流指令
 ├── rules/gatekeeper.md          # 第一性原理审计与门禁规则
-├── hooks/stop-audit-check.mjs   # Stop Hook 双阶段审计与收尾拦截器
+├── hooks/
+│   ├── stop-audit-check.mjs     # Stop Hook 双阶段审计与收尾拦截器（兼容健康 agentapi 自动唤醒放行）
+│   └── pre-tool-guard.mjs       # PreToolUse Hook 主控防直改业务文件与 Worktree owned_paths 写域守卫
 ├── presets/                     # 内置编队预设 (default / default-ultra / full-roster)
 ├── sidecars/xswarm_panel/       # Sidecar AUX_PANE 清单
 ├── scripts/
 │   ├── install-plugin.mjs       # 全局/工作区安全安装与卸载脚本
+│   ├── verify-mcp.mjs           # 独立 stdio MCP 协议握手与只读注解校验脚本
+│   ├── smoke-sidecar-ui.mjs     # Sidecar HTTP/SSE/CSP/安全门禁端到端冒烟脚本
 │   └── smoke-test.ts            # 三家真实 CLI 在线端到端冒烟测试
+├── .github/workflows/ci.yml     # 只读 CI（typecheck / test / verify:mcp / smoke:ui）
 ├── src/
 │   ├── db/                      # SQLite WAL Schema 与消息板事务核心
 │   ├── drivers/                 # agy/claude/codex 驱动、本机能力探测与实时活动流解析
@@ -366,11 +371,24 @@ npm test
 # 严格校验 Antigravity 插件结构
 agy plugin validate . --strict --json
 
+# 独立 stdio MCP 协议握手与 Sidecar 安全/路由冒烟
+npm run verify:mcp
+npm run smoke:ui
+
 # 可选：运行三家真实 CLI 在线端到端冒烟测试（会实际调用 agy / claude / codex）
 npm run smoke
 ```
 
 ## 安全与边界保障
+
+- **显式信任边界**：
+  - **OS 级强制边界**：Codex v2 Seatbelt/Landlock + `network_proxy` 与 Claude Code OS 沙箱提供操作系统级文件系统/网络隔离；若 Codex 降级到 `legacy`，仅具备基础沙箱限制。
+  - **宿主辅助流程护栏**：`PreToolUse` 主控防误写/写域守卫 Hook（[hooks/pre-tool-guard.mjs](hooks/pre-tool-guard.mjs)）与 `Stop` 双阶段审计 Hook 属于宿主工作流控制面，防止模型越权或遗漏收尾；`force_ask` 仍由用户确认。
+  - **范围外威胁**：本插件不防御同一本机账号下已拥有任意 Shell 或磁盘写权限的恶意进程篡改插件代码或 SQLite 状态文件。
+- **新增协作与可观测能力**：
+  - **一键体检与安全 GC**：`swarm_doctor` / 顶栏「体检」覆盖 Node/Git、插件清单、CLI 与 Codex 沙箱模式、SQLite `quick_check`、Worktree 卫生与唤醒通道，仅允许白名单安全修复；`worktree_preflight` 基于 `git merge-tree --write-tree` 做非破坏性冲突预检，绑定确认令牌执行 Squash/Merge，并按创建收据安全 GC 已合入干净残留。
+  - **可选 `agentapi` 主控自动唤醒**：调用 `swarm_bind_lead`（或 `swarm_init.lead_conversation_id`）绑定 Lead 对话 UUID，且 Sidecar 启用并检测到健康 `agentapi` 消费者时，后台成员结算后自动合批唤醒 Lead；异常或未启用时自动回退 `swarm_wait`。
+  - **计量、执行流与多 Swarm 管理**：支持解析三家 CLI 的 Token / Prompt Cache 命中率 / 估算费用（可选预算提醒）；结构化 JSONL Transcript（盲思期严格脱敏）与支持双 `Esc` 的宽屏阅读器；`plan.json` 可选 `task_meta`（`blocked_by`、`owned_paths`、`artifact_paths`）与 `board_post` `artifact_paths`；「待你处理」告警横幅支持本地持久化静音与自动清理，支持历史 Swarm 归档与清理。
 
 - **仅监听本地回环**：Sidecar 仅绑定 `127.0.0.1`，严格校验 `Host`/`Origin`、全部写操作 `POST` 路由强制校验 `X-Sidecar-Token`、限制请求体大小，前端采用严格 CSP 且零 `innerHTML` 注入点。
 - **凭据零泄露**：本机配置探测仅按白名单读取模型与思考强度相关键，绝不读取或暴露 API Key、Auth Token 或自定义代理地址。

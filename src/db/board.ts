@@ -5,6 +5,7 @@ import {
   DRIVER_CLI_EFFORTS, hasAgyEmbeddedEffortConflict, isEffortSupportedByDriver,
   type DriverMode, type DriverName, type EffortLevel,
 } from '../drivers/types.ts';
+import { computeCacheHitRate, type TokenUsage } from '../drivers/usage.ts';
 
 const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 export const now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -17,7 +18,14 @@ export const BLIND_REVEAL_MD_THRESHOLD_BYTES = 4096;
 export interface SwarmConfig {
   pre_audit_max_rounds?: number;
   final_audit_max_rounds?: number;
+  budget_max_tokens?: number;
+  budget_max_cost_usd?: number;
 }
+
+export type SwarmBudgetLimits = {
+  max_tokens: number | null;
+  max_cost_usd: number | null;
+};
 
 export type SwarmBreakerLimits = {
   default: number;
@@ -63,7 +71,37 @@ export function serializeSwarmConfig(config?: SwarmConfig | null): string | null
   if (config.final_audit_max_rounds !== undefined) {
     clean.final_audit_max_rounds = validateBreakerLimit('final_audit_max_rounds', config.final_audit_max_rounds);
   }
+  if (config.budget_max_tokens !== undefined) {
+    if (typeof config.budget_max_tokens !== 'number' || !Number.isInteger(config.budget_max_tokens) || config.budget_max_tokens <= 0) {
+      throw new BoardError('INVALID_ARGUMENT', 'Invalid budget_max_tokens: expected a positive integer');
+    }
+    clean.budget_max_tokens = config.budget_max_tokens;
+  }
+  if (config.budget_max_cost_usd !== undefined) {
+    if (typeof config.budget_max_cost_usd !== 'number' || !Number.isFinite(config.budget_max_cost_usd) || config.budget_max_cost_usd <= 0) {
+      throw new BoardError('INVALID_ARGUMENT', 'Invalid budget_max_cost_usd: expected a positive number');
+    }
+    clean.budget_max_cost_usd = Number(config.budget_max_cost_usd.toFixed(6));
+  }
   return Object.keys(clean).length > 0 ? JSON.stringify(clean) : null;
+}
+
+export function getSwarmBudgetLimits(configJson: string | null | undefined): SwarmBudgetLimits {
+  const empty: SwarmBudgetLimits = { max_tokens: null, max_cost_usd: null };
+  if (typeof configJson !== 'string' || !configJson.trim()) return empty;
+  try {
+    const parsed = JSON.parse(configJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+    const rec = parsed as Record<string, unknown>;
+    return {
+      max_tokens: typeof rec.budget_max_tokens === 'number' && Number.isInteger(rec.budget_max_tokens) && rec.budget_max_tokens > 0
+        ? rec.budget_max_tokens : null,
+      max_cost_usd: typeof rec.budget_max_cost_usd === 'number' && Number.isFinite(rec.budget_max_cost_usd) && rec.budget_max_cost_usd > 0
+        ? rec.budget_max_cost_usd : null,
+    };
+  } catch {
+    return empty;
+  }
 }
 
 export function getSwarmBreakerLimits(configJson: string | null | undefined): SwarmBreakerLimits {
@@ -95,9 +133,9 @@ export function getBreakerLimitForStage(db: DatabaseSync, swarmId: string, stage
   return limits.default;
 }
 
-function hasSwarmsConfigColumn(db: DatabaseSync): boolean {
+function hasSwarmsColumn(db: DatabaseSync, column: string): boolean {
   const cols = db.prepare('PRAGMA table_info(swarms)').all() as Array<{ name?: unknown }>;
-  return cols.some(col => col.name === 'config_json');
+  return cols.some(col => col.name === column);
 }
 
 export function openBoardDb(dbPath: string) {
@@ -109,9 +147,14 @@ export function openBoardDb(dbPath: string) {
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;`);
     db.exec(schema);
-    if (!hasSwarmsConfigColumn(db)) {
+    if (!hasSwarmsColumn(db, 'config_json')) {
       immediate(db, () => {
-        if (!hasSwarmsConfigColumn(db)) db.exec('ALTER TABLE swarms ADD COLUMN config_json TEXT');
+        if (!hasSwarmsColumn(db, 'config_json')) db.exec('ALTER TABLE swarms ADD COLUMN config_json TEXT');
+      });
+    }
+    if (!hasSwarmsColumn(db, 'archived_at')) {
+      immediate(db, () => {
+        if (!hasSwarmsColumn(db, 'archived_at')) db.exec('ALTER TABLE swarms ADD COLUMN archived_at TEXT');
       });
     }
     return db;
@@ -578,4 +621,188 @@ export function removeMember(ctx: ToolContext, memberId: string) {
     metadata: { action: 'member_removed', member_id: memberId },
   }, { target_id: memberId });
   return { removed: true, member_id: memberId };
+}
+
+export function recordRunUsage(db: DatabaseSync, entry: {
+  swarm_id: string;
+  member_id: string;
+  run_id: string;
+  driver: string;
+  model?: string | null;
+  usage: TokenUsage;
+}): void {
+  try {
+    db.prepare(`INSERT INTO run_usage
+      (swarm_id, member_id, run_id, driver, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd, cost_source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        entry.swarm_id,
+        entry.member_id,
+        entry.run_id,
+        entry.driver,
+        entry.model ?? null,
+        entry.usage.input_tokens,
+        entry.usage.output_tokens,
+        entry.usage.cache_read_tokens,
+        entry.usage.cache_creation_tokens,
+        entry.usage.total_tokens,
+        entry.usage.cost_usd,
+        entry.usage.cost_source,
+      );
+  } catch { /* Non-fatal telemetry write. */ }
+}
+
+export type SwarmUsageSummary = {
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number | null;
+  cost_usd: number | null;
+  has_unpriced_runs: boolean;
+  budget: {
+    max_tokens: number | null;
+    max_cost_usd: number | null;
+    tokens_exceeded: boolean;
+    cost_exceeded: boolean;
+  };
+  by_member: Record<string, {
+    runs: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    total_tokens: number;
+    cost_usd: number | null;
+  }>;
+};
+
+export function summarizeSwarmUsage(db: DatabaseSync, swarmId: string, configJson?: string | null): SwarmUsageSummary {
+  const limits = getSwarmBudgetLimits(configJson);
+  const empty: SwarmUsageSummary = {
+    runs: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    cache_creation_tokens: 0,
+    total_tokens: 0,
+    cache_hit_rate: null,
+    cost_usd: null,
+    has_unpriced_runs: false,
+    budget: {
+      max_tokens: limits.max_tokens,
+      max_cost_usd: limits.max_cost_usd,
+      tokens_exceeded: false,
+      cost_exceeded: false,
+    },
+    by_member: {},
+  };
+  try {
+    const hasTable = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_usage'`).get();
+    if (!hasTable) return empty;
+    const rows = db.prepare(`SELECT member_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd
+      FROM run_usage WHERE swarm_id = ?`).all(swarmId) as Array<Record<string, unknown>>;
+    if (!rows.length) return empty;
+    let totalIn = 0, totalOut = 0, totalCacheRead = 0, totalCacheCreate = 0, totalTok = 0;
+    let totalCost = 0, hasAnyCost = false, hasUnpriced = false;
+    const byMember: SwarmUsageSummary['by_member'] = {};
+    for (const r of rows) {
+      const mId = String(r.member_id);
+      const inp = Number(r.input_tokens ?? 0);
+      const out = Number(r.output_tokens ?? 0);
+      const cr = Number(r.cache_read_tokens ?? 0);
+      const cc = Number(r.cache_creation_tokens ?? 0);
+      const tot = Number(r.total_tokens ?? 0);
+      const cost = r.cost_usd === null || r.cost_usd === undefined ? null : Number(r.cost_usd);
+      totalIn += inp;
+      totalOut += out;
+      totalCacheRead += cr;
+      totalCacheCreate += cc;
+      totalTok += tot;
+      if (cost !== null && Number.isFinite(cost)) { totalCost += cost; hasAnyCost = true; }
+      else hasUnpriced = true;
+      const prev = byMember[mId] ?? { runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0, cost_usd: null };
+      prev.runs++;
+      prev.input_tokens += inp;
+      prev.output_tokens += out;
+      prev.cache_read_tokens += cr;
+      prev.total_tokens += tot;
+      if (cost !== null && Number.isFinite(cost)) prev.cost_usd = Number(((prev.cost_usd ?? 0) + cost).toFixed(6));
+      byMember[mId] = prev;
+    }
+    const costUsd = hasAnyCost ? Number(totalCost.toFixed(6)) : null;
+    return {
+      runs: rows.length,
+      input_tokens: totalIn,
+      output_tokens: totalOut,
+      cache_read_tokens: totalCacheRead,
+      cache_creation_tokens: totalCacheCreate,
+      total_tokens: totalTok,
+      cache_hit_rate: computeCacheHitRate(totalIn, totalCacheRead),
+      cost_usd: costUsd,
+      has_unpriced_runs: hasUnpriced,
+      budget: {
+        max_tokens: limits.max_tokens,
+        max_cost_usd: limits.max_cost_usd,
+        tokens_exceeded: limits.max_tokens !== null && totalTok > limits.max_tokens,
+        cost_exceeded: limits.max_cost_usd !== null && costUsd !== null && costUsd > limits.max_cost_usd,
+      },
+      by_member: byMember,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function listSwarms(db: DatabaseSync, opts: { includeArchived?: boolean; limit?: number } = {}) {
+  const limit = Math.min(200, Math.max(1, Math.trunc(opts.limit ?? 50)));
+  const hasArchived = hasSwarmsColumn(db, 'archived_at');
+  const selectArchived = hasArchived ? 'archived_at' : 'NULL AS archived_at';
+  const where = !opts.includeArchived && hasArchived ? 'WHERE archived_at IS NULL' : '';
+  return db.prepare(`SELECT id, goal, preset_name, repo_root, status, halted_reason, ${selectArchived}, created_at, updated_at
+    FROM swarms ${where} ORDER BY (status = 'ACTIVE') DESC, updated_at DESC, rowid DESC LIMIT ?`).all(limit)
+    .map(row => ({
+      id: String(row.id),
+      goal: String(row.goal ?? ''),
+      preset_name: String(row.preset_name ?? ''),
+      repo_root: String(row.repo_root ?? ''),
+      status: String(row.status),
+      halted_reason: row.halted_reason === null ? null : String(row.halted_reason),
+      archived_at: row.archived_at === null ? null : String(row.archived_at),
+      created_at: String(row.created_at ?? ''),
+      updated_at: String(row.updated_at ?? ''),
+    }));
+}
+
+export function archiveSwarm(db: DatabaseSync, swarmId: string, archived = true) {
+  return immediate(db, () => {
+    const swarm = getSwarm(db, swarmId);
+    if (archived && swarm.status === 'ACTIVE') {
+      throw new BoardError('SWARM_ACTIVE', 'Cannot archive an ACTIVE swarm; finish or halt it first');
+    }
+    const archivedAt = archived ? new Date().toISOString() : null;
+    db.prepare(`UPDATE swarms SET archived_at = ?, updated_at = ${now} WHERE id = ?`).run(archivedAt, swarmId);
+    return { swarm_id: swarmId, archived, archived_at: archivedAt };
+  });
+}
+
+export function cleanupArchivedSwarms(db: DatabaseSync) {
+  return immediate(db, () => {
+    if (!hasSwarmsColumn(db, 'archived_at')) return { deleted_swarms: [] as string[], skipped: [] as Array<{ swarm_id: string; reason: string }> };
+    const candidates = db.prepare(`SELECT id, status FROM swarms WHERE archived_at IS NOT NULL AND status IN ('COMPLETED', 'FAILED')`).all();
+    const deleted_swarms: string[] = [];
+    const skipped: Array<{ swarm_id: string; reason: string }> = [];
+    for (const row of candidates) {
+      const id = String(row.id);
+      const open = db.prepare(`SELECT COUNT(*) AS n FROM members WHERE swarm_id = ? AND (worktree_path IS NOT NULL OR branch_name IS NOT NULL)`).get(id);
+      if (Number(open?.n ?? 0) > 0) {
+        skipped.push({ swarm_id: id, reason: '存在未清理的 Worktree 或分支引用' });
+        continue;
+      }
+      db.prepare('DELETE FROM swarms WHERE id = ?').run(id);
+      deleted_swarms.push(id);
+    }
+    return { deleted_swarms, skipped };
+  });
 }

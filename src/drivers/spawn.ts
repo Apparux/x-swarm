@@ -5,6 +5,7 @@ import { DriverError, X_SWARM_COORDINATOR_TOOLS, X_SWARM_TOOLS, mcpEnv } from '.
 import type {
   AgentDriver, AgentRunRequest, AgentRunResult, DriverMode, DriverTiming, EffortLevel, McpBinding, NonFatalToolError, SpawnResult,
 } from './types.ts';
+import type { TokenUsage } from './usage.ts';
 import { extractActivityFromLine, extractSessionIdFromLine } from './activity.ts';
 
 export type { SpawnResult };
@@ -224,12 +225,13 @@ export function sessionId(value: unknown) {
 }
 
 export async function runAgent(driver: AgentDriver, req: AgentRunRequest,
-  parse: (stdout: string) => { sessionId: string; text: string; nonFatalToolErrors?: NonFatalToolError[] },
+  parse: (stdout: string) => { sessionId: string; text: string; nonFatalToolErrors?: NonFatalToolError[]; usage?: TokenUsage },
   env: NodeJS.ProcessEnv = process.env): Promise<AgentRunResult> {
   const { args, spawnCwd } = driver.buildArgs(req);
   let reportedSession = false;
-  const onLine = req.onActivity || req.onSessionId
+  const onLine = req.onActivity || req.onSessionId || req.onStdoutLine
     ? (line: string) => {
+        if (req.onStdoutLine) req.onStdoutLine(line);
         if (req.onSessionId && !reportedSession) {
           const sid = extractSessionIdFromLine(driver.name, line);
           if (sid) {

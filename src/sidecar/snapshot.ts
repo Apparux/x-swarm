@@ -3,12 +3,18 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from '../vendor/zod.mjs';
-import { addMember, appendEvent, BoardError, DEFAULT_BREAKER_LIMIT, extractMentions, getFinalAuditApprovalState, getMember, getSwarmBreakerLimits, immediate, listMemberIds, now, removeMember, requireActive, switchMember, type ToolContext } from '../db/board.ts';
+import {
+  addMember, appendEvent, archiveSwarm, BoardError, cleanupArchivedSwarms, DEFAULT_BREAKER_LIMIT, extractMentions,
+  getFinalAuditApprovalState, getMember, getSwarmBreakerLimits, immediate, listMemberIds, listSwarms, now,
+  removeMember, requireActive, summarizeSwarmUsage, switchMember, type SwarmUsageSummary, type ToolContext,
+} from '../db/board.ts';
 import { readLastRunRecord, readMemberActivity, statActivityRev, statLastRunRev } from '../drivers/activity.ts';
 import { diagnoseDriverError, formatFriendlyError, isErrorDiagnosis } from '../drivers/diagnostics.ts';
+import { readMemberTranscript, type TranscriptKind } from '../drivers/transcript.ts';
 import { schemas } from '../mcp/tools.ts';
 import { profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
+import { readWakeHealth, type WakeHealth } from '../orchestrator/wake-queue.ts';
 
 export type Selection = { roots: string[]; swarmId?: string };
 type Row = Record<string, SQLOutputValue>;
@@ -30,6 +36,21 @@ export type MemberLastError = {
   raw_excerpt: string;
 };
 
+export type AttentionItem = {
+  id: string;
+  severity: 'error' | 'warn' | 'info';
+  title: string;
+  detail: string;
+  target_tab?: number;
+  target_member?: string;
+};
+
+export type ScopeConflict = {
+  path_a: string;
+  path_b: string;
+  members: [string, string];
+};
+
 type SnapshotView = {
   empty: false;
   reason: null;
@@ -37,10 +58,21 @@ type SnapshotView = {
   version: string;
   swarm: Row;
   members: Array<Row & { activity: ReturnType<typeof readMemberActivity>; last_error: MemberLastError | null }>;
-  plan: { status: string; error: string | null; updated_at: string | null; data: ReturnType<typeof planSchema.parse> | null };
+  plan: {
+    status: string;
+    error: string | null;
+    updated_at: string | null;
+    data: ReturnType<typeof planSchema.parse> | null;
+    scope_conflicts: ScopeConflict[];
+    dag_warnings: string[];
+  };
   counts: Record<string, SQLOutputValue | number>;
   stage: { current: string; pre_audit_approved: boolean; final_audit_approved: boolean; open_worktrees: number };
   circuit_breaker: { limit: number; halted: boolean; halted_reason: SQLOutputValue; stages: Array<{ stage: string; rounds: SQLOutputValue[]; accept_fix_rounds: number; limit: number; remaining_rounds: number; approved: boolean }> };
+  usage: SwarmUsageSummary;
+  wake_health: WakeHealth;
+  attention: AttentionItem[];
+  swarms: ReturnType<typeof listSwarms>;
 };
 
 type CachedProbe = {
@@ -122,11 +154,86 @@ function locate(roots: string[], write = false) {
 }
 
 const text = z.string(), member = text.regex(memberIdPattern);
-const planSchema = z.strictObject({
-  goal: z.strictObject({ title: text, line: text.optional() }), tasks: z.record(member, text),
-  threads: z.array(z.strictObject({ id: text, title: text, goal: text.optional(), tasks: z.array(member) })).min(1).max(6),
+const relPathSchema = z.string().min(1).max(240).refine(value => {
+  if (value.trim() !== value) return false;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith('/') || value.startsWith('\\') || /^[a-zA-Z]:/.test(value)) return false;
+  const parts = value.replace(/\\/g, '/').split('/');
+  return !parts.some(seg => seg === '..' || seg === '');
+}, 'Expected workspace-relative path');
+const taskMetaSchema = z.strictObject({
+  blocked_by: z.array(member).max(32).optional(),
+  owned_paths: z.array(relPathSchema).max(64).optional(),
+  artifact_paths: z.array(relPathSchema).max(8).optional(),
+  status: z.enum(['pending', 'in_progress', 'done', 'blocked']).optional(),
 });
-const missing = { status: 'missing', error: null, updated_at: null, data: null, raw: null };
+const planSchema = z.strictObject({
+  goal: z.strictObject({ title: text, line: text.optional() }),
+  tasks: z.record(member, text),
+  threads: z.array(z.strictObject({ id: text, title: text, goal: text.optional(), tasks: z.array(member) })).min(1).max(6),
+  task_meta: z.record(member, taskMetaSchema).optional(),
+});
+
+function normalizeScope(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function analyzePlan(data: ReturnType<typeof planSchema.parse> | null): { scope_conflicts: ScopeConflict[]; dag_warnings: string[] } {
+  const scope_conflicts: ScopeConflict[] = [];
+  const dag_warnings: string[] = [];
+  if (!data?.task_meta) return { scope_conflicts, dag_warnings };
+  const entries = Object.entries(data.task_meta);
+  const known = new Set([...Object.keys(data.tasks), ...entries.map(([k]) => k)]);
+
+  for (let i = 0; i < entries.length; i++) {
+    const [mA, metaA] = entries[i];
+    const pathsA = (metaA.owned_paths ?? []).map(normalizeScope).filter(Boolean);
+    for (let j = i + 1; j < entries.length; j++) {
+      const [mB, metaB] = entries[j];
+      const pathsB = (metaB.owned_paths ?? []).map(normalizeScope).filter(Boolean);
+      for (const a of pathsA) {
+        for (const b of pathsB) {
+          if (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) {
+            scope_conflicts.push({ path_a: a, path_b: b, members: [mA, mB] });
+          }
+        }
+      }
+    }
+  }
+
+  for (const [mId, meta] of entries) {
+    for (const dep of meta.blocked_by ?? []) {
+      if (dep === mId) dag_warnings.push(`${mId} 不能依赖自身`);
+      else if (!known.has(dep)) dag_warnings.push(`${mId} 依赖的成员 ${dep} 未在 plan.json 中声明`);
+    }
+  }
+
+  // Cycle detection via DFS coloring (0=unvisited, 1=visiting, 2=done).
+  const color = new Map<string, number>();
+  const dfs = (node: string): boolean => {
+    const c = color.get(node) ?? 0;
+    if (c === 1) return true;
+    if (c === 2) return false;
+    color.set(node, 1);
+    for (const dep of data.task_meta?.[node]?.blocked_by ?? []) {
+      if (dfs(dep)) return true;
+    }
+    color.set(node, 2);
+    return false;
+  };
+  for (const [mId] of entries) {
+    if ((color.get(mId) ?? 0) === 0 && dfs(mId)) {
+      dag_warnings.push(`检测到 blocked_by 循环依赖（涉及 ${mId}）`);
+      break;
+    }
+  }
+  return { scope_conflicts, dag_warnings };
+}
+
+const missing = {
+  status: 'missing', error: null, updated_at: null, data: null, raw: null,
+  scope_conflicts: [] as ScopeConflict[], dag_warnings: [] as string[],
+};
 function readPlan(path: string, createdAt: number) {
   let raw = null, updated_at = null;
   try {
@@ -141,8 +248,10 @@ function readPlan(path: string, createdAt: number) {
     finally { closeSync(fd); }
     if (n > 65536) return { ...missing, updated_at, status: 'too_large', error: 'plan.json exceeds 64 KiB' };
     raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, n));
-    return { status: 'ok', error: null, updated_at, raw, data: planSchema.parse(JSON.parse(raw)) };
-  } catch { return { status: 'invalid', error: 'Invalid plan.json', updated_at, raw, data: null }; }
+    const data = planSchema.parse(JSON.parse(raw));
+    const { scope_conflicts, dag_warnings } = analyzePlan(data);
+    return { status: 'ok', error: null, updated_at, raw, data, scope_conflicts, dag_warnings };
+  } catch { return { status: 'invalid', error: 'Invalid plan.json', updated_at, raw, data: null, scope_conflicts: [], dag_warnings: [] }; }
 }
 
 const latest = 'ORDER BY updated_at DESC, rowid DESC LIMIT 1';
@@ -170,7 +279,7 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
     if (view === 'messages') return { ...base, events: [], verdicts: [], blind_groups: [], next_after_id: after, truncated: false };
     if (view === 'raw') return { ...base, tables: null, plan: missing, truncated: false };
     return { empty: true, reason, repo_root, version: 'empty', swarm: null, stage: null, members: [], circuit_breaker: null,
-      counts: { events: 0, verdicts: 0, blind_locked: 0, working: 0 }, plan: { status: 'missing', error: null, updated_at: null, data: null } };
+      counts: { events: 0, verdicts: 0, blind_locked: 0, working: 0 }, plan: { status: 'missing', error: null, updated_at: null, data: null }, swarms: [] };
   };
   if (!file) return empty(repo_root ? 'NO_BOARD' : 'NO_WORKSPACE');
   const cacheKey = `${repo_root}\0${swarmId ?? ''}`;
@@ -254,9 +363,14 @@ export function readView({ roots, swarmId }: Selection, view: 'snapshot' | 'vers
     })) as Array<Row & { activity: ReturnType<typeof readMemberActivity>; last_error: MemberLastError | null }>;
     const counts = db.prepare(`SELECT (SELECT count(*) FROM board_events WHERE swarm_id=?) events,
       (SELECT count(*) FROM audit_verdicts WHERE swarm_id=?) verdicts`).get(id, id);
+    const prog = progress(db, id, swarm, members.filter(m => m.worktree_path !== null).length);
+    const usage = summarizeSwarmUsage(db, id, typeof swarm.config_json === 'string' ? swarm.config_json : null);
+    const wake_health = readWakeHealth({ repoRoot: repo_root!, swarmId: id });
+    const attention = buildAttention({ swarm, members, stage: prog.stage, circuit_breaker: prog.circuit_breaker, plan: overview, usage });
+    const swarms = listSwarms(db, { includeArchived: true, limit: 30 }).filter(s => s.repo_root === repo_root);
     const snap: SnapshotView = { ...base, repo_root: repo_root!, swarm, members, plan: overview,
       counts: { ...(counts as Row), blind_locked: rev.locked, working: members.filter(m => m.status === 'working').length },
-      ...progress(db, id, swarm, members.filter(m => m.worktree_path !== null).length) };
+      ...prog, usage, wake_health, attention, swarms };
     entry.snapshot = snap;
     return snap;
   } catch (e) {
@@ -458,6 +572,274 @@ export function summarizeWorkspaces(roots: string[]) {
   }
   out.sort((a, b) => Number(b.active) - Number(a.active) || (b.updated_at ?? '').localeCompare(a.updated_at ?? ''));
   return out;
+}
+
+function buildAttention(params: {
+  swarm: Row;
+  members: Array<Row & { last_error: MemberLastError | null }>;
+  stage: SnapshotView['stage'];
+  circuit_breaker: SnapshotView['circuit_breaker'];
+  plan: SnapshotView['plan'];
+  usage: SwarmUsageSummary;
+}): AttentionItem[] {
+  const items: AttentionItem[] = [];
+  const { swarm, members, stage, circuit_breaker, plan, usage } = params;
+  const swarmId = String(swarm.id);
+  if (circuit_breaker.halted) {
+    items.push({
+      id: `halted:${swarmId}`,
+      severity: 'error',
+      title: 'Swarm 已触发熔断暂停',
+      detail: String(circuit_breaker.halted_reason ?? '达到阶段 ACCEPT_FIX 上限，请人工拍板'),
+      target_tab: 0,
+    });
+  }
+  for (const m of members) {
+    if (m.status !== 'error') continue;
+    const memberId = String(m.member_id);
+    items.push({
+      id: `member_error:${swarmId}:${memberId}:${m.last_error?.finished_at ?? 'err'}`,
+      severity: 'error',
+      title: `成员 ${memberId} 执行异常`,
+      detail: m.last_error?.summary || '执行异常中断，请查看成员详情与重试建议',
+      target_tab: 2,
+      target_member: memberId,
+    });
+  }
+  if (plan.scope_conflicts.length > 0) {
+    items.push({
+      id: `scope_conflict:${swarmId}:${plan.scope_conflicts.length}`,
+      severity: 'warn',
+      title: `检测到 ${plan.scope_conflicts.length} 处 owned_paths 写域重叠`,
+      detail: plan.scope_conflicts.slice(0, 3).map(c => `${c.members[0]} ↔ ${c.members[1]} (${c.path_a})`).join('；'),
+      target_tab: 0,
+    });
+  }
+  if (plan.dag_warnings.length > 0) {
+    items.push({
+      id: `dag_warn:${swarmId}:${plan.dag_warnings.length}`,
+      severity: 'warn',
+      title: 'plan.json 依赖图告警',
+      detail: plan.dag_warnings.slice(0, 2).join('；'),
+      target_tab: 0,
+    });
+  }
+  if (usage.budget.tokens_exceeded || usage.budget.cost_exceeded) {
+    items.push({
+      id: `budget:${swarmId}:${usage.budget.tokens_exceeded ? 'tok' : ''}:${usage.budget.cost_exceeded ? 'usd' : ''}`,
+      severity: 'warn',
+      title: '已超出预算上限提醒',
+      detail: `已用 ${usage.total_tokens} tokens${usage.cost_usd !== null ? ` / $${usage.cost_usd.toFixed(4)}` : ''}`,
+      target_tab: 0,
+    });
+  }
+  if (stage.current === 'READY_TO_FINISH' && swarm.status === 'ACTIVE') {
+    items.push({
+      id: `ready_finish:${swarmId}`,
+      severity: 'info',
+      title: '两阶段审计已放行，待合入并完成收尾',
+      detail: stage.open_worktrees > 0 ? `仍有 ${stage.open_worktrees} 个 Worktree 待确认合入并执行 swarm_finish` : '请核对回归结果并调用 swarm_finish',
+      target_tab: stage.open_worktrees > 0 ? 4 : 0,
+    });
+  }
+  return items;
+}
+
+export function listRepoSwarms({ roots }: Selection, includeArchived = false) {
+  const { root: repo_root, file, wal } = locate(roots);
+  if (!file) return { empty: true, repo_root, swarms: [] as ReturnType<typeof listSwarms> };
+  const db = new DatabaseSync(wal ? file : `${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 500; BEGIN');
+    return { empty: false, repo_root, swarms: listSwarms(db, { includeArchived }) };
+  } catch (e) {
+    if (e instanceof Error && e.message === 'no such table: swarms') return { empty: true, repo_root, swarms: [] };
+    throw boardError(e);
+  } finally { db.close(); }
+}
+
+function invalidateProbeCache(repoRoot: string) {
+  for (const key of probeCache.keys()) {
+    if (key.startsWith(`${repoRoot}\0`)) probeCache.delete(key);
+  }
+}
+
+export function archiveRepoSwarm(input: unknown) {
+  const parsed = z.object({ repo_root: text, swarm_id: text, archived: z.boolean().default(true) }).parse(input);
+  const { root, file } = locate([parsed.repo_root], true);
+  if (!file || !root) throw new BoardError('UNKNOWN_SWARM', 'Missing board or repository');
+  const db = openExistingBoardDb(file);
+  try {
+    const res = archiveSwarm(db, parsed.swarm_id, parsed.archived);
+    invalidateProbeCache(root);
+    return { root, result: res };
+  } catch (e) {
+    throw boardError(e);
+  } finally { db.close(); }
+}
+
+export async function cleanupRepoSwarms(input: unknown) {
+  const parsed = z.object({ repo_root: text }).parse(input);
+  const { root, file } = locate([parsed.repo_root], true);
+  if (!file || !root) throw new BoardError('UNKNOWN_SWARM', 'Missing board or repository');
+  const { gcStaleWorktrees } = await import('../orchestrator/worktree.ts');
+  const gc = await gcStaleWorktrees(root);
+  const db = openExistingBoardDb(file);
+  try {
+    const cleaned = cleanupArchivedSwarms(db);
+    invalidateProbeCache(root);
+    return { root, result: { ...cleaned, gc } };
+  } catch (e) {
+    throw boardError(e);
+  } finally { db.close(); }
+}
+
+export function readTranscriptView({ roots, swarmId }: Selection, params = new URLSearchParams()) {
+  const memberId = params.get('member_id')?.trim() ?? '';
+  if (!memberIdPattern.test(memberId)) throw invalid('Invalid member_id');
+  const limitRaw = params.get('limit');
+  const limit = limitRaw ? Number(limitRaw) : 60;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw invalid('Invalid limit');
+  const afterRaw = params.get('after_index');
+  const beforeRaw = params.get('before_index');
+  const kindRaw = params.get('kind');
+  const validKinds = new Set(['system', 'thinking', 'tool_call', 'tool_result', 'assistant', 'error']);
+  const kind = kindRaw && validKinds.has(kindRaw) ? (kindRaw as TranscriptKind) : undefined;
+  const tail = params.get('tail') !== '0';
+
+  const { root: repo_root, file, wal } = locate(roots);
+  if (!file || !repo_root) return { empty: true, repo_root, swarm_id: null, member_id: memberId, entries: [], total: 0, next_after_index: -1, has_more: false };
+  const db = new DatabaseSync(wal ? file : `${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
+  let id: string | null = null;
+  let blindLocked = false;
+  try {
+    db.exec('PRAGMA busy_timeout = 500; BEGIN');
+    const rev = swarmId === undefined ? db.prepare(`${revision} ${latest}`).get() : db.prepare(`${revision} WHERE id=?`).get(swarmId);
+    if (!rev || rev.repo_root !== repo_root) return { empty: true, repo_root, swarm_id: null, member_id: memberId, entries: [], total: 0, next_after_index: -1, has_more: false };
+    id = String(rev.id);
+    const blindRow = db.prepare(`SELECT 1 FROM board_events WHERE swarm_id = ? AND sender_id = ? AND event_type = 'blind_draft' AND blind_locked = 1 LIMIT 1`).get(id, memberId);
+    blindLocked = Boolean(blindRow);
+  } finally { db.close(); }
+
+  if (blindLocked) {
+    return {
+      empty: false, repo_root, swarm_id: id, member_id: memberId, blind_redacted: true,
+      entries: [{ idx: 0, ts: new Date().toISOString(), run_id: '', kind: 'system', title: 'Blind locked', text: '该成员存在未开牌盲思草案，开牌前已脱敏隐藏执行流。' }],
+      total: 1, next_after_index: 0, has_more: false,
+    };
+  }
+  const res = readMemberTranscript(repo_root, id!, memberId, {
+    afterIndex: afterRaw !== null ? Number(afterRaw) : undefined,
+    beforeIndex: beforeRaw !== null ? Number(beforeRaw) : undefined,
+    tail,
+    limit,
+    kind,
+  });
+  return { empty: false, repo_root, swarm_id: id, member_id: memberId, blind_redacted: false, ...res };
+}
+
+function readMemberOwnedPathsFromPlan(repoRoot: string, memberId: string): string[] | undefined {
+  try {
+    const planPath = join(repoRoot, '.x-swarm', 'plan.json');
+    const info = stat(planPath);
+    if (!info?.isFile() || info.nlink !== 1 || info.size > 65536) return undefined;
+    const parsed = JSON.parse(readFileSync(planPath, 'utf8'));
+    const raw = parsed?.task_meta?.[memberId]?.owned_paths;
+    if (!Array.isArray(raw)) return undefined;
+    return raw.filter((x: unknown): x is string => typeof x === 'string' && Boolean(x.trim()));
+  } catch {
+    return undefined;
+  }
+}
+
+export async function preflightSwarmWorktree(input: unknown) {
+  const parsed = z.object({ repo_root: text, swarm_id: text.optional(), member_id: text.regex(memberIdPattern) }).parse(input);
+  const { root, file, wal } = locate([parsed.repo_root]);
+  if (!file || !root) throw new BoardError('UNKNOWN_SWARM', 'Missing board or repository');
+  const db = new DatabaseSync(wal ? file : `${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
+  let swarmId: string, baseCommit: string, wtPath: string | null, branchName: string;
+  try {
+    db.exec('PRAGMA busy_timeout = 500; BEGIN');
+    const rev = parsed.swarm_id === undefined ? db.prepare(`${revision} ${latest}`).get() : db.prepare(`${revision} WHERE id=?`).get(parsed.swarm_id);
+    if (!rev || rev.repo_root !== root) throw new BoardError('UNKNOWN_SWARM', 'No swarm');
+    swarmId = String(rev.id);
+    const swarmRow = db.prepare('SELECT base_commit FROM swarms WHERE id = ?').get(swarmId)!;
+    baseCommit = String(swarmRow.base_commit);
+    const memberRow = getMember(db, swarmId, parsed.member_id);
+    if (!memberRow.branch_name) throw new BoardError('NO_WORKTREE', `Member ${parsed.member_id} has no bound worktree branch`);
+    wtPath = memberRow.worktree_path;
+    branchName = memberRow.branch_name;
+  } finally { db.close(); }
+  const { preflightWorktreeMerge } = await import('../orchestrator/worktree.ts');
+  const result = await preflightWorktreeMerge({
+    repoRoot: root,
+    swarmId,
+    memberId: parsed.member_id,
+    worktreePath: wtPath,
+    branchName,
+    baseCommit,
+    ownedPaths: readMemberOwnedPathsFromPlan(root, parsed.member_id),
+  });
+  return { root, result };
+}
+
+export async function mergeSwarmWorktree(input: unknown) {
+  const parsed = z.object({
+    repo_root: text,
+    swarm_id: text.optional(),
+    member_id: text.regex(memberIdPattern),
+    strategy: z.enum(['merge', 'squash']),
+    confirmation_token: text,
+  }).parse(input);
+  const { root, file } = locate([parsed.repo_root], true);
+  if (!file || !root) throw new BoardError('UNKNOWN_SWARM', 'Missing board or repository');
+  const db = new DatabaseSync(file, { readOnly: true });
+  let swarmId: string, baseCommit: string, wtPath: string | null, branchName: string;
+  try {
+    db.exec('PRAGMA busy_timeout = 500; BEGIN');
+    const rev = parsed.swarm_id === undefined ? db.prepare(`${revision} ${latest}`).get() : db.prepare(`${revision} WHERE id=?`).get(parsed.swarm_id);
+    if (!rev || rev.repo_root !== root) throw new BoardError('UNKNOWN_SWARM', 'No swarm');
+    swarmId = String(rev.id);
+    const swarmRow = db.prepare('SELECT base_commit FROM swarms WHERE id = ?').get(swarmId)!;
+    baseCommit = String(swarmRow.base_commit);
+    const memberRow = getMember(db, swarmId, parsed.member_id);
+    if (!memberRow.branch_name) throw new BoardError('NO_WORKTREE', `Member ${parsed.member_id} has no bound worktree branch`);
+    wtPath = memberRow.worktree_path;
+    branchName = memberRow.branch_name;
+  } finally { db.close(); }
+  const { mergeWorktreeBranch } = await import('../orchestrator/worktree.ts');
+  const result = await mergeWorktreeBranch({
+    repoRoot: root,
+    swarmId,
+    memberId: parsed.member_id,
+    worktreePath: wtPath,
+    branchName,
+    baseCommit,
+    strategy: parsed.strategy,
+    confirmationToken: parsed.confirmation_token,
+    ownedPaths: readMemberOwnedPathsFromPlan(root, parsed.member_id),
+  });
+  return { root, result };
+}
+
+export async function gcSwarmWorktrees(input: unknown) {
+  const parsed = z.object({ repo_root: text }).parse(input);
+  const raw = parsed.repo_root.trim();
+  if (!isAbsolute(raw) || raw.includes('\0') || raw.split('/').includes('..')) {
+    throw invalid('Invalid workspace path');
+  }
+  let root: string;
+  try {
+    root = realpathSync(raw);
+  } catch {
+    throw invalid('Repository directory not found');
+  }
+  const gitMarker = stat(join(root, '.git'));
+  if (!stat(root)?.isDirectory() || !(gitMarker?.isDirectory() || gitMarker?.isFile())) {
+    throw invalid('Expected a Git repository root');
+  }
+  const { gcStaleWorktrees } = await import('../orchestrator/worktree.ts');
+  return { root, result: await gcStaleWorktrees(root) };
 }
 
 export function removeSwarmMember(input: unknown) {

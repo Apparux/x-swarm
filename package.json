@@ -5,6 +5,8 @@
   "scripts": {
     "test": "node --test tests/*.test.ts",
     "smoke": "node scripts/smoke-test.ts",
+    "smoke:ui": "node scripts/smoke-sidecar-ui.mjs",
+    "verify:mcp": "node scripts/verify-mcp.mjs",
     "coordinate": "node src/orchestrator/coordinator.ts",
     "typecheck": "tsc --noEmit"
   },

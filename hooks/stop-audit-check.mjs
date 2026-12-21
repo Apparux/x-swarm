@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 const allow = { decision: 'allow' };
@@ -122,6 +123,29 @@ function inspect(path) {
   } finally { db.close(); }
 }
 
+function isHealthyWakeConsumer(xSwarmDir, swarmId, conversationId) {
+  if (typeof conversationId !== 'string' || !conversationId) return false;
+  try {
+    const leadFile = join(xSwarmDir, 'wake', 'lead.json');
+    const leadInfo = stat(leadFile);
+    if (!leadInfo?.isFile() || leadInfo.nlink !== 1 || leadInfo.size > 4096) return false;
+    const lead = JSON.parse(readFileSync(leadFile, 'utf8'));
+    if (lead?.swarm_id !== swarmId || lead?.conversation_id !== conversationId) return false;
+    const wakeDir = process.env.X_SWARM_WAKE_DIR || join(homedir(), '.gemini', 'config', 'x-swarm', 'wake');
+    const stateFile = join(wakeDir, 'consumer-state.json');
+    const stateInfo = stat(stateFile);
+    if (!stateInfo?.isFile() || stateInfo.nlink !== 1 || stateInfo.size > 256 * 1024) return false;
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    if (state?.stopped_at !== null || state?.agentapi_available !== true) return false;
+    const hb = Date.parse(String(state?.heartbeat_at ?? ''));
+    if (!Number.isFinite(hb) || Date.now() - hb > 10_000) return false;
+    if (typeof state?.pid !== 'number' || !Number.isInteger(state.pid) || state.pid <= 0) return false;
+    return isProcessAlive(state.pid);
+  } catch {
+    return false;
+  }
+}
+
 function stop({ cwd, workspacePaths, terminationReason, conversationId, continuationActive }) {
   if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return allow;
   const primary = boardPath(cwd);
@@ -154,6 +178,9 @@ function stop({ cwd, workspacePaths, terminationReason, conversationId, continua
   if (workingRows.length) {
     const inspected = workingRows.map(row => inspectWorkingMember(dirname(path), swarm.id, row));
     const live = inspected.filter(m => m.alive);
+    if (live.length === inspected.length && isHealthyWakeConsumer(dirname(path), swarm.id, conversationId)) {
+      return allow;
+    }
     const labels = inspected.map(m => {
       if (!m.alive) return `${m.member_id}（进程已退出，疑似异常中断）`;
       const meta = [];

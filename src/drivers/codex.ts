@@ -7,6 +7,7 @@ import {
   type AgentDriver, type AgentRunRequest, type AgentRunResult, type NonFatalToolError,
 } from './types.ts';
 import { runAgent, sessionId as requireId } from './spawn.ts';
+import { extractCodexUsage } from './usage.ts';
 import { resolveWorktreeGitWritablePaths } from './worktree-git.ts';
 
 export { resolveWorktreeGitWritablePaths };
@@ -315,7 +316,7 @@ export async function detectCodexSandboxCapability(
   return task;
 }
 
-export function parseCodex(stdout: string) {
+export function parseCodex(stdout: string, model?: string | null) {
   let sessionId: unknown;
   let last = '', final: string | undefined;
   const nonFatalToolErrors: NonFatalToolError[] = [];
@@ -357,7 +358,13 @@ export function parseCodex(stdout: string) {
   if (nonFatalToolErrors.length > 0 && (!text.trim() || hasUnrecoveredToolError)) {
     throw new Error(`Codex mcp_tool_call failed without recovery: ${lastToolError || 'mcp_tool_call failed'}`);
   }
-  return { sessionId: resolvedSessionId, text, ...(nonFatalToolErrors.length > 0 ? { nonFatalToolErrors } : {}) };
+  const usage = extractCodexUsage(stdout, model);
+  return {
+    sessionId: resolvedSessionId,
+    text,
+    ...(nonFatalToolErrors.length > 0 ? { nonFatalToolErrors } : {}),
+    ...(usage ? { usage } : {}),
+  };
 }
 
 export function buildCodexArgs(
@@ -509,7 +516,7 @@ export const codexDriver: AgentDriver = {
             verifyTmpDir,
           }),
         };
-        return runAgent(runner, req, parseCodex, spawnEnv);
+        return runAgent(runner, req, stdout => parseCodex(stdout, req.model), spawnEnv);
       };
 
       try {

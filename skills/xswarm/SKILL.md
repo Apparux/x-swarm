@@ -69,3 +69,10 @@ disable-model-invocation: true
 ## 任一阶段 HALTED：立即交还用户
 
 同阶段 `ACCEPT_FIX` 达到该阶段不同轮次上限即熔断（默认 `3` 轮；复杂预审或终审可在 `swarm_init` 按需配置 `pre_audit_max_rounds` / `final_audit_max_rounds`，范围 `1..10`，但真实缺陷熔断严禁绕过）。见 `halted: true` 或 `HALTED` 立即停止派单与写入，不轮询、不再消耗子代理配额。只读 `board_read`、`swarm_status` 汇总多轮分歧、分支和剩余风险。请用户决定：① 拍板后人工重置或新开一轮；② 人工恢复或新建后按指示 `switch_member` 换人重做；③ 放弃并授权人工清理。等待决定，不把熔断当完成。新建写成员 Worktree 按 Swarm 隔离在 `.x-swarm/wt/<swarm_id>/<member_id>`（兼容存量 `.x-swarm/wt/<member_id>` 绑定），因此 `HALTED` 保留的 Worktree 不会阻塞新 Swarm 复派同名成员。
+
+## 体检、冲突预检、自动唤醒与结构化产物
+
+- **一键体检（`swarm_doctor`）**：可在建队前或排障时调用，只读检查 Node/Git（含 `merge-tree --write-tree`）、插件清单一致性、三家 CLI 与 Codex 沙箱模式（`v2`/`legacy`）、SQLite `quick_check`、Worktree 残留与唤醒通道；右侧栏「体检」支持白名单安全修复（刷新模型缓存、安全 GC 已合入残留 Worktree、清理失效工作区记录）。
+- **非破坏性冲突预检（`worktree_preflight`）**：合入前可先调 `worktree_preflight(member_id=...)` 通过 `git merge-tree --write-tree` 预检冲突文件与越界文件（对照 `plan.json` 的 `task_meta.owned_paths`），零工作区污染。Sidecar `Diff` 页支持「冲突预检 → 确认 Squash/Merge 合入」与「安全清理残留」。
+- **可选 `agentapi` 主控自动唤醒（`swarm_bind_lead`）**：仅当 `swarm_status` / `swarm_wait` 返回 `wake_health.ready === true`（Sidecar 唤醒消费者心跳存活、`agentapi` 可用、且当前 Swarm 已绑定真实 Lead 对话 UUID）时，主控派完后台长任务才可结束回合等待自动唤醒；否则继续使用 `swarm_wait`。
+- **结构化产物与计划元数据**：`board_post` 支持可选 `artifact_paths`（最多 8 条工作区相对路径，自动去重、禁绝对路径与 `..`）。`.x-swarm/plan.json` 支持可选 `task_meta.<member_id>`（`blocked_by`、`owned_paths`、`artifact_paths`、`status`），看板自动告警写域重叠与循环依赖；`PreToolUse` 守卫 Hook 也会在 `ACTIVE` Swarm 下对主控直改业务文件及 Worktree 越界修改发出 `force_ask`。

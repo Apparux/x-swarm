@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS swarms (
                  CHECK (status IN ('ACTIVE', 'COMPLETED', 'HALTED', 'FAILED')),
   halted_reason  TEXT,
   config_json    TEXT,
+  archived_at    TEXT,
   created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -76,5 +77,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_blind_draft_member
   ON board_events (swarm_id, blind_group, sender_id)
   WHERE event_type = 'blind_draft';
 
+CREATE TABLE IF NOT EXISTS run_usage (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  swarm_id              TEXT NOT NULL REFERENCES swarms(id) ON DELETE CASCADE,
+  member_id             TEXT NOT NULL,
+  run_id                TEXT NOT NULL,
+  driver                TEXT NOT NULL,
+  model                 TEXT,
+  input_tokens          INTEGER NOT NULL DEFAULT 0,
+  output_tokens         INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+  cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens          INTEGER NOT NULL DEFAULT 0,
+  cost_usd              REAL,
+  cost_source           TEXT NOT NULL DEFAULT 'unavailable',
+  created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_verdicts_stage_round
   ON audit_verdicts (swarm_id, stage, round);
+
+CREATE INDEX IF NOT EXISTS idx_run_usage_swarm
+  ON run_usage (swarm_id, member_id);

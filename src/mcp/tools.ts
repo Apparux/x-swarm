@@ -17,13 +17,24 @@ const message = {
   round: round.default(1), metadata: z.record(z.string(), z.unknown()).optional(),
 };
 
+const relArtifactPathSchema = z.string().min(1).max(240).refine(value => {
+  if (value.trim() !== value) return false;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith('/') || value.startsWith('\\') || /^[a-zA-Z]:/.test(value)) return false;
+  const parts = value.replace(/\\/g, '/').split('/');
+  return !parts.some(seg => seg === '..' || seg === '');
+}, 'artifact_paths must be normalized workspace-relative file paths without ".." or control characters');
+
+const artifactPathsSchema = z.array(relArtifactPathSchema).max(8)
+  .transform(list => Array.from(new Set(list.map(p => p.replace(/\\/g, '/'))))).optional();
+
 export const schemas = {
   board_read: z.object({
     after_id: z.int().min(0).default(0), limit: z.int().min(1).max(200).default(20),
     max_bytes: z.int().min(1).max(262144).default(32768).transform(v => Math.max(1024, v)),
     stage: z.string().optional(), event_type: z.string().optional(),
   }),
-  board_post: z.object({ ...message, stage: z.string().default('default'), target_id: z.string().optional() }),
+  board_post: z.object({ ...message, stage: z.string().default('default'), target_id: z.string().optional(), artifact_paths: artifactPathsSchema }),
   blind_submit: z.object({ ...message, stage: z.string().default('blind'), blind_group: nonempty }),
   blind_reveal: z.object({
     blind_group: nonempty,
@@ -78,11 +89,20 @@ export async function callTool(ctx: ToolContext, name: string, args: unknown) {
     }
     switch (name) {
       case 'board_post': {
-        const { content, metadata, target_id, stage, round } = schemas.board_post.parse(args);
+        const { content, metadata, target_id, stage, round, artifact_paths } = schemas.board_post.parse(args);
         const mentions = extractMentions(content, listMemberIds(db, swarmId), callerId, target_id);
-        const payload = mentions.length ? { content, metadata, mentions } : { content, metadata };
+        const payload: Record<string, unknown> = { content };
+        if (metadata !== undefined) payload.metadata = metadata;
+        if (mentions.length) payload.mentions = mentions;
+        if (artifact_paths?.length) payload.artifact_paths = artifact_paths;
         const event = appendEvent(ctx, 'message', payload, { target_id: target_id ?? (mentions.length === 1 ? mentions[0] : undefined), stage, round });
-        return { ...event, swarm_id: swarmId, sender_id: callerId, target_id: target_id ?? (mentions.length === 1 ? mentions[0] : null), mentions, stage, round };
+        return {
+          ...event, swarm_id: swarmId, sender_id: callerId,
+          target_id: target_id ?? (mentions.length === 1 ? mentions[0] : null),
+          mentions,
+          ...(artifact_paths?.length ? { artifact_paths } : {}),
+          stage, round,
+        };
       }
       case 'blind_submit': {
         const { content, metadata, blind_group, stage, round } = schemas.blind_submit.parse(args);

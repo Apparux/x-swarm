@@ -439,7 +439,9 @@ function updateLive(mode = transport) {
   node.title = online ? `实时同步中（${mode}）` : text;
 }
 
-function connect(uris) {
+let pinnedSwarmId = null;
+function connect(uris, swarmIdOverride) {
+  if (swarmIdOverride !== undefined) pinnedSwarmId = swarmIdOverride || null;
   const q = new URLSearchParams();
   if (manualRepoRoot) q.set('repo_root', manualRepoRoot);
   else if (params.has('repo_root')) q.set('repo_root', params.get('repo_root'));
@@ -454,7 +456,8 @@ function connect(uris) {
     }
     if (!q.has('workspace') && isStandaloneTopWindow()) q.set('fallback', 'recent');
   }
-  if (params.has('swarm_id')) q.set('swarm_id', params.get('swarm_id'));
+  const activeSwarmOverride = pinnedSwarmId || params.get('swarm_id');
+  if (activeSwarmOverride) q.set('swarm_id', activeSwarmOverride);
   const queryStr = '?' + q;
   if (watch?.query === queryStr) return;
   watch?.stop();
@@ -606,6 +609,8 @@ function isActivityOnlyUpdate(prev, next) {
       || prev.stage?.open_worktrees !== next.stage?.open_worktrees) return false;
   if (JSON.stringify(prev.plan ?? null) !== JSON.stringify(next.plan ?? null)) return false;
   if (JSON.stringify(prev.circuit_breaker ?? null) !== JSON.stringify(next.circuit_breaker ?? null)) return false;
+  if (JSON.stringify(prev.usage ?? null) !== JSON.stringify(next.usage ?? null)) return false;
+  if (JSON.stringify(prev.attention ?? null) !== JSON.stringify(next.attention ?? null)) return false;
   const a = prev.members ?? [];
   const b = next.members ?? [];
   if (a.length !== b.length) return false;
@@ -757,6 +762,9 @@ function apply(data) {
       renderMembers();
     }
   }
+  renderAttentionBanner();
+  syncArchiveButton();
+  renderSwarmPicker();
   show(selected, reset);
 }
 
@@ -1980,6 +1988,12 @@ function renderOverview() {
       counts.blind_locked > 0 && styled('span', 'o2-pchip warn', el('i'), `${counts.blind_locked} 份隔离草案`),
       styled('span', 'o2-pchip', `${counts.events} 消息`),
       styled('span', 'o2-pchip', `${counts.verdicts} 裁决`),
+      state.usage?.total_tokens > 0 && styled(
+        'span',
+        `o2-pchip usage-chip${state.usage.budget?.tokens_exceeded || state.usage.budget?.cost_exceeded ? ' warn' : ''}`,
+        formatUsageBadge(state.usage),
+      ),
+      state.wake_health?.ready && styled('span', 'o2-pchip ok', el('i'), 'auto-wake'),
     ),
     stageTrack,
   );
@@ -2163,6 +2177,18 @@ function renderOverview() {
         if (beeApi?.createBeeSprite) chip.append(beeApi.createBeeSprite(id, beeApi.beePose(st)));
         chip.append(el('span', id));
         const taskText = plan.data?.tasks?.[id] || (m ? formatAgentSummary(m) : '未入队');
+        const meta = plan.data?.task_meta?.[id];
+        const conflictMembers = (plan.scope_conflicts ?? []).filter(c => c.members?.includes(id));
+        const metaChips = (meta?.blocked_by?.length || meta?.owned_paths?.length || meta?.artifact_paths?.length || conflictMembers.length)
+          ? styled(
+              'div',
+              'task-meta-chips',
+              ...(meta?.blocked_by?.length ? [styled('span', 'o2-mtag dep-tag', `依赖: ${meta.blocked_by.join(', ')}`)] : []),
+              ...(meta?.owned_paths ?? []).map(p => styled('span', `o2-mtag scope-tag${conflictMembers.length ? ' scope-conflict-tag' : ''}`, p)),
+              ...(conflictMembers.length ? [styled('span', 'o2-mtag scope-conflict-tag', `写域重叠 ${conflictMembers.length}`)] : []),
+              ...(meta?.artifact_paths ?? []).map(p => makeArtifactChip(p)),
+            )
+          : null;
         const li = styled(
           'li',
           m ? 'clickable' : '',
@@ -2172,6 +2198,7 @@ function renderOverview() {
             'o2-tmain',
             styled('div', 'o2-ttop', chip, styled('span', `o2-tstat ${st}`, st)),
             styled('span', 'o2-tt', taskText),
+            metaChips,
           ),
         );
         setVar(li, '--bee', col);
@@ -2481,6 +2508,9 @@ function buildMessageRow(e, memberIds, isFresh = false) {
       styled('pre', 'member-err-raw', diag.raw_excerpt),
     ));
   }
+  if (Array.isArray(p.artifact_paths) && p.artifact_paths.length) {
+    rowNode.append(styled('div', 'artifact-chips', ...p.artifact_paths.map(ap => makeArtifactChip(String(ap)))));
+  }
   if (isLong) {
     const moreBtn = btn(isOpen ? '收起' : '展开全文', 'msg-more');
     const toggleExpand = () => {
@@ -2491,12 +2521,17 @@ function buildMessageRow(e, memberIds, isFresh = false) {
       moreBtn.textContent = next ? '收起' : '展开全文';
     };
     moreBtn.onclick = ev => { ev.stopPropagation?.(); toggleExpand(); };
+    const maxBtn = btn('放大阅读', 'ghost-btn header-action');
+    maxBtn.onclick = ev => {
+      ev.stopPropagation?.();
+      openTextReader(`${e.sender_id} · event #${e.id} (${e.stage} R${e.round})`, text);
+    };
     rowNode.onclick = ev => {
       if (ev.target?.closest?.('button, a, details, summary, pre, code')) return;
       if (globalThis.getSelection?.()?.toString()) return;
       toggleExpand();
     };
-    rowNode.append(moreBtn);
+    rowNode.append(styled('div', 'msg-actions', moreBtn, maxBtn));
   }
   return rowNode;
 }
@@ -2786,6 +2821,9 @@ function buildMemberDrawer(m) {
     if (repo_root === state?.repo_root && swarm_id === state?.swarm?.id) showToast(message);
   };
   drawer.append(form);
+  const transcriptBtn = btn('查看执行流', 'ghost-btn header-action');
+  transcriptBtn.onclick = () => openTranscriptReader(m.member_id);
+  drawer.append(styled('div', 'form-actions', styled('span', 'form-note', '查看该成员的结构化工具调用与思考记录'), styled('span', 'spacer'), transcriptBtn));
 
   if (m.role === 'coordinator') {
     const runInput = Object.assign(styled('input', 'field-input'), {
@@ -2931,11 +2969,13 @@ function renderMembers(leavingEl = null) {
               )
             : styled('div', 'o2-merr', styled('div', 'o2-merr-sum', '执行异常中断（点击展开查看详情或重试）')))
         : null;
+      const memUsage = state.usage?.by_member?.[m.member_id];
       const tags = styled(
         'div',
         'o2-mtags',
         styled('span', `o2-mtag drv-${m.driver}`, formatAgentSummary(m)),
         styled('span', 'o2-mtag mode-tag', m.mode),
+        memUsage?.total_tokens > 0 && styled('span', 'o2-mtag usage-chip', `${formatTokens(memUsage.total_tokens)}${memUsage.cost_usd !== null ? ` · $${memUsage.cost_usd.toFixed(4)}` : ''}`),
         m.branch_name && styled('span', 'o2-mtag mono branch-line', m.branch_name),
       );
 
@@ -3261,13 +3301,37 @@ function renderDiffs() {
       details._diffMemberId = item.member_id;
       details.ontoggle = () => { diffDetailsOpen.set(item.member_id, Boolean(details.open)); };
       body.push(details);
+      const diffActions = styled('div', 'diff-actions');
+      const expandBtn = btn('放大阅读 Diff', 'ghost-btn header-action');
+      expandBtn.onclick = () => openTextReader(`Diff · ${item.member_id} (${item.branch_name || ''})`, item.diff);
+      diffActions.append(expandBtn);
       if (item.truncated && diffsMaxBytes < 262144) {
-        const more = btn('展开更大 Diff (256 KiB)', 'ghost-btn');
+        const more = btn('展开更大 Diff (256 KiB)', 'ghost-btn header-action');
         more.onclick = () => { diffsMaxBytes = 262144; loadDiffs(true); };
-        body.push(more);
+        diffActions.append(more);
       }
+      body.push(diffActions);
     } else if (!item.error) {
       body.push(styled('p', 'form-note', '相对基线暂无已跟踪文件 Diff。'));
+    }
+    if (item.branch_name) {
+      const preflightArea = styled('div', '');
+      const preflightBtn = btn('冲突预检', 'ghost-btn header-action');
+      preflightBtn.onclick = async () => {
+        preflightBtn.disabled = true;
+        try {
+          const rep = await request('/worktree/preflight', {
+            method: 'POST',
+            body: JSON.stringify({ repo_root: state.repo_root, swarm_id: state.swarm.id, member_id: item.member_id }),
+          });
+          renderPreflightBox(preflightArea, item.member_id, rep);
+        } catch (err) {
+          preflightArea.replaceChildren(styled('div', 'preflight-box', `预检失败：${err.message}`));
+        } finally {
+          preflightBtn.disabled = false;
+        }
+      };
+      body.push(styled('div', 'diff-actions', preflightBtn), preflightArea);
     }
     const card = styled('article', 'diff-card', ...body);
     setVar(card, '--bee', beeColor(item.member_id));
@@ -3278,6 +3342,364 @@ function renderDiffs() {
 
 $('diff-member').onchange = () => loadDiffs(true);
 $('diff-refresh').onclick = () => loadDiffs(true);
+const wtGcBtn = $('wt-gc-btn');
+if (wtGcBtn) {
+  wtGcBtn.onclick = async () => {
+    if (!state?.repo_root) return;
+    wtGcBtn.disabled = true;
+    try {
+      const res = await request('/worktree/gc', {
+        method: 'POST',
+        body: JSON.stringify({ repo_root: state.repo_root }),
+      });
+      showToast(`安全 GC：清理 ${res.removed?.length ?? 0} 个残留，保留 ${res.skipped?.length ?? 0} 个`);
+      loadDiffs(true);
+    } catch (err) {
+      showToast(`安全 GC 失败：${err.message}`);
+    } finally {
+      wtGcBtn.disabled = false;
+    }
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Absorbed UI helpers: Usage, Attention, Archive, Doctor, Reader      */
+/* ------------------------------------------------------------------ */
+const MUTED_ALERTS_KEY = 'xswarm:muted-alerts:v1';
+let readerMaximized = false;
+let transcriptCtx = null;
+
+function formatTokens(n) {
+  if (!Number.isFinite(n) || n <= 0) return '0 tok';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M tok`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K tok`;
+  return `${Math.round(n)} tok`;
+}
+
+function formatUsageBadge(usage) {
+  const parts = [formatTokens(usage.total_tokens)];
+  if (typeof usage.cache_hit_rate === 'number') parts.push(`Cache ${Math.round(usage.cache_hit_rate * 100)}%`);
+  if (typeof usage.cost_usd === 'number') parts.push(`~$${usage.cost_usd.toFixed(4)}`);
+  return parts.join(' · ');
+}
+
+function makeArtifactChip(relPath) {
+  const chip = styled('button', 'artifact-chip', `📄 ${relPath}`);
+  chip.type = 'button';
+  chip.title = `点击复制路径：${relPath}`;
+  chip.onclick = async ev => {
+    ev.stopPropagation?.();
+    try {
+      await navigator.clipboard.writeText(relPath);
+      showToast(`已复制产物路径：${relPath}`);
+    } catch {
+      showToast(relPath);
+    }
+  };
+  return chip;
+}
+
+function readMutedAlerts() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const parsed = JSON.parse(localStorage.getItem(MUTED_ALERTS_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string') : [];
+  } catch { return []; }
+}
+
+function writeMutedAlerts(ids) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(MUTED_ALERTS_KEY, JSON.stringify(ids.slice(-200)));
+  } catch { /* ignore storage quota errors */ }
+}
+
+function renderAttentionBanner() {
+  const banner = $('attention-banner');
+  if (!banner) return;
+  const items = Array.isArray(state?.attention) ? state.attention : [];
+  const activeIds = new Set(items.map(i => i.id));
+  // Auto-prune muted IDs whose condition cleared so future recurrences notify again.
+  const muted = readMutedAlerts().filter(id => activeIds.has(id));
+  writeMutedAlerts(muted);
+  const mutedSet = new Set(muted);
+  const visible = items.filter(i => !mutedSet.has(i.id));
+  if (!visible.length) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    return;
+  }
+  banner.hidden = false;
+  banner.replaceChildren(...visible.map(item => {
+    const actions = styled('div', 'attention-actions');
+    if (item.target_member || typeof item.target_tab === 'number') {
+      const goBtn = btn('查看', 'ghost-btn header-action');
+      goBtn.onclick = () => {
+        if (item.target_member) openMember(item.target_member);
+        else show(item.target_tab);
+      };
+      actions.append(goBtn);
+    }
+    const muteBtn = btn('静音', 'ghost-btn header-action');
+    muteBtn.onclick = () => {
+      const next = [...new Set([...readMutedAlerts(), item.id])];
+      writeMutedAlerts(next);
+      renderAttentionBanner();
+    };
+    actions.append(muteBtn);
+    return styled(
+      'div',
+      `attention-item ${item.severity || 'info'}`,
+      styled('div', 'attention-copy', el('b', item.title), el('p', item.detail)),
+      actions,
+    );
+  }));
+}
+
+function syncArchiveButton() {
+  const archiveBtn = $('archive-btn');
+  if (!archiveBtn) return;
+  const sw = state?.swarm;
+  if (!sw || sw.status === 'ACTIVE') {
+    archiveBtn.hidden = true;
+    return;
+  }
+  archiveBtn.hidden = false;
+  const isArchived = Boolean(sw.archived_at);
+  archiveBtn.textContent = isArchived ? '取消归档' : '归档';
+  archiveBtn.onclick = async () => {
+    archiveBtn.disabled = true;
+    try {
+      await request('/archive', {
+        method: 'POST',
+        body: JSON.stringify({ repo_root: state.repo_root, swarm_id: sw.id, archived: !isArchived }),
+      });
+      showToast(isArchived ? '已恢复显示该 Swarm' : '已归档该 Swarm');
+    } catch (err) {
+      showToast(`操作失败：${err.message}`);
+    } finally {
+      archiveBtn.disabled = false;
+    }
+  };
+}
+
+function renderSwarmPicker() {
+  const wrap = $('swarm-picker-wrap');
+  const sel = $('swarm-picker');
+  if (!wrap || !sel) return;
+  const repoRoot = state?.repo_root;
+  const items = Array.isArray(state?.swarms) ? state.swarms : [];
+  if (!repoRoot || items.length <= 1) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  sel.replaceChildren(...items.map(s => {
+    const label = `${s.archived_at ? '[归档] ' : ''}[${s.status}] ${(s.goal || s.id).slice(0, 22)}`;
+    return opt(label, s.id, s.goal || s.id);
+  }));
+  if (state?.swarm?.id) sel.value = state.swarm.id;
+  sel.onchange = () => {
+    if (!sel.value || !repoRoot) return;
+    manualRepoRoot = repoRoot;
+    connect(['file://' + repoRoot], sel.value);
+  };
+}
+
+function renderPreflightBox(container, memberId, rep) {
+  const lines = [
+    el('b', rep.can_merge ? '预检通过 · 无冲突，可手动确认合入' : '预检未通过 / 暂不可合入'),
+    el('p', `目标分支：${rep.target_branch || '-'} · 领先 ${rep.commits_ahead ?? 0} 个提交 · 改动 ${rep.changed_files?.length ?? 0} 个文件`),
+  ];
+  if (rep.conflict_files?.length) lines.push(styled('p', 'scope-conflict-tag', `冲突文件：${rep.conflict_files.join(', ')}`));
+  if (rep.out_of_scope_files?.length) lines.push(styled('p', 'scope-conflict-tag', `越界文件：${rep.out_of_scope_files.join(', ')}`));
+  if (rep.reasons?.length) lines.push(small(rep.reasons.join('；')));
+  const box = styled('div', 'preflight-box', ...lines);
+  if (rep.can_merge && rep.confirmation_tokens) {
+    const actions = styled('div', 'preflight-actions');
+    const doMerge = async (strategy, label, btnNode) => {
+      btnNode.disabled = true;
+      try {
+        const merged = await request('/worktree/merge', {
+          method: 'POST',
+          body: JSON.stringify({
+            repo_root: state.repo_root,
+            swarm_id: state.swarm.id,
+            member_id: memberId,
+            strategy,
+            confirmation_token: rep.confirmation_tokens[strategy],
+          }),
+        });
+        showToast(`${label} 成功 · HEAD ${String(merged.new_head || '').slice(0, 8)}`);
+        container.replaceChildren(styled('div', 'preflight-box', `已通过 ${strategy} 合入 ${merged.target_branch}（${String(merged.new_head || '').slice(0, 8)}）`));
+        loadDiffs(true);
+      } catch (err) {
+        showToast(`${label} 失败：${err.message}`);
+        btnNode.disabled = false;
+      }
+    };
+    const sqBtn = btn('确认 Squash 合入', 'btn-primary');
+    sqBtn.onclick = () => doMerge('squash', 'Squash 合入', sqBtn);
+    const mgBtn = btn('确认 Merge 合入', 'o2-btn');
+    mgBtn.onclick = () => doMerge('merge', 'Merge 合入', mgBtn);
+    actions.append(sqBtn, mgBtn);
+    box.append(actions);
+  }
+  container.replaceChildren(box);
+}
+
+/* Doctor modal */
+const doctorBtn = $('doctor-btn');
+const doctorModal = $('doctor-modal');
+const doctorBody = $('doctor-body');
+const doctorClose = $('doctor-close');
+const doctorRefresh = $('doctor-refresh');
+
+function renderDoctorReport(report) {
+  if (!doctorBody) return;
+  const titleEl = $('doctor-title');
+  if (titleEl) titleEl.textContent = `X-Swarm 一键体检 · ${String(report.overall || '').toUpperCase()} (${report.duration_ms ?? 0}ms)`;
+  const cards = (report.checks || []).map(c => {
+    const top = styled('div', 'doctor-top', styled('span', 'doctor-badge', c.status), el('b', c.title));
+    const card = styled('div', `doctor-item ${c.status}`, top, el('div', c.summary));
+    if (c.fix_action) {
+      const fixBtn = btn(c.fix_action.label, 'ghost-btn header-action');
+      fixBtn.onclick = async () => {
+        fixBtn.disabled = true;
+        try {
+          const res = await request('/doctor/fix', {
+            method: 'POST',
+            body: JSON.stringify({ fix_id: c.fix_action.id, repo_root: state?.repo_root || undefined }),
+          });
+          showToast(res.message || '修复完成');
+          if (res.report) renderDoctorReport(res.report);
+        } catch (err) {
+          showToast(`修复失败：${err.message}`);
+          fixBtn.disabled = false;
+        }
+      };
+      card.append(styled('div', 'preflight-actions', fixBtn));
+    }
+    return card;
+  });
+  doctorBody.replaceChildren(...cards);
+}
+
+async function runDoctorUi() {
+  if (!doctorModal || !doctorBody) return;
+  doctorModal.hidden = false;
+  doctorBody.replaceChildren(el('p', '正在执行环境与插件体检…'));
+  try {
+    const q = state?.repo_root ? ('?repo_root=' + encodeURIComponent(state.repo_root)) : '';
+    const report = await request('/doctor' + q);
+    renderDoctorReport(report);
+  } catch (err) {
+    doctorBody.replaceChildren(el('p', `体检失败：${err.message}`));
+  }
+}
+if (doctorBtn) doctorBtn.onclick = runDoctorUi;
+if (doctorRefresh) doctorRefresh.onclick = runDoctorUi;
+if (doctorClose) doctorClose.onclick = () => { if (doctorModal) doctorModal.hidden = true; };
+
+/* Reader modal (Transcripts + wide/maximized reader with double-Esc) */
+const readerModal = $('reader-modal');
+const readerCard = $('reader-card');
+const readerTitle = $('reader-title');
+const readerToolbar = $('reader-toolbar');
+const readerBody = $('reader-body');
+const readerMax = $('reader-max');
+const readerClose = $('reader-close');
+
+function setReaderMaximized(on) {
+  readerMaximized = Boolean(on);
+  toggleClass(readerCard, 'maximized', readerMaximized);
+  if (readerMax) readerMax.textContent = readerMaximized ? '还原窗口' : '放大阅读';
+}
+function closeReader() {
+  setReaderMaximized(false);
+  transcriptCtx = null;
+  if (readerModal) readerModal.hidden = true;
+}
+function openTextReader(title, text) {
+  if (!readerModal || !readerBody) return;
+  transcriptCtx = null;
+  if (readerTitle) readerTitle.textContent = title;
+  if (readerToolbar) { readerToolbar.hidden = true; readerToolbar.replaceChildren(); }
+  readerBody.replaceChildren(styled('pre', 'reader-pre', text));
+  setReaderMaximized(true);
+  readerModal.hidden = false;
+}
+async function loadTranscriptPage(appendEarlier = false) {
+  if (!transcriptCtx || !readerBody) return;
+  const { memberId, kind, entries } = transcriptCtx;
+  const q = swarmQuery();
+  q.set('member_id', memberId);
+  q.set('limit', '60');
+  if (kind) q.set('kind', kind);
+  if (appendEarlier && entries.length) q.set('before_index', String(entries[0].idx));
+  else q.set('tail', '1');
+  try {
+    const res = await request('/transcript?' + q);
+    const nextEntries = appendEarlier ? [...(res.entries || []), ...entries] : (res.entries || []);
+    transcriptCtx.entries = nextEntries;
+    transcriptCtx.hasMore = Boolean(res.has_more);
+    if (!nextEntries.length) {
+      readerBody.replaceChildren(styled('div', 'feed-empty', '暂无结构化执行流记录。'));
+      return;
+    }
+    const nodes = [];
+    if (res.has_more) {
+      const earlier = btn('加载更早记录', 'ghost-btn header-action');
+      earlier.onclick = () => loadTranscriptPage(true);
+      nodes.push(earlier);
+    }
+    for (const item of nextEntries) {
+      nodes.push(styled(
+        'div',
+        'transcript-item',
+        styled('div', 'transcript-head', styled('span', 'o2-mtag', item.kind), el('b', item.title || item.tool || ''), small(shortTime(item.ts))),
+        styled('pre', 'transcript-text', item.text),
+      ));
+    }
+    readerBody.replaceChildren(...nodes);
+  } catch (err) {
+    readerBody.replaceChildren(styled('div', 'feed-empty', `读取执行流失败：${err.message}`));
+  }
+}
+function openTranscriptReader(memberId) {
+  if (!readerModal || !readerToolbar || !state?.swarm) return;
+  transcriptCtx = { memberId, kind: '', entries: [], hasMore: false };
+  if (readerTitle) readerTitle.textContent = `执行流 · ${memberId}`;
+  const kinds = [['', '全部'], ['tool_call', '工具'], ['thinking', '思考'], ['assistant', '回复'], ['error', '错误']];
+  const buttons = kinds.map(([val, label]) => {
+    const b = btn(label, `ghost-btn header-action${val === '' ? ' on' : ''}`);
+    b.onclick = () => {
+      transcriptCtx.kind = val;
+      transcriptCtx.entries = [];
+      buttons.forEach(x => toggleClass(x, 'on', x === b));
+      loadTranscriptPage(false);
+    };
+    return b;
+  });
+  const refreshBtn = btn('刷新', 'ghost-btn header-action');
+  refreshBtn.onclick = () => loadTranscriptPage(false);
+  readerToolbar.replaceChildren(...buttons, styled('span', 'spacer'), refreshBtn);
+  readerToolbar.hidden = false;
+  setReaderMaximized(false);
+  readerModal.hidden = false;
+  loadTranscriptPage(false);
+}
+if (readerMax) readerMax.onclick = () => setReaderMaximized(!readerMaximized);
+if (readerClose) readerClose.onclick = closeReader;
+document.addEventListener?.('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (readerModal && !readerModal.hidden) {
+    if (readerMaximized) setReaderMaximized(false);
+    else closeReader();
+    return;
+  }
+  if (doctorModal && !doctorModal.hidden) doctorModal.hidden = true;
+});
 
 /* ------------------------------------------------------------------ */
 /* 5. Raw Tab (on-demand read-only snapshot with segmented slices)     */

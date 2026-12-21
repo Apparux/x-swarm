@@ -25,7 +25,7 @@ test('real agy strict discovery, explicit invocation only, targeted rule and val
   sandbox((_, __, agy) => {
     const { components, findings } = JSON.parse(agy('validate', '.', '--strict', '--json'));
     const { hooks, mcpServers, rules, skills } = components;
-    assert.deepEqual({ hooks, mcpServers, rules, skills }, { hooks: 1, mcpServers: 1, rules: 1, skills: 1 });
+    assert.deepEqual({ hooks, mcpServers, rules, skills }, { hooks: 2, mcpServers: 1, rules: 1, skills: 1 });
     assert.equal(components.sidecars, 1);
     assert.deepEqual(findings, []);
     const manifest = JSON.parse(read(sidecar));
@@ -52,8 +52,11 @@ test('isolated global sync is real, discoverable and repeatable; uninstall remov
     assert.ok(!existsSync(join(config, skill)));
     assert.deepEqual(JSON.parse(read(join(plugin, 'mcp_config.json'))).mcpServers.control.args,
       [resolve('src/mcp/server.ts'), '--coordinator']);
-    const hook = JSON.parse(read(join(plugin, 'hooks.json')))['xswarm-stop-audit'].Stop[0];
+    const hooksConfig = JSON.parse(read(join(plugin, 'hooks.json')));
+    const hook = hooksConfig['xswarm-stop-audit'].Stop[0];
     assert.ok(hook.command.includes(resolve('hooks/stop-audit-check.mjs')));
+    const preHook = hooksConfig['xswarm-coordinator-guard'].PreToolUse[0].hooks[0];
+    assert.ok(preHook.command.includes(resolve('hooks/pre-tool-guard.mjs')));
     const listed = () => JSON.parse(agy('list', '--json')).some((p: { name: string; enabled: boolean }) => p.name === 'x-swarm' && p.enabled);
     assert.ok(listed());
     install('--uninstall');

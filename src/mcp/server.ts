@@ -9,7 +9,7 @@ import { z } from '../vendor/zod.mjs';
 import { startStdioMcpServer, type McpToolAnnotations, type McpToolDefinition } from './stdio.ts';
 import {
   addMember, appendEvent, BoardError, getFinalAuditApprovalState, getMember, getSwarm, getSwarmBreakerLimits,
-  immediate, MAX_BREAKER_LIMIT, MIN_BREAKER_LIMIT, now, openBoardDb, removeMember, requireActive,
+  immediate, MAX_BREAKER_LIMIT, MIN_BREAKER_LIMIT, now, openBoardDb, removeMember, requireActive, summarizeSwarmUsage,
   type Member, type SwarmConfig, type ToolContext,
 } from '../db/board.ts';
 import {
@@ -28,7 +28,11 @@ import {
 import { getEnabledAgentPool, profileIdPattern, readRoleDefaults, resolveMemberAgent, resolveProfileAgent } from '../orchestrator/defaults.ts';
 import { driverSchema, effortSchema, loadPreset, memberIdPattern, modeSchema, refineDriverEffort } from '../orchestrator/preset.ts';
 import type { DispatchOptions, DispatchTelemetry } from '../orchestrator/runner.ts';
-import { summarizeWorktreeDirtyState } from '../orchestrator/worktree.ts';
+import { runSwarmDoctor } from '../orchestrator/doctor.ts';
+import {
+  bindLeadConversation, CONVERSATION_UUID_RE, enqueueWakeEvent, readLeadBinding, readWakeHealth,
+} from '../orchestrator/wake-queue.ts';
+import { preflightWorktreeMerge, summarizeWorktreeDirtyState } from '../orchestrator/worktree.ts';
 import { callTool, schemas } from './tools.ts';
 
 function bindMember() {
@@ -84,6 +88,9 @@ const control = {
     members: z.array(dynamicMember).optional(),
     pre_audit_max_rounds: breakerLimitSchema,
     final_audit_max_rounds: breakerLimitSchema,
+    budget_max_tokens: z.int().positive().optional(),
+    budget_max_cost_usd: z.number().positive().optional(),
+    lead_conversation_id: z.string().trim().regex(CONVERSATION_UUID_RE, 'Expected a valid conversation UUID').optional(),
   }),
   swarm_status: z.object({}),
   add_member: dynamicMember,
@@ -147,19 +154,26 @@ const control = {
     timeout_ms: timeoutMs,
     wait_ms: waitMsSchema,
   }),
+  swarm_bind_lead: z.object({
+    conversation_id: z.string().trim().regex(CONVERSATION_UUID_RE, 'Expected a valid conversation UUID'),
+  }),
+  swarm_doctor: z.object({}),
+  worktree_preflight: z.object({
+    member_id: text,
+  }),
   swarm_finish: z.object({}),
 };
 const dispatchTimeoutDescription = 'timeout_ms 5000–900000; write default 300000, readonly/verify/blind default 150000. For effective_effort xhigh/max/ultra/persistent, defaults are 600000 and 300000 respectively.';
 const descriptions = {
   board_read: 'Read visible events after a cursor; reread from zero after blind reveal. max_bytes accepts 1–262144 (default 32768); values below 1024 round up to 1024.',
-  board_post: 'Append a message to the shared board.',
+  board_post: 'Append a message to the shared board. Optionally attach up to 8 deduplicated workspace-relative artifact_paths.',
   blind_submit: 'Submit one private draft per group, hidden from others until reveal.',
   blind_reveal: 'Coordinator: reveal a group when all expected members have submitted. The files index lists event_id, sender_id, content_bytes, content_md_path and content_md_rel_path (null if not exported). Each revealed_events entry keeps content and metadata; drafts >= 4 KiB exported to .md omit duplicate payload_json. Other entries keep payload_json and omit paths.',
   cast_verdict: 'Verifier or coordinator: record a review verdict with a reason. In PRE_AUDIT, target_member_id may be "coordinator" or the design owner; in FINAL_AUDIT, the coordinator must cast APPROVE individually for each write worker with a bound worktree or branch (target_member_id=<worker_id>).',
   get_worktree_diff: 'Inspect one member’s diff, changed_files, commits_ahead, and untracked_files relative to the swarm base (metadata precedes diff; supports stat_only=true and paths=[...] filter).',
   switch_member: 'Coordinator: change an idle member’s agent profile (profile_id) or driver/model/effort settings. Prefer profile_id from agent_pool; never downgrade a member’s configured effort unless explicitly requested by the user.',
-  swarm_init: 'Create a swarm dynamically by default (coordinator-only, returning configured candidate agent_pool for flexible on-demand dispatch) or from an explicit preset_path / repo roster.yaml. Supports optional per-stage breaker limits pre_audit_max_rounds and final_audit_max_rounds (1–10, default 3).',
-  swarm_status: 'Inspect swarm, active members (including live activity, elapsed_ms, effective_effort, and run_id while working), breaker_limits, and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
+  swarm_init: 'Create a swarm dynamically by default (coordinator-only, returning configured candidate agent_pool for flexible on-demand dispatch) or from an explicit preset_path / repo roster.yaml. Supports optional per-stage breaker limits pre_audit_max_rounds and final_audit_max_rounds (1–10, default 3), optional budget_max_tokens / budget_max_cost_usd, and optional lead_conversation_id for agentapi auto-wake.',
+  swarm_status: 'Inspect swarm, active members (including live activity, elapsed_ms, effective_effort, and run_id while working), breaker_limits, usage/budget summary, wake_health, and configured candidate agent_pool. Omit swarm_id to select the latest swarm.',
   add_member: 'Coordinator: dynamically add a named worker or verifier (readonly or verify test mode). Prefer profile_id from agent_pool so the user’s configured driver/model/effort stay strictly locked (profile_id cannot be combined with conflicting overrides), or specify driver/model/effort directly only when requested by the user.',
   remove_member: 'Coordinator: remove an idle member with no attached worktree or branch.',
   swarm_dispatch: `Dispatch one member strictly using its locked configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Supports target_member_id for verifiers, wake_mentions, async:true or bounded wait_ms (1000–120000, default 120000) so long runs return status="working"+run_id before MCP 180s timeout (continue via swarm_wait). Defaults record_on_board=true (with optional stage/round) to auto-post the reply and return event_id for cast_verdict.finding_ref. Prefer resume=true only for same-stage, same-directory follow-ups; use a fresh session when switching stages (e.g. PRE_AUDIT -> FINAL_AUDIT) or changing target_member_id. Verify reports workspace_modified and Codex verify_tmpdir_cleaned. Recovered Codex tool failures appear in non_fatal_tool_errors.`,
@@ -167,6 +181,9 @@ const descriptions = {
   swarm_blind_round: `Dispatch readonly blind drafts keyed by member ID, strictly using each member’s configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Check submitted_members and missing_members even on errors. Reveal separately (single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working).`,
   swarm_resume_feedback: `Resume members with a summary and verbatim user feedback, strictly using each member’s configured effort (per-dispatch effort override is disabled). ${dispatchTimeoutDescription} Single-call wait_ms <= 120000, continue via swarm_wait(member_ids=[...]) if still working.`,
   swarm_wake_mentions: `Wake members @mentioned in a board message event, resuming their saved session_id automatically. ${dispatchTimeoutDescription} Single-call wait_ms <= 120000; continue via swarm_wait(member_ids=[...]) if multiple members remain working.`,
+  swarm_bind_lead: 'Coordinator: bind the current Antigravity conversation UUID to enable optional agentapi auto-wake notifications when background members settle.',
+  swarm_doctor: 'Coordinator: run read-only diagnostics covering Node/Git environment, plugin manifest consistency, local CLI drivers & Codex sandbox mode, SQLite WAL quick_check, worktree residue, wake channel health, and recent workspaces.',
+  worktree_preflight: 'Coordinator: run a non-destructive git merge-tree --write-tree conflict preflight for one write member’s branch, returning conflict_files, changed_files, out_of_scope_files (from plan.json task_meta.owned_paths), and confirmation_tokens.',
   swarm_finish: 'Verify PRE_AUDIT and per-write-worker FINAL_AUDIT APPROVE (rejects with AUDIT_REQUIRED and details.missing_members when any write worker with a worktree/branch lacks a post-PRE_AUDIT coordinator FINAL_AUDIT APPROVE), verify branch integration, remove clean worktrees, mark COMPLETED, and return closing summary.',
 };
 const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
@@ -175,7 +192,7 @@ const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
   idempotentHint: true,
   openWorldHint: false,
 };
-const READ_ONLY_TOOLS = new Set(['swarm_wait', 'swarm_status', 'board_read', 'get_worktree_diff']);
+const READ_ONLY_TOOLS = new Set(['swarm_wait', 'swarm_status', 'board_read', 'get_worktree_diff', 'swarm_doctor', 'worktree_preflight']);
 const all = { ...schemas, ...control,
   switch_member: member ? schemas.switch_member : coordinatorSwitchMember,
   cast_verdict: member ? schemas.cast_verdict : schemas.cast_verdict.extend({ finding_ref: text }),
@@ -578,6 +595,7 @@ function formatDispatchResult(
   if (res.boardRecorded) out.board_recorded = res.boardRecorded;
   if (res.boardTruncated) out.board_truncated = true;
   if (res.reportPath) out.report_path = res.reportPath;
+  if (res.usage) out.usage = res.usage;
   return out;
 }
 
@@ -964,6 +982,21 @@ async function startManagedDispatch(params: {
           ? { ...payload, text: '[blind draft run completed; call blind_reveal and board_read]' }
           : payload,
       });
+      try {
+        const binding = readLeadBinding(root, swarmId);
+        if (binding) {
+          enqueueWakeEvent({
+            repo_root: root,
+            swarm_id: swarmId,
+            conversation_id: binding.conversation_id,
+            member_id: memberId,
+            kind: 'completed',
+            summary: blind
+              ? `${memberId} blind draft completed (call blind_reveal when group ready)`
+              : `${memberId} completed${res.boardEventId ? ` (event#${res.boardEventId})` : ''}: ${res.text.slice(0, 260)}`,
+          });
+        }
+      } catch { /* Non-fatal wake queue enqueue. */ }
       return outcome;
     } catch (error) {
       const structured = await formatManagedFailure(jobDb, run, error);
@@ -980,6 +1013,19 @@ async function startManagedDispatch(params: {
         ok: false,
         error: structured,
       });
+      try {
+        const binding = readLeadBinding(root, swarmId);
+        if (binding) {
+          enqueueWakeEvent({
+            repo_root: root,
+            swarm_id: swarmId,
+            conversation_id: binding.conversation_id,
+            member_id: memberId,
+            kind: 'error',
+            summary: `${memberId} failed [${structured.code}]: ${structured.message.slice(0, 260)}`,
+          });
+        }
+      } catch { /* Non-fatal wake queue enqueue. */ }
       return outcome;
     } finally {
       rememberFinishedRun(run);
@@ -1008,6 +1054,10 @@ async function coordinate(name: string, args: unknown) {
   if (!existsSync(join(root, '.git')) || [dir, path].some(p => lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink())) {
     throw new BoardError('INVALID_ARGUMENT', 'Expected a Git repository root with a local board');
   }
+  if (name === 'swarm_doctor') {
+    control.swarm_doctor.parse(args);
+    return await runSwarmDoctor({ repoRoot: root });
+  }
   if (name !== 'swarm_init' && !existsSync(path)) throw new BoardError('UNKNOWN_SWARM', 'No swarm board');
   if (name === 'swarm_init') {
     control.swarm_init.parse(args);
@@ -1025,11 +1075,19 @@ async function coordinate(name: string, args: unknown) {
       const {
         goal, preset_path, dynamic, coordinator_profile_id, members,
         pre_audit_max_rounds, final_audit_max_rounds,
+        budget_max_tokens, budget_max_cost_usd, lead_conversation_id,
       } = control.swarm_init.parse(args);
-      const swarmConfig: SwarmConfig | undefined = (pre_audit_max_rounds !== undefined || final_audit_max_rounds !== undefined)
+      const swarmConfig: SwarmConfig | undefined = (
+        pre_audit_max_rounds !== undefined
+        || final_audit_max_rounds !== undefined
+        || budget_max_tokens !== undefined
+        || budget_max_cost_usd !== undefined
+      )
         ? {
             ...(pre_audit_max_rounds !== undefined ? { pre_audit_max_rounds } : {}),
             ...(final_audit_max_rounds !== undefined ? { final_audit_max_rounds } : {}),
+            ...(budget_max_tokens !== undefined ? { budget_max_tokens } : {}),
+            ...(budget_max_cost_usd !== undefined ? { budget_max_cost_usd } : {}),
           }
         : undefined;
       const { initSwarm } = await import('../orchestrator/runner.ts');
@@ -1058,10 +1116,14 @@ async function coordinate(name: string, args: unknown) {
         newSwarmId = await initSwarm(db, root, goal, { dynamic: true, coordinator_profile_id, members, config: swarmConfig });
       }
       const created = getSwarm(db, newSwarmId);
+      if (lead_conversation_id) {
+        bindLeadConversation(root, newSwarmId, lead_conversation_id);
+      }
       return {
         swarm_id: newSwarmId,
         status: 'ACTIVE',
         breaker_limits: getSwarmBreakerLimits(created.config_json),
+        wake_health: readWakeHealth({ repoRoot: root, swarmId: newSwarmId }),
         agent_pool: agentPool,
         ui_link: XSWARM_UI_LINK,
         ui_hint: XSWARM_UI_HINT,
@@ -1107,14 +1169,52 @@ async function coordinate(name: string, args: unknown) {
         };
       });
       const agent_pool = getAnnotatedAgentPool(catalog);
+      const usage = summarizeSwarmUsage(db, swarmId, swarm.config_json);
+      const wake_health = readWakeHealth({ repoRoot: root, swarmId });
       return {
         ...swarm,
         swarm_id: swarmId,
         breaker_limits: getSwarmBreakerLimits(swarm.config_json),
+        usage,
+        wake_health,
         members,
         agent_pool,
         ui_link: XSWARM_UI_LINK,
       };
+    }
+    if (name === 'swarm_bind_lead') {
+      const { conversation_id } = control.swarm_bind_lead.parse(args);
+      const binding = bindLeadConversation(root, swarmId, conversation_id);
+      return {
+        bound: true,
+        ...binding,
+        wake_health: readWakeHealth({ repoRoot: root, swarmId }),
+      };
+    }
+    if (name === 'worktree_preflight') {
+      const { member_id } = control.worktree_preflight.parse(args);
+      const target = getMember(db, swarmId, member_id);
+      if (!target.branch_name) throw new BoardError('NO_WORKTREE', `Member ${member_id} has no bound worktree branch`);
+      let ownedPaths: string[] | undefined;
+      try {
+        const planPath = join(root, '.x-swarm', 'plan.json');
+        if (existsSync(planPath)) {
+          const parsed = JSON.parse(readFileSync(planPath, 'utf8'));
+          const rawOwned = parsed?.task_meta?.[member_id]?.owned_paths;
+          if (Array.isArray(rawOwned)) {
+            ownedPaths = rawOwned.filter((x: unknown): x is string => typeof x === 'string' && Boolean(x.trim()));
+          }
+        }
+      } catch { /* ignore malformed plan.json during preflight */ }
+      return await preflightWorktreeMerge({
+        repoRoot: root,
+        swarmId,
+        memberId: member_id,
+        worktreePath: target.worktree_path,
+        branchName: target.branch_name,
+        baseCommit: swarm.base_commit,
+        ownedPaths,
+      });
     }
     if (name === 'swarm_wait') {
       const { member_id, member_ids, run_id, mode, timeout_ms } = control.swarm_wait.parse(args);
@@ -1300,6 +1400,10 @@ async function coordinate(name: string, args: unknown) {
               const remIds = stillWorking.map(s => s.member_id);
               hint = `${stillWorking.length} member(s) are still running in the background. Call swarm_wait(member_ids=${JSON.stringify(remIds)}, mode=${JSON.stringify(waitMode)}) to continue waiting (up to ${Math.round(MCP_SAFE_WAIT_MS / 1000)}s per call) without serial blocking.`;
             }
+            const wake_health = stillWorking.length > 0 ? readWakeHealth({ repoRoot: root, swarmId }) : undefined;
+            if (wake_health?.ready) {
+              hint += ' Auto-wake consumer is healthy and Lead is bound: you may end this turn to wait for automatic agentapi wake.';
+            }
             return {
               mode: waitMode,
               status,
@@ -1309,6 +1413,7 @@ async function coordinate(name: string, args: unknown) {
               timeout_ms: waitMs,
               settled,
               still_working: liveSnapshots,
+              ...(wake_health ? { wake_health } : {}),
               hint,
             };
           }

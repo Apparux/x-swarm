@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
-  appendEvent, BoardError, createSwarm, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, requireActive,
+  appendEvent, BoardError, createSwarm, extractMentions, getMember, getSwarm, immediate, listMemberIds, now, recordRunUsage, requireActive,
   type Member, type SwarmConfig,
 } from '../db/board.ts';
 import {
@@ -16,6 +16,7 @@ import { discoverLocalCatalogSync, resolveEffectiveEffort } from '../drivers/cat
 import { diagnoseDriverError, formatDiagnosisHint, type ErrorDiagnosis } from '../drivers/diagnostics.ts';
 import { getDriver } from '../drivers/index.ts';
 import { resolveDefaultTimeoutMs, spawnCli } from '../drivers/spawn.ts';
+import { createTranscriptWriter } from '../drivers/transcript.ts';
 import { readRoleDefaults, recordRecentWorkspace, resolveCoordinatorAgent, resolveMemberAgent } from './defaults.ts';
 import { loadPreset, memberIdPattern } from './preset.ts';
 import { cleanupWorktree, createWorktree, resolveMemberTargetDir, snapshotWorktreeState } from './worktree.ts';
@@ -630,6 +631,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     }
     const driver = getDriver(member.driver);
     const writeActivity = createActivityWriter(runtimeDir, swarmId, Boolean(opts.blind));
+    const transcript = createTranscriptWriter(runtimeDir, swarmId, runId, { blind: Boolean(opts.blind) });
     const onActivity = (activity: LiveActivity) => {
       telemetry.last_activity = opts.blind
         ? { text: BLIND_ACTIVITY_TEXT, kind: 'thinking', updated_at: activity.updated_at }
@@ -655,6 +657,7 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
         resumeSessionId,
         timeoutMs: effectiveTimeoutMs,
         onActivity,
+        onStdoutLine: line => transcript.writeLine(member.driver, line),
         onProgress: ({ stdoutBytes, lastOutputAt }) => {
           telemetry.stdout_bytes = stdoutBytes;
           telemetry.last_output_at = lastOutputAt;
@@ -670,9 +673,24 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
       return { pending };
     });
     result = await pending;
+    if (result.usage) {
+      recordRunUsage(db, {
+        swarm_id: swarmId,
+        member_id: memberId,
+        run_id: runId,
+        driver: result.driver,
+        model: member.model,
+        usage: result.usage,
+      });
+    }
+    transcript.writeFinal('assistant', result.text, 'Final reply');
     telemetry.driver_timing = result.timing ?? null;
     emitTelemetry();
   } catch (error) {
+    try {
+      const errTranscript = createTranscriptWriter(runtimeDir, swarmId, runId, { blind: Boolean(opts.blind) });
+      errTranscript.writeFinal('error', error instanceof Error ? error.message : String(error), 'Run error');
+    } catch { /* ignore */ }
     if (error instanceof DriverError && error.timing) {
       telemetry.driver_timing = error.timing;
       emitTelemetry();
@@ -901,6 +919,7 @@ export async function dispatchCoordinator(
     writeCoordinatorRunToken(runtimeDir, swarmId, coordinatorRunToken);
     const driver = getDriver(member.driver);
     const onActivity = createActivityWriter(runtimeDir, swarmId);
+    const transcript = createTranscriptWriter(runtimeDir, swarmId, runId);
     const { pending } = immediate(db, () => {
       requireActive(db, swarmId);
       const pending = driver.run({
@@ -912,6 +931,7 @@ export async function dispatchCoordinator(
         resumeSessionId,
         timeoutMs: opts.timeoutMs,
         onActivity,
+        onStdoutLine: line => transcript.writeLine(member.driver, line),
         mcp: {
           serverScriptPath: fileURLToPath(new URL('../mcp/server.ts', import.meta.url)),
           dbPath: join(repoRoot, '.x-swarm', 'board.db'),
@@ -926,6 +946,17 @@ export async function dispatchCoordinator(
       return { pending };
     });
     result = await pending;
+    if (result.usage) {
+      recordRunUsage(db, {
+        swarm_id: swarmId,
+        member_id: 'coordinator',
+        run_id: runId,
+        driver: result.driver,
+        model: member.model,
+        usage: result.usage,
+      });
+    }
+    transcript.writeFinal('assistant', result.text, 'Coordinator reply');
     return result;
   } catch (error) {
     runError = error;

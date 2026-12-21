@@ -1,3 +1,5 @@
+import type { TokenUsage } from './usage.ts';
+
 export type DriverName = 'agy' | 'claude' | 'codex';
 export type DriverMode = 'write' | 'readonly' | 'verify';
 export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
@@ -60,6 +62,7 @@ export interface AgentRunRequest {
   onActivity?: (activity: LiveActivity) => void;
   onProgress?: (progress: { stdoutBytes: number; lastOutputAt: number }) => void;
   onSessionId?: (sessionId: string) => void;
+  onStdoutLine?: (line: string) => void;
 }
 
 export interface DriverTiming {
@@ -101,6 +104,7 @@ export interface AgentRunResult {
   boardRecorded?: 'auto' | 'member';
   boardTruncated?: boolean;
   reportPath?: string;
+  usage?: TokenUsage;
 }
 
 export interface AgentDriver {
@@ -115,7 +119,8 @@ export const X_SWARM_TOOLS = [
 
 export const X_SWARM_COORDINATOR_TOOLS = [
   'swarm_init', 'swarm_status', 'add_member', 'remove_member',
-  'swarm_dispatch', 'swarm_wait', 'swarm_blind_round', 'swarm_resume_feedback', 'swarm_wake_mentions', 'swarm_finish',
+  'swarm_dispatch', 'swarm_wait', 'swarm_blind_round', 'swarm_resume_feedback', 'swarm_wake_mentions',
+  'swarm_bind_lead', 'swarm_doctor', 'worktree_preflight', 'swarm_finish',
 ] as const;
 
 export function mcpEnv(binding: McpBinding) {

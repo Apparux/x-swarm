@@ -91,3 +91,28 @@ test('three real stdio MCP servers: bound identities, seven tools, shared WAL an
     }
   }
 });
+
+test('board_post validates, deduplicates, and rejects unsafe artifact_paths', async () => {
+  const { callTool } = await import('../src/mcp/tools.ts');
+  const root = mkdtempSync('/tmp/x-swarm-artifacts-');
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  try {
+    const swarmId = 'sw-art';
+    db.prepare(`INSERT INTO swarms (id, goal, preset_name, repo_root, base_commit) VALUES (?, 'art', 'dynamic', ?, 'abc')`).run(swarmId, root);
+    db.prepare(`INSERT INTO members (swarm_id, member_id, role, driver, mode) VALUES (?, 'coordinator', 'coordinator', 'agy', 'readonly')`).run(swarmId);
+    const res = await callTool({ db, swarmId, callerId: 'coordinator' }, 'board_post', {
+      content: 'report ready',
+      artifact_paths: ['docs/a.md', 'docs/a.md', '.x-swarm/artifacts/r.md'],
+    }) as { artifact_paths?: string[] };
+    assert.deepEqual(res.artifact_paths, ['docs/a.md', '.x-swarm/artifacts/r.md']);
+    for (const bad of [['/etc/passwd'], ['../secret'], ['ok.md\n'], Array.from({ length: 9 }, (_, i) => `f${i}.md`)]) {
+      await assert.rejects(() => callTool({ db, swarmId, callerId: 'coordinator' }, 'board_post', {
+        content: 'bad',
+        artifact_paths: bad,
+      }));
+    }
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

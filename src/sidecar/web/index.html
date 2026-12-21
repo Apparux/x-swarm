@@ -44,9 +44,13 @@
             <span id="status" class="status-pill"></span>
             <span id="stage-chip" class="stage-chip" hidden></span>
             <span id="repo" class="repo-name">未选工作区</span>
+            <span class="select sm" id="swarm-picker-wrap" hidden><select id="swarm-picker" aria-label="切换 Swarm"></select></span>
+            <button id="archive-btn" type="button" class="ghost-btn header-action" title="归档或恢复当前 Swarm" hidden>归档</button>
+            <button id="doctor-btn" type="button" class="ghost-btn header-action" title="一键体检（环境/CLI/沙箱/数据库/Worktree）">体检</button>
           </div>
         </div>
       </div>
+      <div id="attention-banner" class="attention-banner" role="region" aria-label="待你处理" hidden></div>
       <nav class="tabs" role="tablist" aria-label="X-Swarm 视图">
         <button type="button" role="tab" id="tabbtn-overview" aria-controls="overview" aria-selected="true" class="tab active">Overview<span class="tab-count"></span></button>
         <button type="button" role="tab" id="tabbtn-board" aria-controls="board" aria-selected="false" tabindex="-1" class="tab">Board<span class="tab-count"></span></button>
@@ -142,6 +146,7 @@
         <div class="diff-toolbar">
           <span class="select"><select id="diff-member" aria-label="成员"><option value="">全部 Worktree</option></select></span>
           <span class="spacer"></span>
+          <button id="wt-gc-btn" type="button" class="ghost-btn" title="仅清理带收据、干净且已合入的残留 Worktree">安全清理残留</button>
           <button id="diff-refresh" type="button" class="ghost-btn">
             <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5L13 6"/><path d="M13 2.8V6H9.8"/></svg><span>刷新</span>
           </button>
@@ -174,6 +179,31 @@
   </div>
 
   <output id="notice" class="toast" role="status" aria-live="polite"></output>
+
+  <div id="doctor-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="X-Swarm 一键体检" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <b id="doctor-title">X-Swarm 一键体检</b>
+        <span class="spacer"></span>
+        <button id="doctor-refresh" type="button" class="ghost-btn">重新体检</button>
+        <button id="doctor-close" type="button" class="icon-btn" aria-label="关闭体检">×</button>
+      </div>
+      <div id="doctor-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="reader-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="详情阅读器" hidden>
+    <div id="reader-card" class="modal-card">
+      <div class="modal-head">
+        <b id="reader-title">详情阅读器</b>
+        <span class="spacer"></span>
+        <button id="reader-max" type="button" class="ghost-btn">放大阅读</button>
+        <button id="reader-close" type="button" class="icon-btn" aria-label="关闭阅读器">×</button>
+      </div>
+      <div id="reader-toolbar" class="reader-toolbar" hidden></div>
+      <div id="reader-body" class="modal-body"></div>
+    </div>
+  </div>
 
   <script src="/bees.js"></script>
   <script src="/graph.js"></script>

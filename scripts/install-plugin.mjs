@@ -162,8 +162,12 @@ function install() {
         data = JSON.stringify(config, null, 2);
       } else if (file === 'hooks.json') {
         const hooks = JSON.parse(data);
-        const path = join(source, 'hooks/stop-audit-check.mjs').replaceAll("'", "'\\''");
-        hooks['xswarm-stop-audit'].Stop[0].command = `node '${path}'`;
+        const stopPath = join(source, 'hooks/stop-audit-check.mjs').replaceAll("'", "'\\''");
+        const prePath = join(source, 'hooks/pre-tool-guard.mjs').replaceAll("'", "'\\''");
+        hooks['xswarm-stop-audit'].Stop[0].command = `node '${stopPath}'`;
+        if (hooks['xswarm-coordinator-guard']?.PreToolUse?.[0]?.hooks?.[0]) {
+          hooks['xswarm-coordinator-guard'].PreToolUse[0].hooks[0].command = `node '${prePath}'`;
+        }
         data = JSON.stringify(hooks, null, 2);
       }
       return { file, path: join(plugin, file), data, hash: fingerprint(data) };

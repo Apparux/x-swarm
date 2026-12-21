@@ -442,7 +442,7 @@ test('MCP tools/list exposes readOnlyHint annotations on read-only tools for bot
       await memberPeer.client.connect(memberPeer.transport);
 
       const coordTools = (await coord.client.listTools()).tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
-      const readOnlySet = new Set(['swarm_wait', 'swarm_status', 'board_read', 'get_worktree_diff']);
+      const readOnlySet = new Set(['swarm_wait', 'swarm_status', 'board_read', 'get_worktree_diff', 'swarm_doctor', 'worktree_preflight']);
       for (const tool of coordTools) {
         if (readOnlySet.has(tool.name)) {
           assert.deepEqual(tool.annotations, {

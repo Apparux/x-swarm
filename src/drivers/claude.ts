@@ -2,6 +2,7 @@ import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { delimiter, join, sep } from 'node:path';
 import { DriverError, type AgentDriver, type AgentRunRequest } from './types.ts';
 import { runAgent, sessionId, writeMcpConfig } from './spawn.ts';
+import { extractClaudeUsage } from './usage.ts';
 import { resolveWorktreeGitWritablePaths } from './worktree-git.ts';
 
 const CLAUDE_SETTINGS_REJECTION_RE =
@@ -71,12 +72,17 @@ function extractClaudeResult(stdout: string): Record<string, any> {
   return resultEvent;
 }
 
-export function parseClaude(stdout: string) {
+export function parseClaude(stdout: string, model?: string | null) {
   const result = extractClaudeResult(stdout);
   if (result.is_error === true || result.subtype !== 'success') {
     throw new Error(`Claude ${result.subtype}: ${result.result ?? result.error}`);
   }
-  return { sessionId: sessionId(result.session_id), text: typeof result.result === 'string' ? result.result : '' };
+  const usage = extractClaudeUsage(result, model);
+  return {
+    sessionId: sessionId(result.session_id),
+    text: typeof result.result === 'string' ? result.result : '',
+    ...(usage ? { usage } : {}),
+  };
 }
 
 export function buildClaudeArgs(
@@ -120,7 +126,7 @@ export const claudeDriver: AgentDriver = {
         ...claudeDriver,
         buildArgs: (r) => buildClaudeArgs({ ...r, skipSandboxSettings }),
       };
-      return runAgent(runner, req, parseClaude);
+      return runAgent(runner, req, stdout => parseClaude(stdout, req.model));
     };
 
     try {

@@ -905,3 +905,23 @@ test('snapshot reads legacy board.db without config_json (read-only) and exposes
   assert.equal(both5Snap.circuit_breaker.limit, 5);
   assert.deepEqual(both5Snap.circuit_breaker.stages.map(s => s.limit), [5, 5]);
 });
+
+test('plan.json task_meta detects owned_paths overlaps, blocked_by cycles, and surfaces attention items', async t => {
+  const { root, db, swarmId } = await setup(t);
+  writeFileSync(join(root, '.x-swarm/plan.json'), JSON.stringify({
+    goal: { title: 'DAG' },
+    tasks: { worker_a: 'A', worker_b: 'B' },
+    threads: [{ id: 't1', title: 'Main', tasks: ['worker_a', 'worker_b'] }],
+    task_meta: {
+      worker_a: { owned_paths: ['src/core'], blocked_by: ['worker_b'], artifact_paths: ['docs/a.md'] },
+      worker_b: { owned_paths: ['src/core/sub'], blocked_by: ['worker_a'] },
+    },
+  }));
+  const snap = readView({ roots: [root], swarmId });
+  assert.ok('plan' in snap && snap.plan && 'scope_conflicts' in snap.plan);
+  assert.equal(snap.plan.scope_conflicts.length, 1);
+  assert.ok(snap.plan.dag_warnings.length >= 1);
+  assert.ok('attention' in snap && snap.attention.some(a => a.id.startsWith('scope_conflict:')));
+  assert.ok(snap.attention.some(a => a.id.startsWith('dag_warn:')));
+  db.prepare(`UPDATE swarms SET status = 'ACTIVE' WHERE id = ?`).run(swarmId);
+});

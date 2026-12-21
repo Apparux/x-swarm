@@ -378,6 +378,33 @@ export function recordRecentWorkspace(repoRoot: string, customPath?: string): vo
   }
 }
 
+export function countStaleRecentWorkspaces(customPath?: string): { total: number; stale: number } {
+  const path = resolveRecentWorkspacesPath(customPath);
+  try {
+    const res = readSmallUtf8File(path, 16384);
+    if (!res.ok) return { total: 0, stale: 0 };
+    const parsed = JSON.parse(res.text);
+    const items = Array.isArray(parsed?.workspaces) ? parsed.workspaces : [];
+    let stale = 0;
+    for (const raw of items) {
+      if (typeof raw !== 'string' || !isValidBoardRepo(raw)) stale++;
+    }
+    return { total: items.length, stale };
+  } catch {
+    return { total: 0, stale: 0 };
+  }
+}
+
+export function pruneRecentWorkspaces(customPath?: string): { removed: number; kept: number } {
+  const path = resolveRecentWorkspacesPath(customPath);
+  const { total } = countStaleRecentWorkspaces(path);
+  if (total === 0) return { removed: 0, kept: 0 };
+  const kept = listRecentWorkspaces(path);
+  const removed = Math.max(0, total - kept.length);
+  if (removed > 0) writeAtomicJson(path, { workspaces: kept }, 'recent-workspaces');
+  return { removed, kept: kept.length };
+}
+
 export function getEnabledAgentPool(defaults: Partial<RoleDefaults> & Pick<RoleDefaults, 'coordinator' | 'worker_pool' | 'verifier'>): AgentProfile[] {
   const pool = Array.isArray(defaults.agent_pool) && defaults.agent_pool.length
     ? defaults.agent_pool

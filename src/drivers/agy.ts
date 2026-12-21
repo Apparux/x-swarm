@@ -6,6 +6,7 @@ import {
 } from './types.ts';
 import { discoverLocalCatalogSync, type ModelCapability } from './catalog.ts';
 import { runAgent, sessionId, writeMcpConfig } from './spawn.ts';
+import { extractAgyUsage } from './usage.ts';
 
 const AGY_EFFORT_REJECTION_RE = /flags provided but not defined:\s*-+effort/i;
 const AGY_MODEL_REJECTION_RE = /unknown model|invalid model|model\b[^.\n]*(?:not found|unsupported|does not exist)|no such model/i;
@@ -187,10 +188,15 @@ export function extractAgyErrorMessage(err: unknown): string {
   }
 }
 
-export function parseAgy(stdout: string) {
+export function parseAgy(stdout: string, model?: string | null) {
   const result = extractAgyResult(stdout);
   if (result.status !== 'SUCCESS') throw new Error(`agy ${result.status}: ${extractAgyErrorMessage(result.error)}`);
-  return { sessionId: sessionId(result.conversation_id), text: typeof result.response === 'string' ? result.response.trimEnd() : '' };
+  const usage = extractAgyUsage(result, model);
+  return {
+    sessionId: sessionId(result.conversation_id),
+    text: typeof result.response === 'string' ? result.response.trimEnd() : '',
+    ...(usage ? { usage } : {}),
+  };
 }
 
 export type AgyRunRequest = AgentRunRequest & {
@@ -233,7 +239,7 @@ export const agyDriver: AgentDriver = {
     }
 
     try {
-      const res = await runAgent(agyDriver, effectiveReq, parseAgy);
+      const res = await runAgent(agyDriver, effectiveReq, stdout => parseAgy(stdout, effectiveReq.model));
       return { ...res, timing: res.timing };
     } catch (err) {
       if (
@@ -247,7 +253,7 @@ export const agyDriver: AgentDriver = {
         if (!skipEffort && resolved.effort && isAgyEffortRejectionError(err.stderr)) {
           if (agySkipEffortCache.size > 32) agySkipEffortCache.clear();
           agySkipEffortCache.set(cacheKey, true);
-          const retryRes = await runAgent(agyDriver, { ...req, effort: null }, parseAgy);
+          const retryRes = await runAgent(agyDriver, { ...req, effort: null }, stdout => parseAgy(stdout, req.model));
           return { ...retryRes, timing: retryRes.timing };
         }
         if (
@@ -257,7 +263,7 @@ export const agyDriver: AgentDriver = {
           isAgyModelRejectionError(err.stderr)
         ) {
           recordRejectedAgyModel(rejectedModelKey);
-          const retryRes = await runAgent(agyDriver, { ...req, model: resolved.mappedFromModel, effort: null }, parseAgy);
+          const retryRes = await runAgent(agyDriver, { ...req, model: resolved.mappedFromModel, effort: null }, stdout => parseAgy(stdout, resolved.mappedFromModel));
           return { ...retryRes, timing: retryRes.timing };
         }
       }

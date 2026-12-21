@@ -508,3 +508,19 @@ test('blind_reveal halves the serialized size of a large code draft without chan
   assert.equal(missing.revealed_events[0].content, null);
   assert.equal(missing.revealed_events[0].payload_json, '{}');
 });
+
+test('listSwarms, archiveSwarm, and cleanupArchivedSwarms protect ACTIVE swarms and uncleaned worktrees', async t => {
+  const { archiveSwarm, cleanupArchivedSwarms, listSwarms } = await import('../src/db/board.ts');
+  const { db, swarmId } = await setup(t);
+  assert.throws(() => archiveSwarm(db, swarmId, true), (err: any) => err.code === 'SWARM_ACTIVE');
+
+  db.prepare(`UPDATE swarms SET status = 'COMPLETED' WHERE id = ?`).run(swarmId);
+  const archived = archiveSwarm(db, swarmId, true);
+  assert.equal(archived.archived, true);
+  assert.equal(listSwarms(db, { includeArchived: false }).length, 0);
+  assert.equal(listSwarms(db, { includeArchived: true }).length, 1);
+
+  const cleaned = cleanupArchivedSwarms(db);
+  assert.deepEqual(cleaned.deleted_swarms, [swarmId]);
+  assert.equal(listSwarms(db, { includeArchived: true }).length, 0);
+});
