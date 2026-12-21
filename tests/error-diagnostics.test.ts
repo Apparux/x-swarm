@@ -8,8 +8,8 @@ import { BoardError, openBoardDb, SwarmHaltedError } from '../src/db/board.ts';
 import { readLastRunRecord, writeLastRunRecord } from '../src/drivers/activity.ts';
 import { parseAgy } from '../src/drivers/agy.ts';
 import { diagnoseDriverError, formatFriendlyError, stripDriverErrorPrefix } from '../src/drivers/diagnostics.ts';
-import { DriverError } from '../src/drivers/types.ts';
-import { initSwarm } from '../src/orchestrator/runner.ts';
+import { DriverError, summarizeHeadTail } from '../src/drivers/types.ts';
+import { dispatchMember, initSwarm } from '../src/orchestrator/runner.ts';
 import { readView, shutdownBackgroundTasks, triggerCoordinatorTurn } from '../src/sidecar/snapshot.ts';
 
 function tmpRepo(t: TestContext, prefix = '/tmp/x-swarm-diag-') {
@@ -27,7 +27,7 @@ function makeFakeBin(t: TestContext, name: string, script: string) {
   return binDir;
 }
 
-function paneDom() {
+function paneDom(fetchImpl?: (url: string, init?: RequestInit) => Promise<{ ok: boolean; json: () => Promise<any> }> | { ok: boolean; json: () => any }) {
   const controls: Record<string, any>[] = [];
   const elements = new Map<string, Record<string, any>>();
   function createElement(tag: string) {
@@ -44,6 +44,7 @@ function paneDom() {
       value: '',
       hidden: false,
       disabled: false,
+      dataset: {},
       style: { setProperty() {} },
       setAttribute(k: string, v: string) { attrs.set(k, String(v)); },
       getAttribute(k: string) { return attrs.get(k) ?? null; },
@@ -88,7 +89,7 @@ function paneDom() {
     drawGraph() {},
     getComputedStyle: () => ({ backgroundColor: 'color(srgb 0.98 0.98 0.98)', getPropertyValue: () => 'white' }),
     window: { addEventListener() {}, sidecar: { onWorkspaceChange() {}, getWorkspaceUris: () => new Promise(() => {}) } },
-    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    fetch: fetchImpl ?? (async () => ({ ok: true, json: async () => ({}) })),
   });
   return { ui, controls, elements };
 }
@@ -385,11 +386,261 @@ exit 1
 
   const board = readView({ roots: [root], swarmId }, 'messages');
   assert.ok(!board.empty && 'events' in board && board.events);
-  const errEvent = board.events.find((e: any) => e.payload?.metadata?.action === 'coordinator_run_error');
-  assert.ok(errEvent, 'Expected coordinator_run_error board post');
+  const errEvents = board.events.filter((e: any) => e.payload?.metadata?.action === 'coordinator_run_error');
+  assert.equal(errEvents.length, 1, 'Expected strictly 1 coordinator_run_error board post');
+  assert.equal(board.events.filter((e: any) => e.payload?.metadata?.action === 'driver_error' && e.target_id === 'coordinator').length, 0,
+    'Sidecar coordinator turn must not double-post driver_error alongside coordinator_run_error');
+  const [errEvent] = errEvents;
   assert.match(errEvent.payload.content, /主控（agy）执行失败/);
   assert.match(errEvent.payload.content, /上游模型生成失败/);
   assert.match(errEvent.payload.content, /来源：/);
   assert.match(errEvent.payload.content, /建议：/);
   assert.equal(errEvent.payload.metadata.diagnosis.category, 'upstream_generation');
+});
+
+test('head+tail stderr summary preserves opening CLI errors and classifies agy/codex/claude model_unavailable accurately', () => {
+  const availableModels = Array.from({ length: 24 }, (_, i) => `  Available Model Candidate ${i + 1} (High)`).join('\n');
+  const agyRealStderr = [
+    'error: invalid model selection (--model "nonexistent-model-v092-test" --effort ""): model nonexistent-model-v092-test is not recognized as a known model or custom model in settings',
+    'Available models:',
+    availableModels,
+    '  Claude Sonnet 5.5 (High)',
+  ].join('\n');
+  assert.ok(agyRealStderr.length > 700);
+
+  const agyErr = new DriverError('agy', ['-p', 'probe', '--model', 'nonexistent-model-v092-test'], '/repo', 1, false, agyRealStderr, '');
+  assert.ok(agyErr.message.length < 1024);
+  assert.match(agyErr.message, /stderr=error: invalid model selection .*nonexistent-model-v092-test is not recognized as a known model/);
+  assert.match(agyErr.message, /… .*Claude Sonnet 5\.5 \(High\)$/);
+
+  const agyDiag = diagnoseDriverError(agyErr, { driver: 'agy', memberId: 'diag_probe' });
+  assert.equal(agyDiag.category, 'model_unavailable');
+  assert.equal(agyDiag.source, 'driver_cli');
+  assert.equal(agyDiag.retryable, false);
+  assert.ok(agyDiag.raw_excerpt.length <= 360);
+  assert.match(agyDiag.raw_excerpt, /^error: invalid model selection .*nonexistent-model-v092-test/);
+  assert.match(agyDiag.raw_excerpt, / … .*Claude Sonnet 5\.5 \(High\)$/);
+
+  // Legacy string fallback from DriverError.message also keeps head sentence and classifies correctly
+  const legacyDiag = diagnoseDriverError(agyErr.message, { driver: 'agy', memberId: 'diag_probe' });
+  assert.equal(legacyDiag.category, 'model_unavailable');
+  assert.equal(legacyDiag.retryable, false);
+  assert.match(legacyDiag.raw_excerpt, /^error: invalid model selection .*nonexistent-model-v092-test/);
+  assert.doesNotMatch(legacyDiag.raw_excerpt, /\[x-swarm:agy\]/);
+
+  // agy invalid --effort
+  const agyEffortErr = new DriverError(
+    'agy',
+    ['-p', 'probe', '--effort', 'nonexistent-effort'],
+    '/repo',
+    1,
+    false,
+    'error: invalid model selection (--model "" --effort "nonexistent-effort"): invalid --effort "nonexistent-effort" (valid: none, low, medium, high, xhigh, max)',
+    '',
+  );
+  assert.equal(diagnoseDriverError(agyEffortErr, { driver: 'agy' }).category, 'model_unavailable');
+
+  // claude unrecognized_model + long tail
+  const claudeStderr = '[claude-code:unrecognized_model] {"model":"nonexistent-model-v092-test","query_source":"sdk"}\n' + 'Usage: claude [options]\n'.repeat(40);
+  const claudeDiag = diagnoseDriverError(new DriverError('claude', ['-p'], '/repo', 1, false, claudeStderr, ''), { driver: 'claude' });
+  assert.equal(claudeDiag.category, 'model_unavailable');
+  assert.equal(claudeDiag.retryable, false);
+  assert.match(claudeDiag.raw_excerpt, /\[claude-code:unrecognized_model\]/);
+
+  // codex unsupported/missing model + long help tail
+  const codexStderr = 'ERROR: The model `gpt-nonexistent-v092` does not exist or you do not have access to it.\n' + '--help detail line\n'.repeat(45);
+  const codexDiag = diagnoseDriverError(new DriverError('codex', ['exec'], '/repo', 1, false, codexStderr, ''), { driver: 'codex' });
+  assert.equal(codexDiag.category, 'model_unavailable');
+  assert.equal(codexDiag.retryable, false);
+  assert.match(codexDiag.raw_excerpt, /The model `gpt-nonexistent-v092` does not exist/);
+
+  // False-positive guard: upstream 500 or JSON parse mentioning "model" does not get mislabeled model_unavailable
+  const parseJsonErr = new DriverError('claude', ['-p'], '/repo', 0, false, '', '', new Error('Unexpected token in JSON.parse of model output'));
+  assert.equal(diagnoseDriverError(parseJsonErr, { driver: 'claude' }).category, 'protocol_parse');
+  assert.equal(summarizeHeadTail('abc', 10), 'abc');
+  assert.ok(summarizeHeadTail('x'.repeat(200), 60).length <= 60);
+});
+
+test('driver failures auto-record deduped board_events (including timeout & blind redaction), never hijack board_recorded, and render in Sidecar board', { timeout: 25000 }, async t => {
+  const root = tmpRepo(t);
+  await initRepo(root);
+  const binDir = makeFakeBin(t, 'agy', `#!/bin/sh
+mode_prompt=""
+for a in "$@"; do
+  mode_prompt="$a"
+done
+case "$*" in
+  *OK_REPLY*)
+    echo '{"event":"init","conversation_id":"agy-ok-1"}'
+    echo '{"event":"result","result":{"conversation_id":"agy-ok-1","status":"SUCCESS","response":"ALL_GOOD"}}'
+    exit 0
+    ;;
+  *SLEEP_TIMEOUT*)
+    echo "still working..." >&2
+    sleep 10
+    exit 0
+    ;;
+  *BLIND_FAIL*)
+    echo "SECRET_BLIND_STDOUT_LEAK_TOKEN"
+    echo "error: invalid model selection (--model bad): model bad is not recognized as a known model" >&2
+    exit 1
+    ;;
+  *)
+    echo "error: invalid model selection (--model nonexistent-model-v092-test): model nonexistent-model-v092-test is not recognized as a known model" >&2
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      echo "  Available model entry #$i with extra padding text" >&2
+    done
+    exit 1
+    ;;
+esac
+`);
+
+  const children = trackChildren();
+  const { client, transport } = createMcpClient({
+    name: 'board-err-mcp-test',
+    command: process.execPath,
+    args: [resolve('src/mcp/server.ts'), '--coordinator'],
+    env: { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` },
+  });
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const res = await client.callTool({ name, arguments: { repo_root: root, ...args } });
+    return { isError: !!res.isError, body: JSON.parse(res.content[0].text) };
+  };
+  await client.connect(transport);
+  t.after(async () => {
+    await client.close();
+    children.check();
+  });
+
+  const init = await call('swarm_init', {
+    goal: 'board-error-auto-record',
+    dynamic: true,
+    members: [
+      { member_id: 'diag_probe', role: 'verifier', driver: 'agy', model: 'nonexistent-model-v092-test', mode: 'readonly' },
+      { member_id: 'blind_b', role: 'worker', driver: 'agy', mode: 'readonly' },
+    ],
+  });
+  assert.equal(init.isError, false);
+  const swarmId = init.body.swarm_id as string;
+
+  // 1. Dispatched DRIVER_ERROR auto-records 1 system driver_error event on board_events
+  const fail1 = await call('swarm_dispatch', {
+    swarm_id: swarmId,
+    member_id: 'diag_probe',
+    prompt: 'FAIL_MODEL',
+    readonly: true,
+    stage: 'PRE_AUDIT',
+    round: 2,
+  });
+  assert.equal(fail1.isError, true);
+  assert.equal(fail1.body.code, 'DRIVER_ERROR');
+  assert.equal(fail1.body.details.diagnosis.category, 'model_unavailable');
+  assert.equal(fail1.body.details.diagnosis.retryable, false);
+  const runId1 = fail1.body.details.run_id as string;
+
+  // Repeated swarm_wait calls on the same run_id must NOT duplicate board error events
+  const waitAgain1 = await call('swarm_wait', { swarm_id: swarmId, member_id: 'diag_probe', run_id: runId1 });
+  const waitAgain2 = await call('swarm_wait', { swarm_id: swarmId, member_id: 'diag_probe', run_id: runId1 });
+  assert.equal(waitAgain1.body.code, 'DRIVER_ERROR');
+  assert.equal(waitAgain2.body.code, 'DRIVER_ERROR');
+
+  const boardAfter1 = await call('board_read', { swarm_id: swarmId });
+  const errPosts1 = boardAfter1.body.events
+    .map((e: any) => ({ ...e, payload: JSON.parse(e.payload_json) }))
+    .filter((e: any) => e.payload?.metadata?.action === 'driver_error' && e.payload?.metadata?.run_id === runId1);
+  assert.equal(errPosts1.length, 1);
+  assert.equal(errPosts1[0].sender_id, 'system');
+  assert.equal(errPosts1[0].target_id, 'diag_probe');
+  assert.equal(errPosts1[0].stage, 'PRE_AUDIT');
+  assert.equal(errPosts1[0].round, 2);
+  assert.equal(errPosts1[0].payload.metadata.code, 'DRIVER_ERROR');
+  assert.equal(errPosts1[0].payload.metadata.model, 'nonexistent-model-v092-test');
+  assert.equal(errPosts1[0].payload.metadata.diagnosis.category, 'model_unavailable');
+  assert.match(errPosts1[0].payload.metadata.diagnosis.raw_excerpt, /error: invalid model selection/);
+
+  // 2. Subsequent successful dispatch without member board_post still auto-records ('auto', never misclassified as 'member')
+  await call('switch_member', { swarm_id: swarmId, member_id: 'diag_probe', driver: 'agy', model: null });
+  const ok1 = await call('swarm_dispatch', {
+    swarm_id: swarmId,
+    member_id: 'diag_probe',
+    prompt: 'OK_REPLY',
+    readonly: true,
+    stage: 'PRE_AUDIT',
+    round: 2,
+  });
+  assert.equal(ok1.isError, false, JSON.stringify(ok1.body));
+  assert.equal(ok1.body.board_recorded, 'auto');
+  assert.ok(typeof ok1.body.event_id === 'number');
+
+  // 3. Blind round failure records safe DESIGN_BLIND event with zero stdout leakage
+  const blindFail = await call('swarm_blind_round', {
+    blind_group: 'g-fail-blind',
+    prompts: { diag_probe: 'BLIND_FAIL', blind_b: 'BLIND_FAIL' },
+  });
+  assert.equal(blindFail.isError, true);
+  assert.equal(blindFail.body.code, 'DRIVER_ERROR');
+  const boardAfterBlind = await call('board_read', { swarm_id: swarmId });
+  const allBoardRaw = JSON.stringify(boardAfterBlind.body);
+  assert.doesNotMatch(allBoardRaw, /SECRET_BLIND_STDOUT_LEAK_TOKEN/, 'blind failure must never leak stdout to board');
+  const blindErrs = boardAfterBlind.body.events
+    .map((e: any) => ({ ...e, payload: JSON.parse(e.payload_json) }))
+    .filter((e: any) => e.payload?.metadata?.action === 'driver_error' && e.stage === 'DESIGN_BLIND');
+  assert.ok(blindErrs.length >= 1, 'Expected safe DESIGN_BLIND driver_error event on board');
+  assert.doesNotMatch(readFileSync(join(root, '.x-swarm/runtime/diag_probe/last-run.json'), 'utf8'), /SECRET_BLIND_STDOUT_LEAK_TOKEN/);
+
+  // 4. Direct dispatchMember timeout auto-records DRIVER_TIMEOUT, and board failure cannot mask DriverError
+  const db = openBoardDb(join(root, '.x-swarm/board.db'));
+  t.after(() => { if (db.isOpen) db.close(); });
+  const prevPath = process.env.PATH ?? '';
+  process.env.PATH = `${binDir}${delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  await assert.rejects(
+    dispatchMember(db, swarmId, 'diag_probe', 'SLEEP_TIMEOUT', {
+      readonly: true,
+      timeoutMs: 400,
+      stage: 'FINAL_AUDIT',
+      round: 3,
+      runId: 'timeout-board-run-1',
+    }),
+    err => err instanceof DriverError && err.timedOut,
+  );
+  const timeoutRow = db.prepare(`SELECT sender_id, target_id, stage, round, payload_json FROM board_events
+    WHERE swarm_id = ? AND json_extract(payload_json, '$.metadata.run_id') = 'timeout-board-run-1'`).get(swarmId) as any;
+  assert.ok(timeoutRow, 'Expected DRIVER_TIMEOUT auto-recorded on board_events');
+  assert.equal(timeoutRow.sender_id, 'system');
+  assert.equal(timeoutRow.target_id, 'diag_probe');
+  assert.equal(timeoutRow.stage, 'FINAL_AUDIT');
+  assert.equal(timeoutRow.round, 3);
+  const timeoutPayload = JSON.parse(timeoutRow.payload_json);
+  assert.equal(timeoutPayload.metadata.code, 'DRIVER_TIMEOUT');
+  assert.equal(timeoutPayload.metadata.timed_out, true);
+  assert.equal(timeoutPayload.metadata.diagnosis.category, 'timeout');
+
+  // Calling dispatchMember under a temporary INSERT failure on board_events still surfaces original DriverError & sets error status
+  db.exec(`CREATE TEMP TRIGGER block_board_insert BEFORE INSERT ON board_events
+    BEGIN SELECT RAISE(ABORT, 'simulated board write block'); END`);
+  await assert.rejects(
+    dispatchMember(db, swarmId, 'diag_probe', 'FAIL_MODEL', { readonly: true, runId: 'fault-isolated-run' }),
+    err => err instanceof DriverError && err.exitCode === 1,
+  );
+  db.exec('DROP TRIGGER block_board_insert');
+
+  // 5. Sidecar UI renders msg-error row, code pill, source label, and collapsible raw_excerpt details in Board tab
+  const snap = readView({ roots: [root], swarmId });
+  const msgs = readView({ roots: [root], swarmId }, 'messages');
+  const { ui, controls, elements } = paneDom(async url => ({
+    ok: true,
+    json: async () => (url.startsWith('/api/swarm/messages') ? msgs : {}),
+  }));
+  ui.apply(snap);
+  ui.show(1);
+  await new Promise<void>(r => setImmediate(r));
+  const feedText = collectText(elements.get('feed'));
+  assert.match(feedText, /DRIVER_ERROR/);
+  assert.match(feedText, /DRIVER_TIMEOUT/);
+  assert.match(feedText, /查看原始错误摘要/);
+  assert.ok(controls.find(c => c.tag === 'article' && typeof c.className === 'string' && c.className.includes('msg-error')));
+  assert.ok(controls.find(c => c.tag === 'span' && c.className === 'msg-err-pill' && collectText(c).trim() === 'DRIVER_ERROR'));
+  assert.ok(controls.find(c => c.tag === 'details' && c.className === 'msg-err-details'));
 });

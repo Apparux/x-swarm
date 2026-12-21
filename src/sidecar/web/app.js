@@ -2445,6 +2445,10 @@ function buildMessageRow(e, memberIds, isFresh = false) {
   const ts = styled('span', 'ts', shortTime(e.created_at));
   ts.title = e.created_at ?? '';
 
+  const action = p.metadata?.action;
+  const isErrorEvent = action === 'driver_error' || action === 'coordinator_run_error' || action === 'mention_wake_error';
+  const diag = p.metadata?.diagnosis;
+
   const head = styled(
     'div',
     'msg-head',
@@ -2453,7 +2457,9 @@ function buildMessageRow(e, memberIds, isFresh = false) {
       'msg-who',
       styled('span', 'msg-author', e.sender_id),
       mentions && styled('span', 'msg-to', mentions),
-      name !== 'message' && styled('span', 'msg-tag', name),
+      isErrorEvent && styled('span', 'msg-err-pill', p.metadata?.code || 'ERROR'),
+      isErrorEvent && diag?.source_label && styled('span', 'o2-merr-src', diag.source_label),
+      !isErrorEvent && name !== 'message' && styled('span', 'msg-tag', name),
       styled('span', 'msg-tag', `${e.stage} R${e.round}`),
     ),
     ts,
@@ -2464,9 +2470,17 @@ function buildMessageRow(e, memberIds, isFresh = false) {
   const isOpen = expandedMsgKeys.has(key);
   const body = styled('div', `msg-body md${isLong ? (isOpen ? ' clamped open' : ' clamped') : ''}`, ...renderMarkdown(text, memberIds));
 
-  const rowCls = `msg${isLong ? ' has-more' : ''}${isFresh ? ' fresh' : ''}`;
+  const rowCls = `msg${isErrorEvent ? ' msg-error' : ''}${isLong ? ' has-more' : ''}${isFresh ? ' fresh' : ''}`;
   const rowNode = styled('article', rowCls, av, head, body);
   if (e.id != null && rowNode.dataset) rowNode.dataset.eventId = String(e.id);
+  if (isErrorEvent && diag?.raw_excerpt && !text.includes(diag.raw_excerpt)) {
+    rowNode.append(styled(
+      'details',
+      'msg-err-details',
+      el('summary', '查看原始错误摘要'),
+      styled('pre', 'member-err-raw', diag.raw_excerpt),
+    ));
+  }
   if (isLong) {
     const moreBtn = btn(isOpen ? '收起' : '展开全文', 'msg-more');
     const toggleExpand = () => {
@@ -2478,7 +2492,7 @@ function buildMessageRow(e, memberIds, isFresh = false) {
     };
     moreBtn.onclick = ev => { ev.stopPropagation?.(); toggleExpand(); };
     rowNode.onclick = ev => {
-      if (ev.target?.closest?.('button, a, summary, pre, code')) return;
+      if (ev.target?.closest?.('button, a, details, summary, pre, code')) return;
       if (globalThis.getSelection?.()?.toString()) return;
       toggleExpand();
     };
@@ -2530,7 +2544,7 @@ function renderBoard() {
       continue;
     }
 
-    if (q && !matchesSearch(`${e.sender_id} ${e.target_id ?? ''} ${p.content ?? ''} ${p.halted_reason ?? ''}`)) continue;
+    if (q && !matchesSearch(`${e.sender_id} ${e.target_id ?? ''} ${p.content ?? ''} ${p.halted_reason ?? ''} ${p.metadata?.code ?? ''} ${p.metadata?.diagnosis?.category ?? ''} ${p.metadata?.diagnosis?.source_label ?? ''}`)) continue;
     feed.append(buildMessageRow(e, memberIds, isFresh));
   }
   boardInitialized = true;

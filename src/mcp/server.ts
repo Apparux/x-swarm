@@ -1574,7 +1574,16 @@ async function coordinate(name: string, args: unknown) {
             : error instanceof DriverError ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
             : 'TOOL_ERROR';
           const details = error instanceof BoardError ? { ...(error.details as Record<string, unknown>) }
-            : error instanceof DriverError ? { driver: error.driver, exitCode: error.exitCode, timed_out: error.timedOut }
+            : error instanceof DriverError ? (() => {
+                const diagnosis = diagnoseDriverError(error, { driver: error.driver, code });
+                return {
+                  driver: error.driver,
+                  exitCode: error.exitCode,
+                  timed_out: error.timedOut,
+                  diagnosis,
+                  hint: formatDiagnosisHint(diagnosis),
+                };
+              })()
             : {};
           return { ok: false, error: { code, message: error instanceof Error ? error.message : String(error), details } };
         } finally {

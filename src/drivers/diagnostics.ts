@@ -1,5 +1,5 @@
 import { BoardError } from '../db/board.ts';
-import { DriverError, type DriverName } from './types.ts';
+import { DriverError, summarizeHeadTail, type DriverName } from './types.ts';
 
 export type ErrorCategory =
   | 'upstream_generation'
@@ -87,7 +87,7 @@ const RATE_LIMIT_RE =
 const AUTH_RE =
   /unauthorized|unauthenticated|not logged in|please log ?in|login required|invalid[_ ]api[_ ]key|authentication failed|auth(?:entication)? (?:error|expired|required)|token expired|permission_denied|(?:http|status|code)[^\n]{0,16}\b401\b/i;
 const MODEL_UNAVAILABLE_RE =
-  /unknown model|model(?:_id)?\b[^\n]{0,40}\b(?:not found|invalid|unsupported|unavailable|does not exist)|invalid value[^\n]{0,40}(?:--model|--effort)|unsupported (?:model|effort)|reasoning[._ ]effort[^\n]{0,40}(?:invalid|unsupported)/i;
+  /(?:unknown|invalid|unrecognized|unsupported|unavailable)[ _-]?(?:model|effort)(?:\b|_)|invalid\s+(?:--model|--effort)\b|model(?:_id)?\b[^\n]{0,80}\b(?:not found|not recognized|not supported|not available|invalid|unsupported|unavailable|does not exist)|(?:not recognized as a known model|issue with the selected model|no access to model|model_not_found)|invalid value[^\n]{0,40}(?:--model|--effort)|(?:model_)?reasoning[._ ]effort[^\n]{0,60}(?:invalid|unsupported|unknown variant)/i;
 const NETWORK_RE =
   /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\b|fetch failed|network error|socket hang up|unable to connect|connection refused|connection reset/i;
 const SANDBOX_RE =
@@ -244,13 +244,13 @@ export function diagnoseDriverError(error: unknown, opts: DiagnoseOptions = {}):
 
   let rawParts: string[] = [];
   if (error instanceof DriverError) {
-    rawParts = [causeMsg, stderr ? stderr.slice(-360) : ''].filter(Boolean);
-    if (rawParts.length === 0 && stdout) rawParts = [stdout.slice(-360)];
+    rawParts = [causeMsg, stderr ? summarizeHeadTail(stderr, 360) : ''].filter(Boolean);
+    if (rawParts.length === 0 && stdout) rawParts = [summarizeHeadTail(stdout, 360)];
     if (rawParts.length === 0 && normalizedMessage) rawParts = [normalizedMessage];
   } else if (normalizedMessage) {
     rawParts = [normalizedMessage];
   }
-  const raw_excerpt = clipSingleLine(rawParts.join(' | '));
+  const raw_excerpt = summarizeHeadTail(rawParts.join(' | '), 360);
 
   if (!driver && message.startsWith('[x-swarm:')) {
     const m = /^\[x-swarm:([^\]]+)\]/.exec(message);

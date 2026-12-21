@@ -747,6 +747,7 @@ export function triggerCoordinatorTurn(input: unknown, onUpdate?: (root: string)
         resume: result.resumed,
         mode: parsed.mode,
         preReserved: true,
+        recordErrorOnBoard: false,
       });
       dispatched = true;
     } catch (error) {

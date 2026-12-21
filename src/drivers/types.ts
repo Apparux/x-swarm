@@ -127,6 +127,21 @@ export function mcpEnv(binding: McpBinding) {
   };
 }
 
+export function summarizeHeadTail(text: string, maxLen: number, headRatio = 0.58): string {
+  const normalized = text.replace(/[\r\n\s]+/g, ' ').trim();
+  if (!normalized || maxLen <= 0) return '';
+  if (normalized.length <= maxLen) return normalized;
+  if (maxLen <= 5) return normalized.slice(0, maxLen);
+  const budget = maxLen - 3;
+  const headLen = Math.max(1, Math.min(budget - 1, Math.floor(budget * headRatio)));
+  const tailLen = Math.max(1, budget - headLen);
+  const head = normalized.slice(0, headLen).trimEnd();
+  const tail = normalized.slice(normalized.length - tailLen).trimStart();
+  if (!head) return `… ${tail}`.slice(0, maxLen);
+  if (!tail) return `${head} …`.slice(0, maxLen);
+  return `${head} … ${tail}`;
+}
+
 export class DriverError extends Error {
   driver: string;
   args: string[];
@@ -148,8 +163,9 @@ export class DriverError extends Error {
       return arg;
     });
     const detail = cause instanceof Error ? ` ${cause.message}` : '';
+    const stderrSummary = summarizeHeadTail(stderr, 500);
     const message = `[x-swarm:${driver}] exit=${timedOut ? 'TIMEOUT' : exitCode} cwd=${cwd} `
-      + `args=${JSON.stringify(safeArgs)} stderr=${stderr.slice(-500)}${detail}`;
+      + `args=${JSON.stringify(safeArgs)} stderr=${stderrSummary}${detail}`;
     super(message.replace(/[\r\n]+/g, ' '), { cause });
     this.name = 'DriverError';
     this.driver = driver;

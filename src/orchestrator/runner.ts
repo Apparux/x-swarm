@@ -13,7 +13,7 @@ import {
 } from '../drivers/types.ts';
 import { clearMemberActivity, writeLastRunRecord, writeMemberActivity, type EffortSource } from '../drivers/activity.ts';
 import { discoverLocalCatalogSync, resolveEffectiveEffort } from '../drivers/catalog.ts';
-import { diagnoseDriverError, formatDiagnosisHint } from '../drivers/diagnostics.ts';
+import { diagnoseDriverError, formatDiagnosisHint, type ErrorDiagnosis } from '../drivers/diagnostics.ts';
 import { getDriver } from '../drivers/index.ts';
 import { resolveDefaultTimeoutMs, spawnCli } from '../drivers/spawn.ts';
 import { readRoleDefaults, recordRecentWorkspace, resolveCoordinatorAgent, resolveMemberAgent } from './defaults.ts';
@@ -216,7 +216,7 @@ function recordDispatchReplyOnBoard(
   try {
     const existing = db.prepare(`SELECT id FROM board_events
       WHERE swarm_id = ? AND id > ? AND sender_id = ? AND event_type = 'message'
-        AND COALESCE(json_extract(payload_json, '$.metadata.action'), '') != 'verify_workspace_modified'
+        AND COALESCE(json_extract(payload_json, '$.metadata.action'), '') NOT IN ('verify_workspace_modified', 'driver_error')
       ORDER BY id DESC LIMIT 1`).get(swarmId, lastEventId, memberId);
     if (existing) {
       result.boardEventId = Number(existing.id);
@@ -323,28 +323,83 @@ function createActivityWriter(runtimeDir: string, swarmId: string, blind = false
   };
 }
 
-function persistFailureDiagnostics(
-  runtimeDir: string,
-  swarmId: string,
-  memberId: string,
-  driver: DriverName,
-  runId: string,
-  startedAt: number,
-  timeoutMs: number,
-  error: unknown,
-  redactStdout = false,
-) {
+function recordFailureEventOnBoard(params: {
+  db: DatabaseSync;
+  swarmId: string;
+  memberId: string;
+  driver: DriverName;
+  model?: string | null;
+  runId: string;
+  stage: string;
+  round: number;
+  code: string;
+  error: unknown;
+  diagnosis: ErrorDiagnosis;
+}) {
+  const { db, swarmId, memberId, driver, model, runId, stage, round, code, error, diagnosis } = params;
   try {
-    const code = error instanceof DriverError
-      ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
-      : error instanceof BoardError ? error.code : 'TOOL_ERROR';
-    const diagnosis = diagnoseDriverError(error, {
-      driver,
-      memberId,
-      timeoutMs: timeoutMs > 0 ? timeoutMs : null,
-      code,
-      redactStdout,
+    if (!db.isOpen) return;
+    immediate(db, () => {
+      if (getSwarm(db, swarmId).status !== 'ACTIVE') return;
+      const existing = db.prepare(`SELECT id FROM board_events
+        WHERE swarm_id = ? AND event_type = 'message'
+          AND json_extract(payload_json, '$.metadata.action') = 'driver_error'
+          AND json_extract(payload_json, '$.metadata.run_id') = ?
+        LIMIT 1`).get(swarmId, runId);
+      if (existing) return;
+      const modelTag = model ? ` / ${model}` : '';
+      const content = `[${code}] @${memberId}（${driver}${modelTag}）：${formatDiagnosisHint(diagnosis)}`;
+      const metadata = {
+        action: 'driver_error',
+        code,
+        run_id: runId,
+        member_id: memberId,
+        driver,
+        model: model ?? null,
+        exitCode: error instanceof DriverError ? error.exitCode : null,
+        timed_out: error instanceof DriverError ? error.timedOut : false,
+        diagnosis,
+      };
+      appendEvent({ db, swarmId, callerId: 'system' }, 'message', { content, metadata }, {
+        stage,
+        round,
+        target_id: memberId,
+      });
     });
+  } catch { /* Non-fatal board error logging must never mask original failure. */ }
+}
+
+function persistFailureDiagnostics(params: {
+  runtimeDir: string;
+  db?: DatabaseSync;
+  swarmId: string;
+  memberId: string;
+  driver: DriverName;
+  model?: string | null;
+  runId: string;
+  startedAt: number;
+  timeoutMs: number;
+  stage?: string;
+  round?: number;
+  error: unknown;
+  redactStdout?: boolean;
+  recordErrorOnBoard?: boolean;
+}) {
+  const {
+    runtimeDir, db, swarmId, memberId, driver, model, runId, startedAt, timeoutMs,
+    stage = 'default', round = 1, error, redactStdout = false, recordErrorOnBoard = true,
+  } = params;
+  const code = error instanceof DriverError
+    ? (error.timedOut ? 'DRIVER_TIMEOUT' : 'DRIVER_ERROR')
+    : error instanceof BoardError ? error.code : 'TOOL_ERROR';
+  const diagnosis = diagnoseDriverError(error, {
+    driver,
+    memberId,
+    timeoutMs: timeoutMs > 0 ? timeoutMs : null,
+    code,
+    redactStdout,
+  });
+  try {
     writeLastRunRecord(runtimeDir, {
       swarm_id: swarmId,
       member_id: memberId,
@@ -366,6 +421,21 @@ function persistFailureDiagnostics(
       },
     });
   } catch { /* Never mask original failure when persisting diagnostics. */ }
+  if (db && recordErrorOnBoard) {
+    recordFailureEventOnBoard({
+      db,
+      swarmId,
+      memberId,
+      driver,
+      model,
+      runId,
+      stage,
+      round,
+      code,
+      error,
+      diagnosis,
+    });
+  }
 }
 
 function runPidPath(repoRoot: string, memberId: string) {
@@ -646,10 +716,22 @@ export async function dispatchMember(db: DatabaseSync, swarmId: string, memberId
     if (status === 'error') {
       const primaryError = runError ?? verifyError ?? cleanupError;
       if (primaryError != null) {
-        persistFailureDiagnostics(
-          runtimeDir, swarmId, memberId, member.driver, runId, startedAt, effectiveTimeoutMs,
-          primaryError, Boolean(opts.blind),
-        );
+        persistFailureDiagnostics({
+          runtimeDir,
+          db,
+          swarmId,
+          memberId,
+          driver: member.driver,
+          model: member.model,
+          runId,
+          startedAt,
+          timeoutMs: effectiveTimeoutMs,
+          stage: opts.stage ?? (opts.blind ? 'DESIGN_BLIND' : 'default'),
+          round: opts.round ?? 1,
+          error: primaryError,
+          redactStdout: Boolean(opts.blind),
+          recordErrorOnBoard: true,
+        });
       }
     }
     const sessionToSave = result?.sessionId
@@ -778,7 +860,7 @@ export async function dispatchCoordinator(
   db: DatabaseSync,
   swarmId: string,
   prompt: string,
-  opts: { timeoutMs?: number; resume?: boolean; mode?: DriverMode; preReserved?: boolean } = {},
+  opts: { timeoutMs?: number; resume?: boolean; mode?: DriverMode; preReserved?: boolean; recordErrorOnBoard?: boolean } = {},
 ): Promise<AgentRunResult> {
   const ids = [swarmId, 'coordinator'] as const;
   const { swarm, member, resumeSessionId } = immediate(db, () => {
@@ -873,9 +955,21 @@ export async function dispatchCoordinator(
         });
       } catch { /* Non-fatal telemetry cache write. */ }
     } else if (runError != null) {
-      persistFailureDiagnostics(
-        runtimeDir, swarmId, 'coordinator', member.driver, runId, startedAt, effectiveTimeoutMs, runError,
-      );
+      persistFailureDiagnostics({
+        runtimeDir,
+        db,
+        swarmId,
+        memberId: 'coordinator',
+        driver: member.driver,
+        model: member.model,
+        runId,
+        startedAt,
+        timeoutMs: effectiveTimeoutMs,
+        stage: 'default',
+        round: 1,
+        error: runError,
+        recordErrorOnBoard: opts.recordErrorOnBoard !== false,
+      });
     }
     try {
       db.prepare(`UPDATE members SET status = ?, session_id = COALESCE(?, session_id), updated_at = ${now}
