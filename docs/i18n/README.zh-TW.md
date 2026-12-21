@@ -17,7 +17,7 @@
 
 ## 專案簡介
 
-**X-Swarm**（`v0.9.2`）是一款為 [Antigravity](https://antigravity.google) 打造的客製化外掛程式與原生側邊欄看板（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）。它透過**共用 SQLite WAL 附加式（append-only）訊息板**與**統一 stdio MCP Server**，將 **Antigravity CLI（`agy`）**、**Claude Code（`claude`）** 與 **Codex CLI（`codex`）** 三方 Agent 組織進同一個嚴謹的工程協作閉環。
+**X-Swarm**（`v0.9.3`）是一款為 [Antigravity](https://antigravity.google) 打造的客製化外掛程式與原生側邊欄看板（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）。它透過**共用 SQLite WAL 附加式（append-only）訊息板**與**統一 stdio MCP Server**，將 **Antigravity CLI（`agy`）**、**Claude Code（`claude`）** 與 **Codex CLI（`codex`）** 三方 Agent 組織進同一個嚴謹的工程協作閉環。
 
 無論是 **主控領隊（Coordinator）**、**並行實作者（Worker）** 還是 **對抗式驗證器（Verifier）**，所有角色皆支援跨廠商自由指派與線上熱切換，並具備本機 CLI 模型／思考強度自動偵測、SQL 層級盲思隔離、獨立 `git worktree` 隔離、`@mention` 精準續聊喚醒，以及兩階段稽核 Stop 門禁。
 
@@ -315,7 +315,7 @@ node src/sidecar/server.ts --repo-root /path/to/your-git-repo --port 4310
 
 ```text
 x-swarm/
-├── plugin.json                  # Antigravity 外掛清單 (v0.9.2)
+├── plugin.json                  # Antigravity 外掛清單 (v0.9.3)
 ├── mcp_config.json              # 主控 MCP Server 設定
 ├── hooks.json                   # Stop Hook 註冊清單
 ├── assets/
